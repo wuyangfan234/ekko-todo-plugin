@@ -381,3 +381,16 @@ One read-only RPC serves the command palette (⌘K all / ⌘P tasks / ⌘J topic
 - **关闭**。右侧关闭按钮按「话题 id + code」记在页面内存里：关掉后同一话题同一原因不再显示，其他话题不受影响，同一话题换了原因会再显示；刷新页面后恢复。不写 `localStorage`，不发 RPC。
 - **状态指纹**。`computeStateFingerprint` 的话题项加入 `code / projectId / todoCount / foreignTodoCount / suggestedProjectId`；`message` 不参与（页面不显示它）。此前该对象不在指纹里，只有话题或卡片的其他字段同时变化时页面才重渲染。
 - **兼容**。旧版本服务端不带该字段时页面不显示提示；旧版本页面忽略该字段。无迁移。
+
+## Phone type scale and task-drawer action bar (client only, Todo #130)
+
+只改 `src/client/` 的样式与一处内联样式；没有模型、RPC、存储列或事件变化，无迁移。未发版（版本号与 CHANGELOG 不动）。桌面（宽度大于 780px）的计算样式与布局不变：`#130` 小节里的每条规则都在 `@media (max-width: 780px)` 或 `@media (max-width: 359px)` 内。
+
+- **手机字号一套**。宽度不超过 780px 时，`:root` 把 `--ot-fs-xs` 指向 `--ot-fs-m-caption`（13px）、`--ot-fs-sm` 指向 `--ot-fs-m-body`（15px）、`--ot-fs-md` 指向新令牌 `--ot-fs-m-title`（16px）；`--ot-fs-lg`（20px）与输入框的 `--ot-fs-touch`（16px）不变。此前只有 Agent 页（`.ot-agents-view` / `.ot-am-wrap`）做了这组重映射，同一部手机上其余页面是 12 / 13px。放在 `:root` 是为了让挂在 `.ot-shell` 之外的 Radix 浮层（任务抽屉、弹窗、Popover）一并生效。手机档是固定像素，不跟随宿主的 `--font-size-base`。
+- **正文取 15px 而不是 16px**。与 Agent 页已有的手机档一致；16px 留给输入框（防 iOS 聚焦缩放）和标题档。聊天正文 `.ot-md`、用户气泡随 `--ot-fs-sm` 到 15px，行高是无单位比例（1.62 / 1.55）；代码块、表格仍读 `--ot-fs-xs`（13px），换行与横向滚动规则未改。
+- **看板卡片标题**。行高由写死的 `17.5px` 改成无单位：桌面 `calc(17.5 / 13)`（13px 时仍是 17.5px）、手机 `1.4`；`#ID` 的行高与标题首行等高（桌面 `calc(17.5 / 12)`，手机 `calc(1.4 * 15 / 13)`）。宿主把 `--font-size-base` 调大时，桌面标题行高会按比例变大，不再固定 17.5px。
+- **按 12px 定高的小框**。手机上 `.ot-tag`、`.ot-state-pill`、`.ot-decision-badge`、`.ot-role-badge`、`.ot-managing-topic`、`.ot-effort-pill`、`.ot-chip-btn`、`.ot-attached-chip`、`.ot-tool-pill`、`.ot-auth-pill` 改为内容撑开加最小高度；`.ot-filter-count-badge`、`.ot-brief-opt-key`、`.ot-qopt-idx` 放大 2~3px。抽屉头部「管理话题」名称的省略号容器补了行高（此前在 12px 时每行就被裁 2px）。
+- **任务抽屉底部动作条**（`.ot-drawer--task .ot-dialog-foot`）。手机上允许换行；主操作（`.ot-btn--primary`）独占最下面一整行，其余按钮在上面并排并撑满；按钮文字在超出一行时可折行；左右内边距 12px，底部 `max(12px, env(safe-area-inset-bottom))`。此前是一行不换行、靠右对齐，按钮从屏幕左侧滑出（失败态四个按钮在 390px 宽只看得见两个）。显示顺序与 DOM 顺序在「审查要求修改」时不同：DOM 是 独立审查 / 按审查意见返工 / 不采纳意见，直接合并，显示为前后两个在上、返工在下；键盘 Tab 顺序仍按 DOM。其他弹窗的 `.ot-dialog-foot` 只多了 `flex-wrap: wrap`。
+- **安全区**。`env(safe-area-inset-bottom)` 只有宿主页面的 viewport 带 `viewport-fit=cover` 时才非零；当前宿主首页的 `<meta name="viewport">` 带这一项。没有时退回 12px。看板列底部的手机内边距 `10px 12px max(14px, env(safe-area-inset-bottom))` 曾被后面一条不带媒体查询的 `.ot-lane-body { padding: 2px … }` 覆盖（手机上实际是 2px 8px 8px），本卡在其后恢复。
+- **窄屏收尾**。抽屉页签在手机上用 13px、左右 8px（15px 时四个页签宽 407px，390px 屏幕要横滑才看得到「状态记录」）；定时任务卡片改为文字在上、操作按钮在下；设置页的 GitHub 令牌按钮文字可折行，「从 GitHub 导入 / 添加本地项目」一行可换行；宽度小于 360px 时看板列页签收紧间距并隐藏被裁成一条的「看板」标题（顶栏已有同名页签）。
+- **不属于字号体系的 12px**。项目头像里的单字母（`AvatarKit` 按头像尺寸算字号，下限 12px）和入口错误兜底页的堆栈文字不读字号令牌，保持原样。

@@ -323,7 +323,7 @@ export function SettingsContent({
           <span style={{ fontSize: 'var(--ot-fs-sm)', color: 'var(--ot-text-2)' }}>
             共 {state.projects.length} 个项目
           </span>
-          <div style={{ display: 'inline-flex', gap: 6 }}>
+          <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end', maxWidth: '100%' }}>
             <button
               type="button"
               className="ot-btn ot-btn--primary"

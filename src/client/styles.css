@@ -12,6 +12,8 @@
      Plain sizes on purpose: they do not follow the host --font-size-base, so a host that changes its base size cannot blow up the phone layout. */
   --ot-fs-m-caption: 13px;
   --ot-fs-m-body: 15px;
+  /* Todo #130: phone step for titles (dialog / drawer title, page names), so they stay one step above the 15px body. */
+  --ot-fs-m-title: 16px;
   /* Desktop sidebar width. Mirrors SIDEBAR_WIDTH in layout.js (the workbench grid is set inline). */
   --ot-sidebar-w: 252px;
   /* Folded sidebar = icon rail (never 0px). Mirrors SIDEBAR_RAIL_WIDTH in layout.js. */
@@ -1182,7 +1184,7 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-decision-meta-right { display: inline-flex; align-items: center; gap: 5px; font-size: var(--ot-fs-xs); color: var(--ot-muted); min-width: 0; overflow: hidden; }
 
 .ot-card-row1 { display: block; min-height: 34px; }
-.ot-card-title { font-size: var(--ot-fs-sm); font-weight: 500; line-height: 17.5px; color: var(--ot-text); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+.ot-card-title { font-size: var(--ot-fs-sm); font-weight: 500; line-height: calc(17.5 / 13); color: var(--ot-text); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .ot-card-row2 { min-height: 20px; display: flex; align-items: center; justify-content: space-between; gap: 5px; }
 .ot-card-badges { display: inline-flex; align-items: center; gap: 4px; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
 .ot-card-num { font-family: var(--ot-mono); font-size: var(--ot-fs-xs); color: var(--ot-muted); font-variant-numeric: tabular-nums; flex: none; }
@@ -4207,7 +4209,14 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 .ot-cfg-line { display: contents; }
 
 @media (max-width: 780px) {
-  /* 1. Type scale. Everything on the page reads the two small steps through these tokens (inline styles too). */
+  /* 1. Type scale. Everything on the page reads the two small steps through these tokens (inline styles too).
+     Todo #130: the same remap on :root, for every page and for the Radix portals (task drawer, dialogs, popovers)
+     mounted outside .ot-shell; titles (--ot-fs-md) go to 16 so they stay one step above the 15px body. */
+  :root {
+    --ot-fs-xs: var(--ot-fs-m-caption);
+    --ot-fs-sm: var(--ot-fs-m-body);
+    --ot-fs-md: var(--ot-fs-m-title);
+  }
   .ot-agents-view,
   .ot-am-wrap {
     --ot-fs-xs: var(--ot-fs-m-caption);
@@ -4549,7 +4558,7 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 .ot-lane--collapsed:hover { background: var(--ot-bg-2); }
 .ot-card-row1 { display: flex; align-items: flex-start; gap: var(--ot-sp-2); }
 .ot-card-row1 .ot-card-title { flex: 1; min-width: 0; }
-.ot-card-row1 .ot-card-num { line-height: 17.5px; font-weight: 400; color: var(--ot-meta); }
+.ot-card-row1 .ot-card-num { line-height: calc(17.5 / 12); font-weight: 400; color: var(--ot-meta); }
 .ot-card-row2 { justify-content: flex-start; }
 .ot-card-meta-left, .ot-card-agent { color: var(--ot-meta); }
 
@@ -4685,4 +4694,66 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 @media (prefers-reduced-motion: reduce) {
   .ot-board-grid .ot-card { transition: none; }
   .ot-confetti-layer { display: none; }
+}
+
+/* ---------- Todo #130: one phone type scale for the whole plugin ----------
+   Until now only the Agent page (.ot-agents-view / .ot-am-wrap) moved the two small steps to 13 / 15 on phones, so
+   the board, task drawer, chat, schedules, project and settings pages stayed at 12 / 13 next to it. The remap is
+   now on :root, in the phone block that already re-pointed the Agent page tokens (search "1. Type scale"), so
+   there is still one place that does it. The rules below let the rest of the interface take the larger text.
+   Desktop (> 780px) is untouched: every rule of this section is inside a phone media query. */
+@media (max-width: 780px) {
+  /* Board card title: two lines of 15px text need more than the desktop ratio (17.5 / 13 = 1.35) before
+     -webkit-line-clamp cuts the lower edge of CJK glyphs and emoji. The #ID keeps the title's first-line height. */
+  .ot-card-title { line-height: 1.4; }
+  .ot-card-row1 .ot-card-num { line-height: calc(1.4 * 15 / 13); }
+
+  /* Boxes that were sized for 12px text grow with the 13px caption instead of squeezing it. */
+  .ot-tag,
+  .ot-state-pill,
+  .ot-decision-badge,
+  .ot-role-badge,
+  .ot-managing-topic { height: auto; min-height: 20px; }
+  .ot-managing-topic__name { line-height: 1.4; }
+  .ot-effort-pill,
+  .ot-chip-btn { height: auto; min-height: 22px; }
+  .ot-attached-chip { height: auto; min-height: 24px; }
+  .ot-tool-pill,
+  .ot-auth-pill { height: auto; min-height: 26px; }
+  .ot-filter-count-badge { min-width: 16px; height: 16px; }
+  .ot-brief-opt-key { width: 18px; height: 18px; }
+  .ot-qopt-idx { width: 20px; height: 20px; }
+
+  /* Task drawer action bar (the approve / rework / merge row). It was one non-wrapping, right-aligned row, so the
+     leftmost buttons slid off the left edge of the screen. Now the row wraps, the primary action takes the full
+     bottom row, the others share the row above, and the bar keeps clear of the home indicator. */
+  .ot-dialog-foot { flex-wrap: wrap; }
+  .ot-drawer--task .ot-dialog-foot { padding: 10px 12px max(12px, env(safe-area-inset-bottom)); }
+  .ot-drawer--task .ot-dialog-foot > * { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  .ot-drawer--task .ot-dialog-foot > .ot-btn { white-space: normal; }
+  .ot-drawer--task .ot-dialog-foot > .ot-btn--primary { order: 2; flex-basis: 100%; }
+
+  /* Task drawer tabs: four labels at the 15px body step are 407px wide, so 「状态记录」 scrolled off a 390px screen.
+     They are navigation labels, so they take the caption step and fit 360px and up without scrolling. */
+  .ot-drawer--task .ot-tabs-trigger { font-size: var(--ot-fs-xs); padding: 0 8px; }
+
+  /* Board lane: the phone padding (with the home-indicator inset) of the one-lane-per-screen layout was overridden
+     by the later, unscoped `.ot-lane-body { padding: 2px ... }` of the content token layer, so the last card of a
+     lane sat 8px above the screen edge. Same value as the original phone rule, placed after the override. */
+  .ot-lane-body { padding: 10px 12px max(14px, env(safe-area-inset-bottom)); }
+
+  /* Schedule card: the text column was squeezed beside the action buttons (32px wide on a 320px screen). */
+  .ot-sch-card { flex-direction: column; align-items: stretch; gap: 10px; }
+  .ot-sch-card-acts { justify-content: flex-end; }
+
+  /* Settings: the GitHub token button label is longer than a 320px card. */
+  .ot-gh-auth-actions .ot-btn { white-space: normal; max-width: 100%; }
+}
+
+/* Narrow phones (320px): four lane tabs and the board head do not fit their labels at the 13px caption. */
+@media (max-width: 359px) {
+  .ot-lane-tabs { gap: 2px; padding-left: 6px; padding-right: 6px; }
+  .ot-lane-tab { gap: 3px; padding: 0 2px; }
+  /* The top bar already says 「看板」; here the title was cut to a sliver beside the search field. */
+  .ot-board-head-left .ot-board-title { display: none; }
 }
