@@ -223,7 +223,7 @@ test('C3 (#157) case 4: a 40-day finished card loses its diff hunks; spec, plan,
 })
 
 // ── 5. batches ────────────────────────────────────────────────────────────────────────────────────────
-test('C3 (#157) case 5: 1200 rows to delete go in batches of at most 500, every batch its own transaction, the loop yields between them', async () => {
+test('C3 (#157) case 5: 1200 rows to delete go in batches of at most 500, every batch its own transaction, the loop yields between them (lock ms logged; 3000 ms only guards against a hang)', async t => {
   const ctx = setup('batch')
   try {
     const { db, raw, n, card } = ctx
@@ -241,7 +241,11 @@ test('C3 (#157) case 5: 1200 rows to delete go in batches of at most 500, every 
     assert.equal(report.wakeLog.lockSamplesMs.length, 4, '3 batches + the empty one that ends the loop')
     assert.ok(yields >= 3)
     assert.equal(n('SELECT COUNT(*) FROM wake_log'), 0)
-    for (const ms of report.wakeLog.lockSamplesMs) assert.ok(ms <= 10, `batch lock ${ms} ms <= 10 ms`)
+    // #161: per-batch lock time depends on machine speed (a shared CI runner can be 5-10x slower), so it is logged,
+    // not gated. Bounded locks are proven by the structure above (<= 500 rows per transaction, yields between them);
+    // 3000 ms only turns a stuck transaction red and is not a perf budget.
+    t.diagnostic(`[#157 lock] wakeLog lockSamplesMs=[${report.wakeLog.lockSamplesMs.join(',')}] maxLockMs=${report.maxLockMs}`)
+    for (const ms of report.wakeLog.lockSamplesMs) assert.ok(ms <= 3000, `batch lock ${ms} ms exceeds the 3000 ms hang guard (not a perf budget)`)
   } finally { ctx.cleanup() }
 })
 

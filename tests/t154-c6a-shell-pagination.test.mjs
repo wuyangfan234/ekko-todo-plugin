@@ -228,7 +228,12 @@ function median(values) {
 
 // ── Case 1: O(1) bounded snapshot size & latency (262 cards vs 1000 cards) ──
 
-test('C6A (#154) case 1: O(1) cap holds between 262 and 1000 cards (bytes <= 220 KB, ratio <= 1.2x, p50 <= 10 ms)', async () => {
+// #161: absolute wall-clock thresholds are machine-dependent (local Mac p50 ~3 ms, shared GitHub runner 23.66 ms
+// for the same commit), so latency is judged only by the 1000/262 ratio. HANG_GUARD_MS is NOT a performance
+// budget: it only turns a hung get-state red. Keep it orders of magnitude above any real measurement.
+const HANG_GUARD_MS = 3000
+
+test('C6A (#154) case 1: O(1) cap holds between 262 and 1000 cards (bytes <= 220 KB, byte ratio <= 1.2x, p50 ratio <= 2.5x; 3000 ms only guards against a hang, not a perf budget)', async t => {
   const env262 = makeEnv('ekko-todo-t154-262-')
   const env1000 = makeEnv('ekko-todo-t154-1000-')
   try {
@@ -241,9 +246,16 @@ test('C6A (#154) case 1: O(1) cap holds between 262 and 1000 cards (bytes <= 220
       const times = []
       const sizes = []
       let lastSnap = null
-      for (let i = 0; i < 5; i += 1) {
+      for (let i = 0; i < 9; i += 1) {
         const t0 = performance.now()
-        const snap = await env.callRpc('get-state', null)
+        let guardTimer = null
+        // Async hang (a promise that never settles) -> rejected by the guard timer instead of stalling the run.
+        const snap = await Promise.race([
+          env.callRpc('get-state', null),
+          new Promise((_, reject) => {
+            guardTimer = setTimeout(() => reject(new Error(`get-state did not return within ${HANG_GUARD_MS} ms (hang guard, not a perf budget)`)), HANG_GUARD_MS)
+          }),
+        ]).finally(() => clearTimeout(guardTimer))
         const dt = performance.now() - t0
         times.push(dt)
         sizes.push(Buffer.byteLength(JSON.stringify(snap)))
@@ -258,12 +270,18 @@ test('C6A (#154) case 1: O(1) cap holds between 262 and 1000 cards (bytes <= 220
     const byteRatio = r1000.p50Bytes / r262.p50Bytes
     const p50Ratio = r1000.p50Ms / Math.max(0.01, r262.p50Ms)
 
+    // Observed numbers go to the log for humans (CI shows them); they are not a gate.
+    t.diagnostic(`[#154 perf] 262 cards: p50=${r262.p50Ms.toFixed(2)} ms bytes=${r262.p50Bytes} | 1000 cards: p50=${r1000.p50Ms.toFixed(2)} ms bytes=${r1000.p50Bytes} | p50Ratio=${p50Ratio.toFixed(2)} byteRatio=${byteRatio.toFixed(3)} | samples262=[${r262.times.map(v => v.toFixed(1)).join(',')}] samples1000=[${r1000.times.map(v => v.toFixed(1)).join(',')}]`)
+
     assert.ok(r262.p50Bytes <= 220 * 1024, `262-card snapshot must be <= 220 KB, got ${r262.p50Bytes} B`)
     assert.ok(r1000.p50Bytes <= 220 * 1024, `1000-card snapshot must be <= 220 KB, got ${r1000.p50Bytes} B`)
     assert.ok(byteRatio <= 1.2, `O(1) byte ratio 1000/262 must be <= 1.2, got ${byteRatio.toFixed(3)} (${r1000.p50Bytes} / ${r262.p50Bytes})`)
-    assert.ok(r262.p50Ms <= 10, `262-card get-state p50 must be <= 10 ms, got ${r262.p50Ms.toFixed(2)} ms`)
-    assert.ok(r1000.p50Ms <= 10, `1000-card get-state p50 must be <= 10 ms, got ${r1000.p50Ms.toFixed(2)} ms`)
-    assert.ok(p50Ratio <= 3.0, `p50 ratio 1000/262 must be <= 3.0, got ${p50Ratio.toFixed(2)}`)
+    // Hang guard only (a synchronous stall still returns, so it is caught here); performance is judged by p50Ratio.
+    assert.ok(r262.p50Ms <= HANG_GUARD_MS, `262-card get-state p50 ${r262.p50Ms.toFixed(2)} ms exceeds the ${HANG_GUARD_MS} ms hang guard (not a perf budget)`)
+    assert.ok(r1000.p50Ms <= HANG_GUARD_MS, `1000-card get-state p50 ${r1000.p50Ms.toFixed(2)} ms exceeds the ${HANG_GUARD_MS} ms hang guard (not a perf budget)`)
+    // The latency O(1) proof: machine speed cancels out in the ratio. Healthy runs measure ~0.5-1.5x; returning all
+    // terminal cards (O(N)) measures ~2.9-3.3x, so 3.0 let it slip through 1 run in 3 (#161 mutation A) -> 2.5.
+    assert.ok(p50Ratio <= 2.5, `O(1) latency: p50 ratio 1000/262 must be <= 2.5, got ${p50Ratio.toFixed(2)} (${r1000.p50Ms.toFixed(2)} / ${r262.p50Ms.toFixed(2)} ms)`)
     assert.equal(r262.snap.snapshotTrimmed, undefined, '262-card shell snapshot must not trigger fitSnapshotBudget')
     assert.equal(r1000.snap.snapshotTrimmed, undefined, '1000-card shell snapshot must not trigger fitSnapshotBudget')
     assert.equal(r262.snap.todos.length, 54, '4 active + 50 newest terminal cards')
