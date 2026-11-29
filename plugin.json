@@ -1,7 +1,7 @@
 {
   "id": "ekko-todo",
   "name": "Ekko ToDo",
-  "version": "0.9.83",
+  "version": "0.9.87",
   "repository": "https://github.com/wuyangfan234/ekko-todo-plugin",
   "apiVersion": 1,
   "icon": "assets/logo.png",
@@ -218,6 +218,7 @@
     "api.write",
     "tools",
     "events",
+    "hooks",
     "automation"
   ],
   "mcp": {
@@ -248,6 +249,18 @@
         "minimum": 5000,
         "maximum": 600000
       },
+      "deferRunEnd": {
+        "type": "boolean",
+        "description": "P0-1: settle the end of a host run (transcript copy, test gate, review, next turn) in the run-end scheduler action instead of inside the 120 s event callback. false = rollback to settling inside the callback.",
+        "default": true
+      },
+      "runFlagStaleMs": {
+        "type": "integer",
+        "description": "P0-3: milliseconds a Chief running flag may stay on while every host probe answers unknown and the session sends no event, before it is ended.",
+        "default": 180000,
+        "minimum": 60000,
+        "maximum": 3600000
+      },
       "buildStallWatchdog": {
         "type": "boolean",
         "description": "0.9.70: stall watchdog of building / reviewing cards. Seeds the per-user setting of a new settings row; false turns it off.",
@@ -273,6 +286,65 @@
         "default": 300000,
         "minimum": 60000,
         "maximum": 3600000
+      },
+      "retentionEnabled": {
+        "type": "boolean",
+        "description": "C3 (#157): daily low-peak retention of wake_log, todo_watches, topic_messages and todos. false = the daily run is skipped.",
+        "default": true
+      },
+      "retentionWakeLogDays": {
+        "type": "integer",
+        "description": "C3 (#157): wake_log TTL in days; topic-adopt:* sentinels (moved to topic_adopt_keys) and keys of unfinished cards are always kept. 0 = skip wake_log.",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 3650
+      },
+      "retentionWatchesDays": {
+        "type": "integer",
+        "description": "C3 (#157): days an inactive todo_watches row of a finished card is kept before it is deleted (orphans at once; active watches of finished cards are turned off every run). 0 = skip todo_watches.",
+        "default": 7,
+        "minimum": 0,
+        "maximum": 3650
+      },
+      "retentionSystemMessageDays": {
+        "type": "integer",
+        "description": "C3 (#157): days system progress receipts are kept; the last one of every topic is always kept. human/chief messages are never deleted. 0 = skip.",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 3650
+      },
+      "retentionColdMessageDays": {
+        "type": "integer",
+        "description": "C3 (#157): days before non-system topic messages (and all of an archived topic) move, gzip-compressed, to topic_messages_cold; still readable by paging back. 0 = skip.",
+        "default": 60,
+        "minimum": 0,
+        "maximum": 3650
+      },
+      "retentionTodoTrimDays": {
+        "type": "integer",
+        "description": "C3 (#157): days after a card finished (done/closed, by updated_at) before its diff hunk text and an over-long build chat are trimmed; the row, metadata, spec, plan, evidence and timeline are never touched. 0 = skip.",
+        "default": 30,
+        "minimum": 0,
+        "maximum": 3650
+      },
+      "retentionHourLocal": {
+        "type": "integer",
+        "description": "C3 (#157): local hour (0-23) of the low-peak window in which the daily run starts.",
+        "default": 4,
+        "minimum": 0,
+        "maximum": 23
+      },
+      "retentionBackupKeep": {
+        "type": "integer",
+        "description": "C3 (#157): number of VACUUM INTO backups (dataDir/backups) kept; older ones are removed after a verified new one.",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 30
+      },
+      "retentionAutoVacuumMigrate": {
+        "type": "boolean",
+        "description": "C3 (#157): switch auto_vacuum to INCREMENTAL once (needs one VACUUM of the whole file, only after a verified backup). false = keep the current auto_vacuum.",
+        "default": true
       }
     },
     "additionalProperties": false

@@ -268,6 +268,21 @@ PLUGIN_LOCALES 是 Studio 与 SDK 共用的只读语言清单，当前包含 en/
 
 边界：topicMessages 只含 todo_id 等于本卡的消息，话题里的普通聊天（todo_id 为空）和别的卡的消息一律不返回；接管之后，原话题里针对本卡的消息仍会返回（各自带 topicId）。被拒绝时 ok 为 false、不含 data，error 取值：TOPIC_PROJECT_MISMATCH（调用方总管的话题不属于卡片的项目，或话题没有项目）、CALLER_AMBIGUOUS（无法确定调用方）、NOT_FOUND（卡片不存在或 todo_id 为空）。同项目的任何话题都可以读，不要求是管理话题。content 是同一份内容的可读摘要（标题行、管理话题、任务书全文、时间线、针对本卡的对话），不是 JSON。
 
+### 卡片上存储的提问 question（#134，0.9.85 起新增 askedFrom）
+
+存于 todos.question_json，随 stateSnapshot 的 todos[].question 与 get-todo-detail 返回；写入时浅合并，没有新增列，无迁移。get_todo_detail / list_todos 工具输出里的 question（title、why、options）不变。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| active | boolean | 是否正在等用户答复；默认 false；必有 |
+| version | integer | 第几次提问，从 1 起；从未提问为 0；必有 |
+| title / why | string | 问题与原因；各至多 2000 字符；默认 ''；必有 |
+| options | object[] | 选项 { id（至多 120 字符）, label（至多 2000 字符）, recommended }，至多 4 个；默认空数组；必有 |
+| answeredText | string | 用户的答复；未答复为 ''；至多 2000 字符；必有 |
+| askedFrom? | object 或 null | 提问那一刻卡片所在的位置 { phase, gateKind, gateOwner }；每次带 todo_id 的 ask_user 都写入，答复后保留，下一次提问覆盖；0.9.85 之前存下的提问没有该字段（视为旧提问），无默认值 |
+
+行为：提问不改卡片 kind。askedFrom.phase 为 review 且 askedFrom.gateKind 为 merge / deploy / changes / none 时，用户答复只记在卡片上，卡片回到该关口（phase review），不启动执行者、不写 kind / spec / evidence；其余情况答复照旧送给执行者继续构建。旧提问（无 askedFrom）且卡片 kind 为 question 时，答复后 kind 仍按旧行为写回 feature。详见 docs/CONTRACTS.md「Answer at the merge gate…（Todo #134）」。
+
 #### 用户消息与卡片的关联（topic_messages.todo_id）
 
 #125（0.9.81 起）。用户消息（kind 为 human）的 todoId 表示这条消息是针对哪张卡说的；默认值为空字符串 ''，表示普通聊天，get_todo_detail 不会返回它。不是输入字段，页面和工具都不能直接写。
@@ -278,3 +293,57 @@ PLUGIN_LOCALES 是 Studio 与 SDK 共用的只读语言清单，当前包含 en/
 | 总管调用 message_todo 被接受 | 启动本轮的那条用户消息的 todoId = 该卡 ID | 同上 |
 
 一条消息只关联一张卡，先到先得：同一轮里建多张卡时只有第一张带上这条消息，已关联的消息不会改挂到别的卡；一张卡可以有多条消息（建卡那条和之后的补充指令）。经 tool_call 包装调用且不带会话身份、只是有总管在运行、多个可能的调用方时都不写。页面上建卡（create-todo RPC）不写。旧版本存下的消息不回填，升级后保持 ''；无迁移。
+
+### get-state 工作台壳快照与两个分页 RPC（#154 C6A）
+
+get-state 只返回工作台壳：全部活跃卡（phase 不是 done / closed）带完整字段；终态卡（done / closed）最多 50 张，按 updated_at 倒序、同时间按 id 倒序，只带摘要态（stubbed: true，详情走 get-todo-detail）；有活跃卡或正在运行 / 启动中的话题最多带最近 20 条消息，其余话题 messages 为空数组。超出部分走下面两个 RPC。存储结构不变，没有新增列，无迁移；旧客户端不读新字段也能工作，只是看不到 50 张之外的终态卡。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| archivedTodosTotal | integer | 存储里 done + closed 卡的真实总数（≥ 0）；必有。前端用「archivedTodosTotal − 已加载的终态卡数」显示「还有 N 张更早完成的任务」 |
+| archivedTodosNextCursor? | { updatedAt: integer(ms), id: string } | 快照里第 50 张终态卡的位置，作为 list-archived-todos 第一页的游标；终态卡不超过 50 张时省略，无默认值 |
+| topics[].messageCount | integer | 该话题存储里的消息总数（≥ 0）；必有 |
+| topics[].messagesOmitted | integer | 快照没带上的较早消息条数 = messageCount − messages.length；非活跃话题等于 messageCount |
+
+get-state 输入新增可选 activeTopicId（string，≤ 200 字符）：页面当前打开的话题 ID；没有打开的话题时省略，不传空串。该话题无论是否活跃都带最近 20 条消息；不存在或不属于当前用户/Profile 的 ID 被忽略。它会改变快照内容，所以并入 etag：带它时 etag = sha256(C2 etag + NUL + "topic:" + ID)，不带时 etag 与 C2 完全相同；切换话题后 etag 必变，不会返回 notModified。旧客户端不传它，行为与之前一致。
+
+| RPC | 输入 | 输出 |
+|---|---|---|
+| list-archived-todos | cursor?: { updatedAt, id }（省略 = 从最新开始）；limit?: 1–100，默认 40 | { items: 终态卡摘要[], nextCursor?: { updatedAt, id }, hasMore: boolean }；按 (updated_at, id) 倒序 Keyset 分页，不用 OFFSET；没有更多时省略 nextCursor |
+| list-topic-messages | topicId（必填，须属于当前 run.identity，否则报 Topic not found）；cursor?: { seq }；before?: integer（seq，与 cursor 二选一，cursor 优先）；limit?: 1–100，默认 40 | { items: 消息[]（按 seq 升序，可直接插到已有消息最前面）, nextCursor?: { seq }（本页最旧一条的 seq）, hasMore: boolean } |
+
+## `hostCapabilitiesOutput.recentAborts[]` (#158, optional)
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| at | integer (Unix ms) | yes | When the abort was recorded. |
+| stage | `launch` \| `probe` \| `stream` \| `settle` \| `rpc` | yes | Where: `sessions.run`, a liveness probe with an ended handle, a running turn stopped, end-of-run settlement, a page RPC. |
+| cause | `client-abort` \| `host-timeout` \| `host-cancel` \| `plugin-stop` | yes | Who ended it: the calling plugin call ended; a timeout (120 s RunContext or host wait); the host refused while the call was alive; the plugin itself (busy-poll guard). |
+| elapsedMs | integer ≥ 0 | yes | From the start of the call (stream: of the turn) to the abort. |
+| sessionId / runId / topicId | string | yes | Host session, last host run id of that session, Ekko ToDo topic; `''` when unknown. |
+| todoId | string | no | Card named by the call. |
+| rpc | string | no | RPC name for `stage=rpc`. |
+| detail | string ≤ 200 | no | Short error text. |
+
+Default: absent on builds before #158 (the Settings card then shows「暂无中断记录」). In memory only: a plugin reload empties it; nothing is migrated.
+
+### 四表保留期清理（#157 C3）
+
+只新增表与索引，不改已有列；旧数据无需迁移，`wake_log` 里的 `topic-adopt:*` 哨兵在打开数据库时一次性迁到 `topic_adopt_keys`（同一事务内逐条核对，核对不过整体回滚、留在原处继续生效）。`human` / `chief` 消息、`todos` 整行及其元数据 / spec / plan / evidence / timeline 永不删除。
+
+| 表.字段 | 类型 | 含义 |
+|---|---|---|
+| topic_adopt_keys.wake_key | TEXT 主键 | `topic-adopt:<topicId>`，话题项目「已决定」的永久哨兵（#118/#119/#121 去重用），从不清理 |
+| topic_adopt_keys.topic_id | TEXT | 话题 ID |
+| topic_adopt_keys.fired_at | INTEGER（毫秒） | 首次写入时间，迁移时原样保留 |
+| topic_adopt_keys.moved_from_wake_log | INTEGER 0/1 | 1 = 由旧 wake_log 迁来；默认 0 |
+| topic_messages_cold.* | id 主键、topic_id（外键，删话题级联）、user_id、profile、kind、seq、created_at、host_message_id、client_nonce、todo_id（默认 ''，卡片关联消息用；旧冷表开库时从 payload 回填）、raw_bytes、payload BLOB、moved_at | 冷表：payload 为整行 JSON 的 gzip；seq 以列为准（移位/重排只改列）；list-topic-messages 每页都按同一 seq 游标合并热冷两表读取；同一话题热冷两表共用一个 seq 空间，分配新 seq 取两表最大值 +1 |
+| retention_runs.* | id 自增、started_at、finished_at、ok 0/1、trigger、report_json | 每次清理一行，只留最近 30 行 |
+
+配置（plugin.json configSchema，单位天，0 = 跳过该表）：retentionEnabled 默认 true；retentionWakeLogDays 30；retentionWatchesDays 7；retentionSystemMessageDays 30；retentionColdMessageDays 60；retentionTodoTrimDays 30；retentionHourLocal 4（0–23 本地小时）；retentionBackupKeep 3；retentionAutoVacuumMigrate true。
+
+RPC get-retention-status（只读，输入 null）输出 retentionStatusOutput：enabled、hourLocal、五个天数、adoptKeys（哨兵行数）、running；lastRun 在从未运行时省略，否则含 startedAt / finishedAt / durationMs / ok / trigger / maxLockMs（单批写事务最长毫秒）/ wakeLogDeleted / watchesDeactivated / watchesDeleted / systemMessagesDeleted / messagesMovedCold / todosTrimmed / freelistBefore / freelistAfter / fileBytesBefore / fileBytesAfter / summary，及可选 error、backupPath、backupIntegrity。
+
+裁剪后的 diff 条目保留 path / additions / deletions，hunk 为空串并带 hunkTrimmed: true 与 note；裁剪后的 build chat 保留首条与最后 5 条（正文 ≤ 1000 字）并插入一条 retentionTrimmed: true 的系统说明。
+
+search-workspace 话题结果新增可选字段 messageSource（'hot' | 'cold'）：仅当 matchedField 为 messages 时出现，表示命中的消息在热表还是冷表（两边都命中取 hot，同一话题只出一条结果）。

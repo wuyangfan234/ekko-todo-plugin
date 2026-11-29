@@ -78,6 +78,8 @@ export const MAX_SPEC_CHARS = 20_000
 export const MAX_TITLE_CHARS = 200
 export const MAX_CHARTER_CHARS = 20_000
 export const MAX_TOPIC_MESSAGE_CHARS = 20_000
+// The board view carries at most this many newest messages per topic before global budget trimming (older ones stay in DB and are counted in messagesOmitted).
+export const MAX_TOPIC_MESSAGES_IN_VIEW = 40
 // The board view carries at most this many queued follow-ups per topic (the newest ones).
 export const MAX_QUEUED_ITEMS_IN_VIEW = 20
 
@@ -327,6 +329,111 @@ export function todoCardStub(td) {
     stubbed: true,
     stubbedFields,
   }
+}
+
+/**
+ * C1 (#152): build the exact same stub object as `todoCardStub(td)` from scalar view fields +
+ * SQL-computed stub summary + OCTET_LENGTH detail byte counts, without ever reading full
+ * diffs_json / build_chat_json / spec / plan / timeline_json / long evidence text into Node.
+ */
+export function todoCardStubFromSummary(scalarView, summary, detailBytes = {}) {
+  const stub = {}
+  for (const key of CARD_STUB_KEEP_KEYS) if (scalarView[key] !== undefined) stub[key] = scalarView[key]
+  const evidence = {}
+  for (const [key, value] of Object.entries(summary?.evidence && typeof summary.evidence === 'object' ? summary.evidence : {})) {
+    if (typeof value === 'number' || typeof value === 'boolean' || (typeof value === 'string' && value.length <= STUB_EVIDENCE_TEXT_CHARS)) evidence[key] = value
+  }
+  const question = clampQuestion(summary?.question)
+  const activeQuestion = question && question.active ? question : null
+  const hasFlag = {
+    spec: Number(detailBytes.spec || 0) > 0,
+    plan: Number(detailBytes.plan || 0) > 0,
+    diffs: Number(summary?.diffCount || 0) > 0,
+    buildChat: Boolean(summary?.hasBuildChat),
+    timeline: Boolean(summary?.hasTimeline),
+    evidence: hasContent(summary?.evidence),
+    question: !activeQuestion && hasContent(question) && Boolean(question.title || question.options?.length),
+    fallbackHistory: Boolean(summary?.hasFallbackHistory),
+  }
+  const stubbedFields = CARD_STUB_DETAIL_KEYS.filter(key => hasFlag[key])
+  return {
+    ...stub,
+    spec: '',
+    plan: '',
+    diffs: [],
+    buildChat: [],
+    timeline: [],
+    fallbackHistory: [],
+    evidence,
+    question: activeQuestion || { active: false, options: [] },
+    diffCount: Number(summary?.diffCount || 0),
+    hasPlan: Number(detailBytes.plan || 0) > 0,
+    stubbed: true,
+    stubbedFields,
+  }
+}
+
+/**
+ * C1 (#152): exact post-Stage-7 byte size of a snapshot (after non-stub trimming stages 1..7 have
+ * completed and right before Stage 8a starts stubbing finished/idle cards). Used by buildSnapshot to
+ * prove that pre-stubbing an oldest prefix of Stage 8a cannot cause Stages 1..7 to stop early.
+ */
+export function postStage7SnapshotBytes(snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.todos)) return 0
+  const maxTopicKeep = TOPIC_MESSAGE_KEEP_STEPS[TOPIC_MESSAGE_KEEP_STEPS.length - 1]
+  const maxQueuedChars = QUEUED_TEXT_KEEP_STEPS[QUEUED_TEXT_KEEP_STEPS.length - 1]
+  const maxChatKeep = Math.min(FINISHED_CHAT_KEEP, CARD_CHAT_KEEP_STEPS[CARD_CHAT_KEEP_STEPS.length - 1])
+  const maxTimelineKeep = CARD_TIMELINE_KEEP_STEPS[CARD_TIMELINE_KEEP_STEPS.length - 1]
+
+  let topics = Array.isArray(snapshot.topics) ? snapshot.topics : []
+  topics = topics.map(tp => {
+    if (!tp) return tp
+    let next = tp
+    if (Array.isArray(tp.messages) && tp.messages.length > maxTopicKeep) {
+      const dropped = tp.messages.length - maxTopicKeep
+      next = { ...next, messages: tp.messages.slice(-maxTopicKeep), messagesOmitted: Number(tp.messagesOmitted || 0) + dropped }
+    }
+    if (Array.isArray(next.queuedItems) && next.queuedItems.some(q => String(q?.text || '').length > maxQueuedChars)) {
+      next = {
+        ...next,
+        queuedItems: next.queuedItems.map(q => (String(q?.text || '').length > maxQueuedChars ? { ...q, text: clampText(q.text, maxQueuedChars), textTrimmed: true } : q)),
+      }
+    }
+    return next
+  })
+
+  let memories = Array.isArray(snapshot.memories) ? snapshot.memories : []
+  if (memories.length > MEMORIES_KEEP) {
+    const ranked = [...memories.keys()].sort((a, b) => {
+      const ma = memories[a] || {}
+      const mb = memories[b] || {}
+      if (Boolean(ma.pinned) !== Boolean(mb.pinned)) return ma.pinned ? -1 : 1
+      return (mb.updatedAt || 0) - (ma.updatedAt || 0) || a - b
+    })
+    const keepIdx = new Set(ranked.slice(0, MEMORIES_KEEP))
+    memories = memories.filter((_, i) => keepIdx.has(i))
+  }
+
+  const todos = snapshot.todos.map(td => {
+    if (!td || td.stubbed) return td
+    let next = td
+    if (Array.isArray(next.diffs) && next.diffs.some(d => d?.hunk)) {
+      next = { ...next, diffs: next.diffs.map(d => (d?.hunk ? { ...d, hunk: '', hunkOmitted: true } : d)) }
+    }
+    if (Array.isArray(next.buildChat) && next.buildChat.length > maxChatKeep) {
+      next = { ...next, buildChat: next.buildChat.slice(-maxChatKeep), buildChatTrimmed: true }
+    }
+    if (Array.isArray(next.timeline) && next.timeline.length > maxTimelineKeep) {
+      const dropped = next.timeline.length - maxTimelineKeep
+      next = { ...next, timeline: next.timeline.slice(-maxTimelineKeep), timelineOmitted: Number(next.timelineOmitted || 0) + dropped }
+    }
+    if (typeof next.plan === 'string' && Buffer.byteLength(next.plan) > MAX_PLAN_BYTES) {
+      next = { ...next, plan: clampUtf8(next.plan, MAX_PLAN_BYTES), planTrimmed: true }
+    }
+    return next
+  })
+
+  return byteLen({ ...snapshot, topics, memories, todos }) + FLAG_RESERVE_BYTES
 }
 
 export const TODO_DETAIL_BUDGET = 400_000

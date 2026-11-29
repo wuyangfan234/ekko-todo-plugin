@@ -22,6 +22,7 @@ import { copyText } from '../interaction.js'
 const KIND_LABEL = { chief: '总管', build: '构建', review: '审查' }
 const KIND_ORDER = ['chief', 'build', 'review']
 const KIND_TABS = [['all', '全部'], ...KIND_ORDER.map(k => [k, KIND_LABEL[k]])]
+const TRACE_PAGE_SIZE = 40
 const FILTERS = [
   ['all', '全部'],
   ['assistant', '回复'],
@@ -146,8 +147,9 @@ function TextStep({ step }) {
   )
 }
 
-export function SessionTraceView({ ctx, initialSessionId = '', onBack }) {
+export function SessionTraceView({ ctx, initialSessionId = '', onBack, onOpenTopic = null }) {
   const [sessions, setSessions] = useState([])
+  const [sessionsTruncated, setSessionsTruncated] = useState(false)
   const [selectedId, setSelectedId] = useState(initialSessionId)
   const [trace, setTrace] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -155,6 +157,8 @@ export function SessionTraceView({ ctx, initialSessionId = '', onBack }) {
   const [filter, setFilter] = useState('all')
   // Left list only: which session kind to show. Never touches selectedId.
   const [listKind, setListKind] = useState('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [visibleCount, setVisibleCount] = useState(TRACE_PAGE_SIZE)
   // Phones only (CSS hides the toggle above 780px): the session list folds away once a session is open,
   // so the timeline gets the screen instead of sitting under the list and the stats.
   const [listOpen, setListOpen] = useState(false)
@@ -168,6 +172,9 @@ export function SessionTraceView({ ctx, initialSessionId = '', onBack }) {
     try {
       const res = await ctx.rpc.call('get-session-trace', sid ? { sessionId: sid } : {})
       setSessions(res?.sessions || [])
+      if (res && typeof res.sessionsTruncated === 'boolean') {
+        setSessionsTruncated(res.sessionsTruncated)
+      }
       setTrace(res?.trace || null)
       setError('')
       if (!sid && res?.sessions?.length) setSelectedId(cur => cur || res.sessions[0].sessionId)
@@ -200,20 +207,41 @@ export function SessionTraceView({ ctx, initialSessionId = '', onBack }) {
     return all.filter(s => s.kind === filter)
   }, [trace, filter])
 
-  const grouped = useMemo(() => {
-    const g = { chief: [], build: [], review: [] }
-    for (const s of sessions) (g[s.kind] || (g[s.kind] = [])).push(s)
-    return g
-  }, [sessions])
+  const sortedSessions = useMemo(() => (
+    [...sessions].sort((a, b) => Number(b?.updatedAt || 0) - Number(a?.updatedAt || 0))
+  ), [sessions])
 
   const kindCounts = useMemo(() => {
-    const c = { all: 0 }
-    for (const k of KIND_ORDER) { c[k] = grouped[k]?.length || 0; c.all += c[k] }
+    const c = { all: 0, chief: 0, build: 0, review: 0 }
+    for (const s of sortedSessions) {
+      if (s?.kind in c) c[s.kind] += 1
+      c.all += 1
+    }
     return c
-  }, [grouped])
+  }, [sortedSessions])
   // A kind that empties out after a refresh falls back to 全部 so the list is never stuck on a disabled tab.
   const shownKind = kindCounts[listKind] ? listKind : 'all'
   const shownKinds = shownKind === 'all' ? KIND_ORDER : [shownKind]
+
+  const normalizedSearch = searchQuery.trim().toLowerCase()
+  const filteredSessions = useMemo(() => {
+    const byKind = shownKind === 'all' ? sortedSessions : sortedSessions.filter(s => s.kind === shownKind)
+    if (!normalizedSearch) return byKind
+    return byKind.filter(s => {
+      const hay = [s.label, s.topicTitle].filter(Boolean).join(' ').toLowerCase()
+      return hay.includes(normalizedSearch)
+    })
+  }, [sortedSessions, shownKind, normalizedSearch])
+
+  const visibleSessions = useMemo(() => (
+    normalizedSearch ? filteredSessions : filteredSessions.slice(0, visibleCount)
+  ), [filteredSessions, normalizedSearch, visibleCount])
+
+  const grouped = useMemo(() => {
+    const g = { chief: [], build: [], review: [] }
+    for (const s of visibleSessions) (g[s.kind] || (g[s.kind] = [])).push(s)
+    return g
+  }, [visibleSessions])
 
   const lastIdx = steps.length - 1
   const elapsed = trace ? Math.max(0, (trace.lastActiveAt || 0) - (trace.startedAt || 0)) : 0
@@ -259,14 +287,33 @@ export function SessionTraceView({ ctx, initialSessionId = '', onBack }) {
                 aria-selected={shownKind === kind}
                 disabled={!kindCounts[kind]}
                 className={`ot-seg-btn ek-trace-kind-tab ${shownKind === kind ? 'is-active' : ''}`}
-                onClick={() => setListKind(kind)}
+                onClick={() => { setListKind(kind); setVisibleCount(TRACE_PAGE_SIZE) }}
                 data-testid={`trace-kind-tab-${kind}`}
               >
                 <span className="ek-trace-kind-tab-label">{label}</span>
-                <span className="ek-trace-kind-tab-count">{kindCounts[kind]}</span>
               </button>
             ))}
           </div>
+          <div className="ek-trace-search-wrap">
+            <input
+              type="search"
+              className="ot-input ot-input--sm ek-trace-search"
+              placeholder="搜索编号、标题或话题"
+              aria-label="搜索编号、标题或话题"
+              value={searchQuery}
+              onChange={e => {
+                const val = e.target.value
+                setSearchQuery(val)
+                if (!val.trim()) setVisibleCount(TRACE_PAGE_SIZE)
+              }}
+              data-testid="trace-session-search"
+            />
+          </div>
+          {sessionsTruncated && (
+            <div className="ek-trace-truncated-note" data-testid="trace-sessions-truncated">
+              只显示最近 1000 个会话。
+            </div>
+          )}
           <div className="ek-trace-list">
             {shownKinds.map(kind => (
               grouped[kind]?.length ? (
@@ -283,12 +330,29 @@ export function SessionTraceView({ ctx, initialSessionId = '', onBack }) {
                     >
                       <span className={`ek-trace-dot ${s.running ? 'is-running' : ''}`} />
                       <span className="ek-trace-session-label">{s.label}</span>
+                      {s.archived ? <span className="ek-trace-archived-badge">已归档</span> : null}
                     </button>
                   ))}
                 </div>
               ) : null
             ))}
+            {!normalizedSearch && filteredSessions.length > visibleSessions.length && (
+              <div className="ek-trace-list-foot" data-testid="trace-list-foot">
+                <span className="ek-trace-list-count">已显示 {visibleSessions.length} / {filteredSessions.length}</span>
+                <button
+                  type="button"
+                  className="ot-btn ot-btn--sm ek-trace-show-more"
+                  onClick={() => setVisibleCount(c => c + TRACE_PAGE_SIZE)}
+                  data-testid="trace-show-more"
+                >
+                  再显示 {TRACE_PAGE_SIZE} 个
+                </button>
+              </div>
+            )}
             {!sessions.length && !loading && <div className="ek-trace-empty-side">暂无会话记录</div>}
+            {sessions.length > 0 && !filteredSessions.length && !loading && (
+              <div className="ek-trace-empty-side" data-testid="trace-search-empty">没有匹配的会话。</div>
+            )}
           </div>
         </aside>
 
@@ -339,9 +403,78 @@ export function SessionTraceView({ ctx, initialSessionId = '', onBack }) {
                 }}
                 data-testid="trace-timeline"
               >
-                {steps.length === 0 ? (
-                  <div className="ek-trace-placeholder">此筛选下没有记录</div>
-                ) : steps.map((st, i) => (
+                {trace.omittedOversizedCount > 0 && (
+                  <div className="ek-trace-omitted-note" data-testid="trace-omitted-note">
+                    已跳过 {trace.omittedOversizedCount} 条超长消息
+                  </div>
+                )}
+                {steps.length === 0 ? (() => {
+                  const hostStatus = trace.hostStatus || 'ok'
+                  const jumpSessionId = trace.latestSessionId
+                    || sessions.find(s => s.sessionId !== trace.sessionId && trace.topicId && s.topicId === trace.topicId)?.sessionId
+                    || sessions.find(s => s.sessionId !== trace.sessionId && s.kind === trace.kind)?.sessionId
+                    || sessions.find(s => s.sessionId !== trace.sessionId)?.sessionId
+                    || ''
+                  if (hostStatus === 'not_found') {
+                    return (
+                      <div className="ek-trace-placeholder ek-trace-empty-box" data-testid="trace-empty-not-found">
+                        <span>宿主中找不到该会话</span>
+                        {(jumpSessionId || (trace.topicId && onOpenTopic)) && (
+                          <div className="ek-trace-empty-actions">
+                            {jumpSessionId ? (
+                              <button
+                                type="button"
+                                className="ot-btn ot-btn--sm ek-trace-empty-action"
+                                data-testid="trace-jump-latest"
+                                onClick={() => { stickBottomRef.current = true; setFilter('all'); setSelectedId(jumpSessionId) }}
+                              >
+                                查看最近会话
+                              </button>
+                            ) : null}
+                            {trace.topicId && onOpenTopic ? (
+                              <button
+                                type="button"
+                                className="ot-btn ot-btn--sm ek-trace-empty-action"
+                                data-testid="trace-open-topic"
+                                onClick={() => onOpenTopic(trace.topicId)}
+                              >
+                                前往所属话题
+                              </button>
+                            ) : null}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  }
+                  if (hostStatus === 'unsupported') {
+                    return (
+                      <div className="ek-trace-placeholder ek-trace-empty-box" data-testid="trace-empty-unsupported">
+                        <span>当前宿主不提供会话记录读取</span>
+                      </div>
+                    )
+                  }
+                  if (hostStatus === 'error' && !(trace.steps || []).length) {
+                    return (
+                      <div className="ek-trace-placeholder ek-trace-empty-box" data-testid="trace-empty-error">
+                        <span>读取会话记录失败</span>
+                        <div className="ek-trace-empty-actions">
+                          <button
+                            type="button"
+                            className="ot-btn ot-btn--sm ek-trace-empty-action"
+                            data-testid="trace-retry"
+                            onClick={() => void load(selectedId)}
+                          >
+                            重试
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  }
+                  if (filter !== 'all') {
+                    return <div className="ek-trace-placeholder" data-testid="trace-empty-filtered">当前筛选下没有记录</div>
+                  }
+                  return <div className="ek-trace-placeholder" data-testid="trace-empty-no-records">该会话暂无记录</div>
+                })() : steps.map((st, i) => (
                   <div key={i} className="ek-trace-row">
                     <div className="ek-trace-rail">
                       <span className="ek-trace-time">{fmtClock(st.at)}</span>

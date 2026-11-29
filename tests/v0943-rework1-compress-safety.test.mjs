@@ -147,7 +147,7 @@ test('rework1: /clear copy says what the host does by default (display cleared, 
   const body = copy.body.join('')
   assert.match(body, /只清空宿主当前显示的对话/)
   assert.match(body, /数据库历史保留，大总管仍记得之前的对话/)
-  assert.match(body, /插件的聊天记录和任务卡片保留不动/)
+  assert.match(body, /插件的聊天记录和任务保留不动/)
   assert.doesNotMatch(body + meta.label, /删除|不再记得/)
   // The text that is sent is exactly `/clear` (host: "History in the database was not deleted.").
   const parsed = cmds.parseSlashCommand('/clear')

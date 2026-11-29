@@ -105,7 +105,7 @@ export function QuickChiefPopover({
         <button
           type="button"
           className={`ot-chief-line ${open ? 'is-open' : ''}`}
-          title={`总管：${chief.name} · ${chief.model || ENGINE_LABEL[chief.engine] || chief.engine} · 思考${effortMeta.label}（点击调整）`}
+          title={`总管：${chief.name} · ${chief.model || ENGINE_LABEL[chief.engine] || chief.engine} · 思考${effortMeta.label}`}
           data-testid="btn-chief-quick-config"
         >
           <AgentAvatar agent={chief} size={18} />
@@ -276,7 +276,7 @@ export function QuickChiefPopover({
 
             <div className="ot-qp-label">
               <ShieldCheck size={12} />
-              <span>总管最高权限（点击即时启停）</span>
+              <span>总管最高权限</span>
             </div>
             <div className="ot-auth-pills-grid">
               {[

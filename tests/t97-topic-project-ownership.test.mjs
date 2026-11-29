@@ -141,7 +141,7 @@ test('#97 create: an explicit topic of another project, of no project, or unknow
   const ctx = await setup()
   try {
     const { db, orch, run, call, alpha, beta, topicA, topicB, loose, count } = ctx
-    const before = { todos: count('todos'), watches: count('todo_watches'), topics: count('topics'), messages: count('topic_messages'), wakes: count('wake_log') }
+    const before = { todos: count('todos'), watches: count('todo_watches'), topics: count('topics'), messages: count('topic_messages'), wakes: count('wake_log') + count('topic_adopt_keys') }
     await assert.rejects(
       () => orch.createTodo(run, { projectId: beta.id, topicId: topicA.id, title: '挂到甲项目话题的乙项目卡' }),
       err => {
@@ -154,7 +154,7 @@ test('#97 create: an explicit topic of another project, of no project, or unknow
     await assert.rejects(() => orch.createTodo(run, { projectId: beta.id, topicId: 'topic-missing', title: '话题不存在' }), /话题不存在：topic-missing/)
     const viaTool = await call('create_todo', { project_id: alpha.id, topic_id: topicB.id, title: '工具入口同样拒绝' })
     assert.match(viaTool.thrown, /属于项目 beta，不能创建项目 alpha 的卡片/)
-    assert.deepEqual({ todos: count('todos'), watches: count('todo_watches'), topics: count('topics'), messages: count('topic_messages'), wakes: count('wake_log') }, before, 'no card, watch, topic, message or wake is left behind')
+    assert.deepEqual({ todos: count('todos'), watches: count('todo_watches'), topics: count('topics'), messages: count('topic_messages'), wakes: count('wake_log') + count('topic_adopt_keys') }, before, 'no card, watch, topic, message or wake is left behind')
     // Control: the topic of the project takes the card.
     const ok = await orch.createTodo(run, { projectId: beta.id, topicId: topicB.id, title: '同项目显式话题' })
     assert.equal(ok.todo.topicId, topicB.id)
@@ -823,7 +823,7 @@ test('#97 repair-topic-todos: dryRun stores nothing; the run moves every foreign
     sql('UPDATE todos SET phase = ? WHERE id = ?', 'building', busy.id)
     sql('UPDATE todos SET phase = ? WHERE id = ?', 'done', x2.id)
     const stored = () => ({
-      rows: { topics: count('topics'), messages: count('topic_messages'), watches: count('todo_watches'), wakes: count('wake_log') },
+      rows: { topics: count('topics'), messages: count('topic_messages'), watches: count('todo_watches'), wakes: count('wake_log') + count('topic_adopt_keys') },
       cards: [x1, x2, busy, g1, own].map(td => { const cur = db.getTodo(1, 'default', td.id); return [cur.topicId, cur.revision, cur.timeline.length] }),
     })
 
@@ -895,7 +895,7 @@ test('#97 repair-topic-todos before adoption (dryRun): a topic stored without a 
     for (const td of [b1, b2, a1]) moveRaw(td, orphan)
     for (const td of [l1, l2]) moveRaw(td, loose)
     assert.equal(db.getTopic(1, 'default', orphan.id).projectId, '')
-    const stored = () => JSON.stringify({ topics: count('topics'), messages: count('topic_messages'), watches: count('todo_watches'), wakes: count('wake_log'), project: db.getTopic(1, 'default', orphan.id).projectId, cards: cards.map(td => { const cur = db.getTodo(1, 'default', td.id); return [cur.topicId, cur.revision] }) })
+    const stored = () => JSON.stringify({ topics: count('topics'), messages: count('topic_messages'), watches: count('todo_watches'), wakes: count('wake_log') + count('topic_adopt_keys'), project: db.getTopic(1, 'default', orphan.id).projectId, cards: cards.map(td => { const cur = db.getTodo(1, 'default', td.id); return [cur.topicId, cur.revision] }) })
     const before = stored()
     const dry = await orch.repairTopicTodos(run, { topicId: orphan.id, dryRun: true })
     assert.deepEqual(dry.moved.map(e => [e.id, e.newTopicId]), [[a1.id, topicA.id]], 'only the card that is not of the project the topic will be adopted by')

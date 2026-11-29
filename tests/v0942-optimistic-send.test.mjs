@@ -113,7 +113,10 @@ test('v0.9.42: a failed launch keeps the message and writes a readable reason on
     assert.ok(emitted.some(e => e.reason === `topic.message.failed:${topic.id}`))
     const snap = await orch.getSnapshot(run)
     validateModel(contract, 'stateSnapshot', snap)
-    assert.equal(snap.topics.find(t => t.id === topic.id).messages.find(m => m.clientNonce === 'cn-fail-1').sendError, stored[0].sendError)
+    // C6A (#154): inactive topic (not running, no active todo) omits messages in snapshot; list-topic-messages delivers sendError.
+    assert.equal(snap.topics.find(t => t.id === topic.id).messagesOmitted, 1)
+    const page = orch.listTopicMessages(run, { topicId: topic.id, limit: 20 })
+    assert.equal(page.items.find(m => m.clientNonce === 'cn-fail-1').sendError, stored[0].sendError)
     assert.equal(db_topic(ctx, topic.id).isRunning, false)
 
     // Sending again (new nonce) after the cause is fixed works and leaves the failed one as it was.
@@ -188,7 +191,7 @@ test('v0.9.42: the contract accepts clientNonce and a database from 0.9.38 gains
     first.close()
     // Back to the 0.9.38 shape: no nonce / error columns, no nonce index.
     const raw = new DatabaseSync(join(dataDir, 'ekko-todo.sqlite'))
-    raw.exec('DROP INDEX idx_topic_msgs_nonce; DROP INDEX idx_topic_queue_nonce; ALTER TABLE topic_messages DROP COLUMN client_nonce; ALTER TABLE topic_messages DROP COLUMN send_error; ALTER TABLE topic_queue DROP COLUMN client_nonce;')
+    raw.exec('DROP INDEX idx_topic_msgs_nonce; DROP INDEX IF EXISTS idx_topic_msgs_send_err; DROP INDEX idx_topic_queue_nonce; ALTER TABLE topic_messages DROP COLUMN client_nonce; ALTER TABLE topic_messages DROP COLUMN send_error; ALTER TABLE topic_queue DROP COLUMN client_nonce;')
     raw.close()
     const db = createDatabase(dataDir, {})
     const old = db.getTopic(1, 'default', topic.id).messages
@@ -240,10 +243,15 @@ test('v0.9.42: the pending bubble is in the list at once and is replaced, never 
   assert.equal(mergeOptimisticMessages(acked, []), acked.messages)
 })
 
-test('v0.9.42: a send that became a queued follow-up is shown by the queue tray, not as a bubble', () => {
+test('v0.9.42 + #139: a send that became a queued follow-up stays visible in the chat timeline as queued (等待发送) without doubling', () => {
   const pending = [createPendingSend({ nonce: 'cn-q', topicId: 't1', text: '排队', now: 10, seq: 1 })]
-  const topic = { id: 't1', messages: [], queuedItems: [{ id: 'tq-1', text: '排队', clientNonce: 'cn-q' }] }
-  assert.deepEqual(mergeOptimisticMessages(topic, pending), [])
+  const topic = { id: 't1', messages: [], queuedItems: [{ id: 'tq-1', kind: 'user', text: '排队', clientNonce: 'cn-q', createdAt: 10 }, { id: 'tq-w', kind: 'wake', text: '内部唤醒通知', createdAt: 11 }] }
+  const merged = mergeOptimisticMessages(topic, pending)
+  assert.equal(merged.length, 1, 'queued user message stays visible; internal wake is excluded; pending copy is not doubled')
+  assert.equal(merged[0].text, '排队')
+  assert.equal(merged[0].queued, true)
+  assert.equal(merged[0].clientNonce, 'cn-q')
+  assert.equal(messageKey(merged[0]), 'n-cn-q')
   assert.deepEqual(prunePendingSends(pending, [topic]), [])
 })
 

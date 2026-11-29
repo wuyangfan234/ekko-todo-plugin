@@ -93,7 +93,7 @@ export function GithubAuthCard({
       const next = await onStartDeviceLogin()
       if (next) setAuthState(next)
     } catch (err) {
-      setError(err?.message || '无法启动 GitHub 网页授权，请改用访问令牌 (PAT) 连接')
+      setError(err?.message || '无法网页授权，请改用访问令牌。')
       setPatOpen(true)
     } finally {
       setDeviceLoading(false)

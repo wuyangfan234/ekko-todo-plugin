@@ -40,6 +40,21 @@
 //   not. Until then the chunks are shown as normal text; a chunk that stops matching ends the check and
 //   nothing is removed. Cost: on a long reasoning the duplicate stays on screen until the replay has
 //   covered half of it (instead of the first 32 units), then disappears.
+//
+// #135: the Studio chat-run bridge (the road the Chief session really uses) sends
+// `message.delta {run_id, delta, output}` and `message.interim {run_id, text, already_streamed, output}`
+// with no identity at all, so every reply frame of that road is an unidentified one. Before, such a
+// frame was appended whatever it was; an interim that closes text which was just streamed added the
+// same sentence a second time. Now:
+// - an unidentified `message.interim` closes the text streamed since the last unidentified seal and
+//   adds only what is not on screen (`sealLoose`); with `already_streamed: true` the comparison
+//   collapses whitespace like the identified seal does;
+// - an unidentified `message.delta` goes through the same structural replay check as the reasoning,
+//   against the open span and the span sealed last (`appendLoose`). A replay drops the old copy once it
+//   covers all of it (at least REPLAY_MIN_WHOLE units) or max(REPLAY_MIN_CHARS, half of it). Cost: the
+//   duplicate is on screen until then, and a reply that really repeats its own start that far loses
+//   the repeated copy in the live view (the saved message is not affected).
+// The reasoning is still folded into `buf.reasoning` (the status wording uses it) but is no longer drawn.
 import { createStreamLoopTracker, observeStreamTool } from '../shared/loop-guard.mjs'
 
 export const REPLAY_MIN_CHARS = 32
@@ -114,6 +129,116 @@ function appendUnidentified(buf, chunk) {
     else reply.base += chunk
   }
   buf.text += chunk
+}
+
+// Replaces the unidentified text from `from` to the end of `buf.text` with `next`. Returns false and
+// changes nothing when that tail is not the end of the block's last part (identified frames in between).
+function replaceUnidentifiedTail(buf, from, next) {
+  const old = buf.text.slice(from)
+  const reply = buf.reply && Array.isArray(buf.reply.segs) ? buf.reply : null
+  if (reply) {
+    const last = reply.segs.length - 1
+    const holder = last >= 0 ? reply.segs[last] : reply.base
+    if (!holder.endsWith(old)) return false
+    const kept = holder.slice(0, holder.length - old.length) + next
+    if (last >= 0) reply.segs[last] = kept
+    else reply.base = kept
+  }
+  buf.text = buf.text.slice(0, from) + next
+  return true
+}
+
+// #135: bookkeeping for unidentified reply text, `buf.loose = { prev, start, tail, base, len }`:
+// `start` is where the text after the last unidentified seal begins, `prev` where the span sealed last
+// begins, `tail`/`base` the text received since a suspected restart and the position it restarts from,
+// `len` the length of `buf.text` after the last unidentified frame. Anything else that changed
+// `buf.text` (an identified frame, a wipe in App.jsx) makes `len` differ, and the bookkeeping starts
+// over at the current end of the text.
+function looseOf(buf) {
+  const l = buf.loose
+  const len = buf.text.length
+  if (l && typeof l === 'object' && l.len === len && l.prev <= l.start && l.start <= len) return l
+  buf.loose = { prev: len, start: len, tail: '', base: len, len }
+  return buf.loose
+}
+
+function looseReplaced(buf, l, base) {
+  if (base < l.start) l.start = base
+  if (base < l.prev) l.prev = base
+  l.tail = ''
+  l.len = buf.text.length
+}
+
+// An unidentified `message.delta`. Same replay rule as the reasoning (see `appendReasoning`): when the
+// text starts over from the beginning of the open span, or of the span sealed last, the old copy is
+// dropped once the replayed part covers enough of it. Until then the chunk is shown as normal text.
+function appendLoose(buf, chunk) {
+  const l = looseOf(buf)
+  if (l.tail && buf.text.endsWith(l.tail) && l.base <= buf.text.length - l.tail.length) {
+    const prior = buf.text.slice(l.base, buf.text.length - l.tail.length)
+    const next = l.tail + chunk
+    if (prior.startsWith(next)) {
+      if (replayCovers(prior, next.length) && replaceUnidentifiedTail(buf, l.base, next)) {
+        looseReplaced(buf, l, l.base)
+      } else {
+        appendUnidentified(buf, chunk)
+        l.tail = next
+        l.len = buf.text.length
+      }
+      return
+    }
+    if (next.startsWith(prior) && overrunReplaces(prior, next) && replaceUnidentifiedTail(buf, l.base, next)) {
+      looseReplaced(buf, l, l.base)
+      return
+    }
+    // stopped matching: ordinary text; the chunk may still open a new check below
+  }
+  l.tail = ''
+  for (const base of l.start === l.prev ? [l.start] : [l.start, l.prev]) {
+    const prior = buf.text.slice(base)
+    if (!prior) continue
+    if (chunk.startsWith(prior) && overrunReplaces(prior, chunk) && replaceUnidentifiedTail(buf, base, chunk)) {
+      looseReplaced(buf, l, base)
+      return
+    }
+    if (prior.startsWith(chunk)) {
+      if (replayCovers(prior, chunk.length) && replaceUnidentifiedTail(buf, base, chunk)) {
+        looseReplaced(buf, l, base)
+        return
+      }
+      l.tail = chunk
+      l.base = base
+      break
+    }
+  }
+  appendUnidentified(buf, chunk)
+  l.len = buf.text.length
+}
+
+// An unidentified `message.interim` (the Studio chat-run bridge sends no identity): it closes the text
+// streamed since the last seal, it is not a new chunk. Only the part that is not on screen is added.
+function sealLoose(buf, text, alreadyStreamed) {
+  const l = looseOf(buf)
+  const pending = buf.text.slice(l.start)
+  let add = text
+  if (alreadyStreamed) {
+    const t = norm(text)
+    const p = norm(pending)
+    if (!t || (p && p.startsWith(t)) || norm(buf.text).endsWith(t)) add = ''
+    else if (p && t.startsWith(p)) add = unstreamedTail(pending, text)
+  } else if (pending && text.startsWith(pending)) {
+    add = text.slice(pending.length)
+  } else if (pending && pending.startsWith(text)) {
+    add = ''
+  }
+  if (add) appendUnidentified(buf, add)
+  // A re-sent seal has nothing open: the span sealed before stays the one a replay is compared with.
+  if (buf.text.length > l.start) {
+    l.prev = l.start
+    l.start = buf.text.length
+  }
+  l.tail = ''
+  l.len = buf.text.length
 }
 
 function upsertDelta(buf, turnId, segment, offset, chunk) {
@@ -259,7 +384,8 @@ export function applyStreamEvent(buf, rawEvt) {
     }
     if (chunk) {
       markActive(buf)
-      appendUnidentified(buf, chunk)
+      if (type === 'message.interim') sealLoose(buf, chunk, data.already_streamed === true)
+      else appendLoose(buf, chunk)
       return true
     }
   } else if (type === 'reasoning.delta') {

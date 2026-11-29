@@ -101,7 +101,7 @@ export const effortLabel = v => (v ? (EFFORT_NAME[String(v).toLowerCase()] || St
  *   (line numbers are those at the time of writing; the symbol names are what to search for)
  *   - src/server/orchestrator.mjs:2064-2066 `capChiefCfg`: the cap applies only while
  *     `chiefStrictOrchestration !== false` and `chiefEffortCap` is non-empty;
- *   - src/shared/chief-guard.mjs:125 `capReasoningEffort` (imported here, not copied): an unset level is pinned
+ *   - src/shared/chief-guard.mjs:129 `capReasoningEffort` (imported here, not copied): an unset level is pinned
  *     to the cap, a level above the cap becomes the cap;
  *   - src/server/db.mjs:646 `normalizeEffortCap(... ?? 'medium')`: a missing cap means 'medium'.
  * The snapshot carries no "effective effort" field (contracts are out of this card's scope), so the page
@@ -180,13 +180,13 @@ export const SETTING_EFFECT = {
   chiefStrict: '即改即存（开关与思考上限都是）。下一轮总管回复起生效。',
   charter: '点「保存」后写入。下一轮总管回复起生效。',
   chiefAuthority: '即改即存。总管下一次调用对应工具时生效；「参考宿主记忆」下一轮总管回复起生效。',
-  concurrency: '即改即存，立刻生效：正在执行的任务不受影响，排队的任务按新上限补位。',
-  cloneRoot: '点「保存」后写入（在输入框里按回车也会保存）。下一次从 GitHub 导入项目时生效，已导入的项目不搬动。',
-  sessionMode: '即改即存。之后新建的会话按新方式归类；已有会话点「整理历史会话」才会重新归类。',
-  sessionCategory: '点「保存」后写入。之后新建的会话用新分类名；已有会话点「整理历史会话」才会改。',
-  notify: '即改即存，立刻生效，只影响当前这个浏览器页面收到的提醒。',
-  stallSwitch: '即改即存。下一次巡检（几秒内）起生效。',
-  stall: '点「保存」后写入。下一次巡检（几秒内）起生效，正在计时的任务按新阈值重新判断。',
+  concurrency: '即改即存，立刻生效，新上限仅影响排队任务。',
+  cloneRoot: '点「保存」后写入。仅影响下次从 GitHub 导入的项目。',
+  sessionMode: '即改即存。新会话生效，旧会话需点「整理历史会话」。',
+  sessionCategory: '点「保存」后写入。新会话生效，旧会话需点「整理历史会话」。',
+  notify: '即改即存，立刻生效，仅影响当前浏览器页面。',
+  stallSwitch: '即改即存。下一次巡检起生效。',
+  stall: '点「保存」后写入。下次巡检起按新阈值判断。',
 }
 
 // ---- Board lanes -------------------------------------------------------------------------------------------
@@ -202,19 +202,47 @@ export function confirmLaneCounts(cards, waitingTopics = []) {
   return { total, human, chief: total - human }
 }
 
+/** 7-day visibility window for the done lane. Pure: caller injects `now` (ms); never reads Date.now(). */
+export const DONE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+
+function doneCardTimestamp(card) {
+  if (!card) return 0
+  const u = Number(card.updatedAt)
+  if (Number.isFinite(u) && u > 0) return u
+  const c = Number(card.createdAt)
+  return Number.isFinite(c) && c > 0 ? c : 0
+}
+
+/**
+ * Partition done-lane cards into those finished within the last 7x24h (`shown`) and older ones (`hidden`).
+ * Caller injects `now` in ms; this function never reads the system clock.
+ */
+export function doneLaneWindow({ cards = [], now } = {}) {
+  const list = Array.isArray(cards) ? cards : []
+  if (!Number.isFinite(now)) return { shown: [...list], hidden: [] }
+  const cutoff = now - DONE_WINDOW_MS
+  const shown = []
+  const hidden = []
+  for (const card of list) {
+    if (doneCardTimestamp(card) >= cutoff) shown.push(card)
+    else hidden.push(card)
+  }
+  return { shown, hidden }
+}
+
 /** What an empty lane says and which button it offers. Never just 「暂无」. */
 export function laneEmptyView({ laneId, hasFilters, boardEmpty }) {
   if (hasFilters) return { text: '没有符合筛选条件的任务。', action: 'clear', actionLabel: '清除筛选' }
   if (laneId === 'todo') {
     return {
-      text: boardEmpty ? '看板还是空的。新建一张任务，或在左侧对总管说一句目标，它会拆成任务放到这里。' : '没有等待开始的任务。',
+      text: boardEmpty ? '看板还是空的，新建任务或在左侧告诉总管目标。' : '没有等待开始的任务。',
       action: 'create',
       actionLabel: '新建任务',
     }
   }
-  if (laneId === 'doing') return { text: '没有正在执行的任务。派工后的任务会出现在这里。', action: '', actionLabel: '' }
-  if (laneId === 'confirm') return { text: '没有等你或总管处理的任务。构建完成、需要验收或合并时会出现在这里。', action: '', actionLabel: '' }
-  return { text: '还没有完成的任务。合并或验收后的任务会出现在这里。', action: '', actionLabel: '' }
+  if (laneId === 'doing') return { text: '没有正在执行的任务。', action: '', actionLabel: '' }
+  if (laneId === 'confirm') return { text: '没有需要处理的任务。', action: '', actionLabel: '' }
+  return { text: '已完成仅显示最近七天的。', action: '', actionLabel: '' }
 }
 
 /**

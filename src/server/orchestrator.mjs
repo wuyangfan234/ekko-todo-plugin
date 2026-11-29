@@ -3,6 +3,7 @@ import { basename, extname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { transitionTodoPhase, canTransition } from './state-machine.mjs'
+import { normalizeRetentionConfig, summarizeRetention } from './retention.mjs'
 import {
   inspectRepo,
   parseGithubRepoInput,
@@ -37,14 +38,18 @@ import {
 import {
   MAX_CHARTER_CHARS, MAX_CHAT_ENTRIES, MAX_CHAT_ENTRY_CHARS, MAX_LAST_ERROR_CHARS, MAX_PLAN_BYTES, MAX_QUEUED_ITEMS_IN_VIEW,
   MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_TITLE_CHARS, MAX_QUESTION_TEXT_CHARS, MAX_QUEUED_TEXT_CHARS,
-  MAX_AGENT_REF_CHARS, MAX_SYSTEM_PROMPT_CHARS, assertMaxLength, MAX_CLONE_ROOT_CHARS, MAX_TAG_CHARS, MAX_TAGS, MAX_TOPIC_TITLE_CHARS, clampTags, MAX_SPEC_CHARS, MAX_TITLE_CHARS, MAX_TOPIC_MESSAGE_CHARS, PROJECT_TEXT_LIMITS, clampBrief, clampOptions, findOptionById, clampBuildChat, clampQuestion, clampText, clampUtf8, fitSnapshotBudget, fitTodoDetail,
+  MAX_AGENT_REF_CHARS, MAX_SYSTEM_PROMPT_CHARS, assertMaxLength, MAX_CLONE_ROOT_CHARS, MAX_TAG_CHARS, MAX_TAGS, MAX_TOPIC_TITLE_CHARS, clampTags, MAX_SPEC_CHARS, MAX_TITLE_CHARS, MAX_TOPIC_MESSAGE_CHARS, MAX_TOPIC_MESSAGES_IN_VIEW, PROJECT_TEXT_LIMITS, SNAPSHOT_BUDGET, TODO_DETAIL_BUDGET, clampBrief, clampOptions, findOptionById, clampBuildChat, clampQuestion, clampText, clampUtf8, fitSnapshotBudget, fitTodoDetail, postStage7SnapshotBytes, todoCardStubFromSummary,
 } from './diff-budget.mjs'
 import { collectPluginSessions, readHermesSessionUsage, sessionUsageToRecords } from './session-usage.mjs'
+import { TRACE_MAX_SESSIONS, aggregateMessageRunUsage, fetchHostSessionTracePages, fitSessionTraceBudget, pickFallbackTraceSession } from './session-trace.mjs'
+import { buildHostCapabilitiesReport, extractHostList, hasHostMethod, invokeHostSession, safeHostSessionCall } from './host-compat.mjs'
 import { computeNextRunAt, formatScheduleRuleLabel } from './schedule-engine.mjs'
 import { probeSingleQuotaProvider, readLocalTokenUsageSummary } from './quota-engine.mjs'
 import { getTeamPreset } from './team-presets.mjs'
 import { AVATAR_UPLOAD_SPEC } from './avatars.mjs'
 import { clipChars, runDeterministicTestGate } from './gate-runner.mjs'
+import { createRunEndQueue, isRunEndEvent } from './run-end-queue.mjs'
+import { RUN_FLAG_STALE_MS, shouldEndStaleRunFlag, todoProbeDecision, topicProbeDecision } from './run-liveness.mjs'
 import { readableLaunchFailure } from './launch-failure.mjs'
 import { DESCRIBE_ONLY_LIMIT, detectChiefLoop, formatLoopStopNotice, isDescribeTool, isLoopStopNotice, isSchemaOnlyTool } from '../shared/loop-guard.mjs'
 import { checkModelInCatalog, normalizeModelRef } from '../shared/model-ref.mjs'
@@ -52,7 +57,8 @@ import { DEFAULT_AGENT_TURNS, hostTurnBudget, turnRunOptions } from '../shared/t
 import { MAX_DELIVERABLE_CHARS, hasTextDeliverable, inferTodoKind, isNoCodeKind, isSubstantiveReport } from '../shared/todo-kind.mjs'
 import { judgeTextDeliverable } from './text-deliverable.mjs'
 import { CHIEF_IDLE_BREAK_AT, CHIEF_IDLE_HINT_AT, classifyChiefRound, formatChiefIdleBreak, formatChiefIdleHint, formatChiefReadOnlyNudge, formatChiefResumeExhausted } from '../shared/chief-guard.mjs'
-import { CHIEF_MAX_ANNOUNCE_NUDGES, baseToolName, capReasoningEffort, createChiefTurnTracker, detectEkkoToolsMissing, formatChiefAnnounceNotice, formatChiefAnnounceNudge, formatChiefGuardNotice, formatEkkoToolsMissingNotice, isHostEmptyPlaceholder, observeChiefTool } from '../shared/chief-guard.mjs'
+import { CHIEF_MAX_ANNOUNCE_NUDGES, baseToolName, capReasoningEffort, createChiefTurnTracker, detectEkkoToolsMissing, formatChiefAnnounceNotice, formatChiefAnnounceNudge, formatChiefGuardNotice, formatEkkoToolsMissingNotice, isCommandInspectableTool, isHostEmptyPlaceholder, observeChiefTool } from '../shared/chief-guard.mjs'
+import { CHIEF_MAX_MEMORY_CORRECTIONS, formatChiefHostMemoryDeny, formatChiefMemoryCorrection, formatChiefMemoryNotice, hostMemoryToolIn, observeChiefHostMemory } from '../shared/chief-guard.mjs'
 import {
   classifyModelFailure,
   resolveActiveConfig,
@@ -144,7 +150,7 @@ function isHostFailedTurnRow(m) {
 }
 
 function normalizeHostMessages(res) {
-  const list = Array.isArray(res?.messages) ? res.messages : []
+  const list = extractHostList(res, ['messages', 'items', 'data'])
   return list.map(m => {
     const failedTurn = isHostFailedTurnRow(m)
     return {
@@ -463,7 +469,9 @@ function guardDisposedDb(db, isDisposed) {
   })
 }
 
-export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3000, instructionDedupeMs = 60000, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5000, mergeWorktreeBranchImpl = mergeWorktreeBranch }) {
+export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, pluginVersion = '', settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3000, instructionDedupeMs = 60000, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5000, mergeWorktreeBranchImpl = mergeWorktreeBranch }) {
+  let hostStartupCheck = null
+  const setStartupCheck = snapshot => { hostStartupCheck = snapshot || null }
   // #68: lifecycle of this instance. `disposeController` aborts the test gates it started; `inflightMerges`
   // holds a token per merge that is still running, marked `abandoned` by dispose() so it writes nothing.
   let disposed = false
@@ -498,6 +506,110 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   const buildSlotReservations = new Map()
   // Topics whose Chief turn is being launched right now (claim taken synchronously before any await).
   const launchingTopics = new Set()
+  // P0-1: run ends accepted by the event callback, settled by the `run-end` scheduler action.
+  const runEnds = createRunEndQueue({ clock })
+  const RUN_END_BATCH_MS = Math.max(1000, Number(config.runEndBatchMs) || 60000)
+  // P0-1: test gates run in the background, outside any host call budget. todoId -> { key, promise, done, result }.
+  const gateRuns = new Map()
+  const GATE_INLINE_WAIT_MS = Math.max(0, Number(config.gateInlineWaitMs ?? 20000))
+  // P0-2 / P0-3: sessionId -> clock() of its last host event; topicId -> { at, topicUpdatedAt } of the last
+  // probe that found it idle; topicId -> clock() since when every probe of its running session said "unknown".
+  const hostEventAt = new Map()
+  const topicIdleProbes = new Map()
+  const runFlagUnknownSince = new Map()
+  const runFlagStaleMs = Math.max(1000, Number(config.runFlagStaleMs) || RUN_FLAG_STALE_MS)
+  // #158: the last host run id seen per session (events carry it in run.identity.runId or data.run_id), so an
+  // abort can be logged with sessionId / runId / topicId even when the launch call itself got no answer.
+  const lastRunIdBySession = new Map()
+  // #158: recent aborts (in memory, newest last) for the `run aborted` log and Settings › 运行环境.
+  const recentAborts = []
+  const MAX_RECENT_ABORTS = 30
+  // #158: Chief launches whose starting call ended mid-flight (third state "detached"): topicId -> entry.
+  // A host event of the session confirms the launch; a reconcile that finds the session idle without any
+  // event since then resolves it as not delivered (the wake goes back to the queue, the bubble gets a reason).
+  const detachedLaunches = new Map()
+  const DETACHED_LAUNCH_GRACE_MS = Math.max(0, Number(config.detachedLaunchGraceMs ?? 30000))
+
+  // #158: who ended a call. `client-abort`: the plugin call that carried the request ended (browser closed the
+  // RPC, or the plugin instance was disposed); `host-timeout`: a timeout (the 120 s RunContext budget, or the
+  // host's own wait); `host-cancel`: the host refused with an abort while our call was still alive.
+  function classifyAbortCause(run, err) {
+    const reason = run?.signal?.aborted ? run.signal.reason : null
+    if (reason && (reason?.name === 'TimeoutError' || /timed?\s*out|timeout/i.test(String(reason?.message || '')))) return 'host-timeout'
+    if (run?.signal?.aborted) return 'client-abort'
+    const msg = String(err?.message || err || '')
+    if (err?.name === 'TimeoutError' || /timed?\s*out|timeout/i.test(msg)) return 'host-timeout'
+    return 'host-cancel'
+  }
+
+  function isAbortLikeError(err) {
+    return err?.name === 'AbortError' || err?.name === 'TimeoutError' || /abort|timed?\s*out|timeout/i.test(String(err?.message || err || ''))
+  }
+
+  // #158: one `run aborted` record. The ids are written into the message text as well: the host server log
+  // keeps only the text, not the data object.
+  function recordRunAbort(run, { stage, cause, elapsedMs = 0, sessionId = '', runId = '', topicId = '', todoId = '', rpc = '', detail = '' }) {
+    const userId = Number(run?.identity?.userId ?? 0)
+    const profile = String(run?.identity?.profile || 'default')
+    const sid = String(sessionId || '')
+    const rid = String(runId || (sid ? lastRunIdBySession.get(sid) : '') || '')
+    let tid = String(topicId || '')
+    if (!tid && sid) { try { tid = String(db.findTopicBySessionId(sid)?.topicId || '') } catch {} }
+    const entry = {
+      at: Date.now(),
+      stage: String(stage || 'launch'),
+      cause: String(cause || 'host-cancel'),
+      elapsedMs: Math.max(0, Math.round(Number(elapsedMs) || 0)),
+      sessionId: sid,
+      runId: rid,
+      topicId: tid,
+      ...(todoId ? { todoId: String(todoId) } : {}),
+      ...(rpc ? { rpc: String(rpc).slice(0, 80) } : {}),
+      ...(detail ? { detail: String(detail).slice(0, 200) } : {}),
+    }
+    recentAborts.push({ ...entry, userId, profile })
+    if (recentAborts.length > MAX_RECENT_ABORTS) recentAborts.splice(0, recentAborts.length - MAX_RECENT_ABORTS)
+    try {
+      log?.warn?.(
+        `run aborted: stage=${entry.stage} cause=${entry.cause} elapsedMs=${entry.elapsedMs} topicId=${tid || '-'} sessionId=${sid || '-'} runId=${rid || '-'}${rpc ? ` rpc=${rpc}` : ''}${todoId ? ` todoId=${todoId}` : ''}`,
+        { stage: entry.stage, cause: entry.cause, elapsedMs: entry.elapsedMs, sessionId: sid, runId: rid, topicId: tid, ...(todoId ? { todoId } : {}), ...(rpc ? { rpc } : {}) },
+      )
+    } catch {}
+    return entry
+  }
+
+  // #158: an RPC whose call ended with an abort (the host logs it as a bare "This operation was aborted",
+  // without any id). Recorded here with the RPC name and the topic / card the input names.
+  function recordRpcAbort(run, rpcName, input, err, elapsedMs = 0) {
+    if (!run?.signal?.aborted && !isAbortLikeError(err)) return null
+    const src = input && typeof input === 'object' ? input : {}
+    const todoId = String(src.todoId || '')
+    let topicId = String(src.topicId || '')
+    let sessionId = ''
+    try {
+      if (topicId) sessionId = String(db.getTopic(run.identity.userId, run.identity.profile, topicId)?.chiefSessionId || '')
+      else if (todoId) {
+        const todo = db.getTodo(run.identity.userId, run.identity.profile, todoId)
+        topicId = String(todo?.topicId || '')
+        sessionId = String(todo?.buildSessionId || todo?.reviewSessionId || '')
+      }
+    } catch {}
+    return recordRunAbort(run, { stage: 'rpc', cause: classifyAbortCause(run, err), elapsedMs, sessionId, topicId, todoId, rpc: rpcName, detail: String(err?.message || err || '') })
+  }
+
+  function listRecentAborts(run, limit = 10) {
+    const userId = Number(run?.identity?.userId ?? 0)
+    const profile = String(run?.identity?.profile || 'default')
+    return recentAborts
+      .filter(e => e.userId === userId && e.profile === profile)
+      .slice(-limit)
+      .reverse()
+      .map(({ userId: _u, profile: _p, ...rest }) => rest)
+  }
+  // P0-2: background probes may wait longer than probes on a user's click (fewer false "unknown").
+  const RECONCILE_PROBE_MS = Math.max(300, Number(config.reconcileProbeMs) || 2500)
+  const liveChatSyncedAt = new Map() // todoId -> clock() of the last live progress copy without a probe
+  const LIVE_CHAT_SYNC_MS = 15000
   // 0.9.42: a send call answers after at most this long; the launch goes on in the background. The host can
   // hold `sessions.run` for 120 s (a run sent into a busy session) and the caller's own RPC times out first.
   // 0.9.65: sendBudgetMs is no longer used (the send waits for its delivery); accepted for old callers.
@@ -617,7 +729,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (categoryIdCache.has(cacheKey)) return categoryIdCache.get(cacheKey)
     try {
       const listed = await req('/api/studio/session-categories', { method: 'GET' }).catch(() => null)
-      const cats = Array.isArray(listed?.categories) ? listed.categories : []
+      const cats = extractHostList(listed, ['categories', 'items', 'data'])
       const existing = cats.find(c => String(c?.name || '').trim().toLowerCase() === cleanName.toLowerCase())
       if (existing?.id) {
         categoryIdCache.set(cacheKey, Number(existing.id))
@@ -681,8 +793,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   function scheduleBackgroundSessionIsolation(run, { userId, profile, settings, wait = false } = {}) {
     const stateKey = `${userId}:${profile}`
-    const topics = db.listTopics(userId, profile, { includeArchived: true })
-    const todos = db.listTodos(userId, profile)
+    const topics = db.listTopics(userId, profile, { includeArchived: true, includeMessages: false })
+    const todos = db.listTodosLight(userId, profile)
     const sessionIds = new Set()
     for (const tp of topics) {
       if (tp.chiefSessionId) sessionIds.add(tp.chiefSessionId)
@@ -804,24 +916,70 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
+  // #158: the third launch state. The topic stays running (set by the caller as for a started run) and the user
+  // reads that the request was cut off, not that the Chief was interrupted. Resolved by a host event of the
+  // session (confirmed) or by the reconcile loop (resolveDetachedLaunch).
+  const DETACHED_LAUNCH_NOTICE = '⚠️ 启动请求已断开（发起它的插件调用提前结束），总管会话可能仍在运行；插件会在后台核实，不必重发。'
+  function noteDetachedLaunch(run, userId, profile, topicId, sessionId, { bubbleId = '', wakeText = '' } = {}) {
+    detachedLaunches.set(topicId, { userId, profile, sessionId, at: clock(), bubbleId, wakeText })
+    if (detachedLaunches.size > 200) detachedLaunches.delete(detachedLaunches.keys().next().value)
+    try { db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: DETACHED_LAUNCH_NOTICE, progressNotice: DETACHED_LAUNCH_NOTICE }) } catch {}
+    emitUpdated(run, `chief.launch.detached:${topicId}`)
+  }
+
+  function confirmDetachedLaunch(sessionId) {
+    for (const [topicId, entry] of detachedLaunches) {
+      if (entry.sessionId === sessionId) detachedLaunches.delete(topicId)
+    }
+  }
+
+  // Called when a fresh handle finds the session idle (or its running flag stale). No host event of the
+  // session has arrived since the detached launch: it did not land. Nothing is lost: a wake goes back to the
+  // queue, a user message keeps its bubble with the reason written on it.
+  function resolveDetachedLaunch(run, userId, profile, topicId) {
+    const entry = detachedLaunches.get(topicId)
+    if (!entry || entry.userId !== userId || entry.profile !== profile) return false
+    if (clock() - entry.at < DETACHED_LAUNCH_GRACE_MS) return false
+    detachedLaunches.delete(topicId)
+    if (entry.wakeText) db.enqueueTopicItem(userId, profile, topicId, { kind: 'wake', text: entry.wakeText })
+    if (entry.bubbleId) db.setTopicMessageSendError(userId, profile, topicId, entry.bubbleId, '启动请求断开后，宿主没有确认收到这条消息，请重发')
+    try { log?.warn?.(`Detached Chief launch was not confirmed by the host: topicId=${topicId} sessionId=${entry.sessionId}`, { topicId, sessionId: entry.sessionId, runId: lastRunIdBySession.get(entry.sessionId) || '', requeuedWake: Boolean(entry.wakeText) }) } catch {}
+    emitUpdated(run, `chief.launch.unconfirmed:${topicId}`)
+    return true
+  }
+
   /**
    * Start a host session run (wait:false). The host RPC can abort with a client-side timeout even though
    * the run was actually accepted. On timeout/abort we probe the live session: if it is working, treat the
    * launch as successful instead of marking the todo/topic as a terminal failure.
    */
-  async function launchSessionRun(run, sessionId, input, options) {
+  async function launchSessionRun(run, sessionId, input, options, launchCtx = {}) {
     const startedAt = Date.now()
+    const topicId = String(launchCtx?.topicId || '')
+    const todoId = String(launchCtx?.todoId || '')
+    // #158: a call already ended before the request is sent never reaches the host (fetch rejects at once):
+    // nothing was started. Only an abort that lands while the request is in flight leaves the run unknown.
+    const preAborted = Boolean(run?.signal?.aborted)
     try {
-      return await run.host.sessions.run(sessionId, input, options)
+      const res = await invokeHostSession(run?.host, 'run', [sessionId, input, options], { required: true })
+      return res.value
     } catch (err) {
       const msg = String(err?.message || err || '')
       // 0.9.65: the reason goes into the message text too: the host log keeps only the text, not the data.
       const callEnded = Boolean(run?.signal?.aborted)
-      log?.warn?.(`sessions.run rejected: ${msg.slice(0, 300)}${callEnded ? '（发起这次启动的插件调用已结束）' : ''}`, { sessionId, ms: Date.now() - startedAt, error: msg.slice(0, 300), callEnded })
+      const ids = `${topicId ? ` topicId=${topicId}` : ''}${todoId ? ` todoId=${todoId}` : ''} sessionId=${sessionId || '-'}`
+      log?.warn?.(`sessions.run rejected: ${msg.slice(0, 300)}${callEnded ? '（发起这次启动的插件调用已结束）' : ''}${ids}`, { sessionId, runId: lastRunIdBySession.get(sessionId) || '', topicId, ...(todoId ? { todoId } : {}), ms: Date.now() - startedAt, error: msg.slice(0, 300), callEnded })
       // The host refused because this session already has a live run: the work is in progress, not failed.
       if (/already running/i.test(msg)) return { run_id: '', recoveredFromTimeout: true, alreadyRunning: true }
       if (!/abort|timed?\s*out|timeout/i.test(msg)) throw err
-      // #64 (C06): the call that started this launch has ended, so the host cancelled the run with it. Nothing
+      recordRunAbort(run, { stage: 'launch', cause: classifyAbortCause(run, err), elapsedMs: Date.now() - startedAt, sessionId, topicId, todoId, detail: msg })
+      // #158: third state. The request was sent and the call ended while it was in flight: the host may well
+      // have started the run (a wait:false run outlives the request). Neither success nor failure: the caller
+      // keeps the topic running, tells the user, and the reconcile loop (fresh handle + host events) settles it.
+      if (callEnded && !preAborted && launchCtx?.detachOnAbort) {
+        return { run_id: lastRunIdBySession.get(sessionId) || '', detached: true, launchState: 'detached' }
+      }
+      // #64 (C06): the call that started this launch had ended before the request went out. Nothing
       // was started and probing with the same dead handle can only be refused too (it answered "unknown,
       // assume working" and the refused launch passed for a started one). Throw: every caller then takes
       // its failure path (a wake is queued, a queued card stays queued) and a fresh handle retries.
@@ -842,10 +1000,34 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
+  // #158: the probe of a handle whose call has ended. Not "unknown, assume working" (#64: a dead handle must not
+  // fail open), but not a blind "not working" either: a session whose run this process saw start and that has
+  // sent a host event within the stale window is working by evidence (host events do not depend on the handle).
+  function endedHandleProbe(run, sessionId) {
+    const act = sessionActivity.get(sessionId)
+    const lastEvent = hostEventAt.get(sessionId) || 0
+    const evidence = Boolean(act?.running && lastEvent && clock() - lastEvent < runFlagStaleMs)
+    recordProbeAbort(run, sessionId)
+    return evidence
+      ? { known: false, isWorking: true, runStartedAt: Number(act?.startedAt || 0), handleEnded: true, evidence: 'host-events' }
+      : { known: false, isWorking: false, runStartedAt: 0, handleEnded: true }
+  }
+
+  // At most one `probe` abort record per session and minute: reconcile ticks would repeat it.
+  const probeAbortNotedAt = new Map()
+  function recordProbeAbort(run, sessionId) {
+    const now = Date.now()
+    if (now - (probeAbortNotedAt.get(sessionId) || 0) < 60000) return
+    probeAbortNotedAt.set(sessionId, now)
+    if (probeAbortNotedAt.size > 200) probeAbortNotedAt.delete(probeAbortNotedAt.keys().next().value)
+    recordRunAbort(run, { stage: 'probe', cause: classifyAbortCause(run, null), sessionId })
+  }
+
   async function probeSessionWorking(run, sessionId, { timeoutMs = 1800 } = {}) {
     if (!sessionId) return { known: false, isWorking: false, runStartedAt: 0 }
     // #64 (C06): a handle whose call has ended can tell nothing; its refusals are not "the host cannot tell".
-    if (run?.signal?.aborted) return { known: false, isWorking: false, runStartedAt: 0, handleEnded: true }
+    // #158: but the host's own events can: they arrive on the plugin's event bus, not through this handle.
+    if (run?.signal?.aborted) return endedHandleProbe(run, sessionId)
 
     // 1. Live socket `resumed` probe — exact authoritative source of `sessionMap.get(id).isWorking` on Ekko Studio
     if (typeof run?.host?.sessions?.connect === 'function') {
@@ -883,7 +1065,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
     // 2. Fallback HTTP detail check (used in unit tests / mock hosts that expose explicit running booleans)
     const detail = await run?.host?.sessions?.get?.(sessionId).catch(() => null)
-    if (run?.signal?.aborted) return { known: false, isWorking: false, runStartedAt: 0, handleEnded: true }
+    if (run?.signal?.aborted) return endedHandleProbe(run, sessionId)
     if (!detail || typeof detail !== 'object') {
       return { known: false, isWorking: true, runStartedAt: 0 }
     }
@@ -913,7 +1095,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
     try {
       const res = await run?.host?.agents?.list?.()
-      const agents = Array.isArray(res?.agents) ? res.agents : []
+      const agents = extractHostList(res, ['agents', 'items', 'data'])
       const mapped = agents.map(a => ({
         id: String(a.id || ''),
         name: String(a.name || a.id || ''),
@@ -1083,7 +1265,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
         if (!models.length && run?.host?.models?.list) {
           const listed = await run.host.models.list().catch(() => null)
-          const data = Array.isArray(listed?.data) ? listed.data : []
+          const data = extractHostList(listed, ['data', 'models', 'items'])
           for (const item of data) {
             const rawId = String(item.id || '')
             const ownedBy = String(item.owned_by || '')
@@ -1117,7 +1299,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         }
       } else if (run?.host?.agents?.models) {
         const res = await run.host.agents.models(cleanEngine, Boolean(refresh))
-        const rawModels = Array.isArray(res?.models) ? res.models : []
+        const rawModels = extractHostList(res, ['models', 'data', 'items'])
         const models = rawModels
           .filter(m => !m.hidden)
           .map(m => ({
@@ -1168,8 +1350,154 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
-  async function getSnapshot(run) {
-    return fitSnapshotBudget(await buildSnapshot(run))
+  async function getSnapshot(run, opts = null) {
+    return fitSnapshotBudget(await buildSnapshot(run, opts))
+  }
+
+  /**
+   * C2 (#153): Cheap deterministic state etag for conditional get-state short-circuiting.
+   * Combines the single-SQL DB aggregate fingerprint with in-memory runtime overlays that enter
+   * buildSnapshot(), deliberately excluding wall-clock/duration fields (checkedAt, now, stall.silentMs)
+   * so repeated reads without writes always yield the exact same hex digest.
+   */
+  function computeStateEtag(run) {
+    const { userId, profile } = run.identity
+    const dbFp = db.getSnapshotFingerprint(userId, profile)
+    const engCached = liveEnginesCache.get(profile)?.value
+    const ghCached = ghProbeCache.get(`${userId}:${profile}`)?.value
+    const ghDevice = getGithubDeviceLoginStatus()
+    const isoSync = isolationSyncState.get(`${userId}:${profile}`)
+
+    const activeSessions = []
+    for (const [sid, act] of sessionActivity.entries()) {
+      if (!act) continue
+      activeSessions.push(`${sid}:${act.running ? 1 : 0}:${act.stage || ''}:${act.activeTool || ''}:${act.toolCount || 0}:${act.startedAt || 0}:${act.updatedAt || 0}`)
+    }
+    activeSessions.sort()
+
+    const activeMerges = []
+    for (const [tid, act] of todoMergeActivity.entries()) {
+      if (!act) continue
+      activeMerges.push(`${tid}:${act.running ? 1 : 0}:${act.stage || ''}:${act.activeTool || ''}:${act.toolCount || 0}:${act.startedAt || 0}`)
+    }
+    activeMerges.sort()
+
+    const launching = [...launchingTopics].sort()
+    const launchingMsgs = [...launchingMessages.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}=${v}`)
+    const locks = []
+    for (const tid of compressLocks.keys()) {
+      const lock = compressLockOf(tid)
+      if (lock) locks.push(`${tid}=${lock.since}`)
+    }
+    locks.sort()
+
+    // Exclude clock()-derived silentMs from etag so consecutive reads with no writes remain stable.
+    const stalls = []
+    for (const [tid, entry] of buildActivity.entries()) {
+      if (!entry) continue
+      stalls.push(`${tid}:${entry.suspicious ? 1 : 0}:${entry.lastActivityAt || 0}`)
+    }
+    stalls.sort()
+
+    const payload = JSON.stringify([
+      dbFp.todos_sig || '',
+      dbFp.topics_sig || '',
+      dbFp.topic_msgs_sig || '',
+      dbFp.topic_msgs_err_sig || '',
+      dbFp.topic_msgs_q_sig || '',
+      dbFp.topic_msgs_todo_n || 0,
+      dbFp.topic_queue_sig || '',
+      dbFp.todo_watches_sig || '',
+      dbFp.agents_sig || '',
+      dbFp.cooldowns_sig || '',
+      dbFp.projects_sig || '',
+      dbFp.memories_sig || '',
+      dbFp.settings_sig || '',
+      dbFp.schedules_sig || '',
+      dbFp.quota_sig || '',
+      dbFp.wake_adopt_sig || '',
+      // C3 (#157): topic-adopt sentinels moved to topic_adopt_keys.
+      dbFp.topic_adopt_sig || '',
+      engCached !== undefined ? engCached.map(e => `${e.id}:${e.installed ? 1 : 0}:${e.version || ''}`).join(',') : 'cold',
+      ghCached !== undefined ? `${ghCached.ghAvailable ? 1 : 0}:${ghCached.authenticated ? 1 : 0}:${ghCached.username || ''}:${ghCached.authSource || ''}` : 'cold',
+      `${ghDevice.active ? 1 : 0}:${ghDevice.status || ''}:${ghDevice.userCode || ''}:${ghDevice.error || ''}`,
+      isoSync ? `${isoSync.running ? 1 : 0}:${isoSync.mode || ''}:${isoSync.categoryName || ''}:${isoSync.total || 0}:${isoSync.done || 0}:${isoSync.generation || 0}:${isoSync.lastFinishedAt || 0}` : '',
+      activeSessions,
+      activeMerges,
+      launching,
+      launchingMsgs,
+      locks,
+      stalls,
+      hostStartupCheck ? hostStartupCheck.mcpToolCount : 0,
+      String(process.env.HERMES_BRIDGE_MAX_TURNS || ''),
+    ])
+    return createHash('sha256').update(payload).digest('hex')
+  }
+
+  /**
+   * C2 (#153): Conditional get-state entry point.
+   * - Without ifNoneMatch (omitted / null / {}): returns the exact C1 stateSnapshot with no extra fields.
+   * - With matching ifNoneMatch: short-circuits without building or trimming the snapshot.
+   * - With empty or mismatched ifNoneMatch: builds the full snapshot and attaches post-build etag.
+   */
+  async function getState(run, input = {}) {
+    // #154: the topic the page has open always carries its newest messages, active or not.
+    const openTopicId = input && typeof input === 'object' && typeof input.activeTopicId === 'string'
+      ? input.activeTopicId.trim()
+      : ''
+    const snapOpts = openTopicId ? { extraActiveTopicIds: [openTopicId] } : null
+    const hasCondition = Boolean(input && typeof input === 'object' && typeof input.ifNoneMatch === 'string')
+    if (!hasCondition) {
+      return getSnapshot(run, snapOpts)
+    }
+    const requested = input.ifNoneMatch
+    if (requested) {
+      const currentEtag = stateEtagFor(run, openTopicId)
+      if (requested === currentEtag) {
+        return { notModified: true, etag: currentEtag, checkedAt: Date.now() }
+      }
+    }
+    const snapshot = await getSnapshot(run, snapOpts)
+    const etag = stateEtagFor(run, openTopicId)
+    return { ...snapshot, etag }
+  }
+
+  /**
+   * #154: The open topic changes which messages the snapshot carries, so it is folded into the etag.
+   * computeStateEtag itself (C2) is unchanged; without activeTopicId the etag is exactly the C2 value.
+   * Switching topics therefore always yields a different etag and a full snapshot with that topic's messages.
+   */
+  function stateEtagFor(run, openTopicId = '') {
+    const base = computeStateEtag(run)
+    if (!openTopicId) return base
+    return createHash('sha256').update(`${base}\u0000topic:${openTopicId}`).digest('hex')
+  }
+
+  /** #141: Strictly read-only host & engine compatibility self-check for the Settings panel (no DB writes). */
+  async function getHostCapabilities(run) {
+    const { userId, profile } = run.identity
+    const sqliteBuiltin = await probeSqlite()
+    const engCached = liveEnginesCache.get(profile)
+    const ghCached = ghProbeCache.get(`${userId}:${profile}`)
+    const liveEngines = engCached?.value || []
+    const githubCli = ghCached?.value || null
+    const agents = db.listAgents(userId, profile)
+    const settings = db.peekSettings(userId, profile)
+    const chief = (settings?.chiefAgentId && agents.find(a => a.id === settings.chiefAgentId))
+      || agents.find(a => a.role === 'chief')
+      || agents[0]
+      || null
+    const report = buildHostCapabilitiesReport(run, {
+      startupCheck: hostStartupCheck,
+      chiefEngine: chief?.engine || 'hermes',
+      liveEngines,
+      pluginVersion,
+      mcpToolCount: hostStartupCheck ? hostStartupCheck.mcpToolCount : 0,
+      sqliteBuiltin,
+      githubCli,
+    })
+    // #158: the latest aborts of this account/profile (in memory since the plugin instance started).
+    return { ...report, recentAborts: listRecentAborts(run, 10) }
   }
 
   /** Full (clamped) diffs for one todo; the drawer loads these when the snapshot omitted bodies. */
@@ -1188,36 +1516,105 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return db.searchWorkspace(userId, profile, input)
   }
 
+  // C6A (#154): Workbench shell snapshot caps — recent terminal cards & active topic tail messages.
+  const SNAPSHOT_RECENT_TERMINAL_TODOS = 50
+  const SNAPSHOT_ACTIVE_TOPIC_MESSAGES = 20
+
   function getTodoDetail(run, { todoId }) {
     const { userId, profile } = run.identity
     const todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
-    const detail = fitTodoDetail(todo)
+    const detail = fitTodoDetail(todo, TODO_DETAIL_BUDGET - 2048)
+    const scalar = buildTodoScalarViewForStub(todo, userId, profile)
+    scalar.createdBy = todo.createdBy || 'chief'
+    const out = { ...detail, todo: scalar }
     const mismatch = todoTopicMismatch(userId, profile, todo)
-    return mismatch ? { ...detail, topicProjectMismatch: mismatch } : detail
+    return mismatch ? { ...out, topicProjectMismatch: mismatch } : out
   }
 
-  async function buildSnapshot(run) {
+  function buildTerminalTodoSummaryView(td, userId, profile, topicProjectIds) {
+    const scalar = buildTodoScalarViewForStub(td, userId, profile, topicProjectIds)
+    scalar.createdBy = td.createdBy || 'chief'
+    const evidence = td.evidence && typeof td.evidence === 'object' ? td.evidence : {}
+    const dbBytes = td.detailBytes || {}
+    const diffCount = td.hasDiffs ? Math.max(1, Number(evidence.filesChanged) || 0) : 0
+    const stubbedFields = []
+    if (Number(dbBytes.spec || 0) > 0) stubbedFields.push('spec')
+    if (Number(dbBytes.plan || 0) > 0) stubbedFields.push('plan')
+    if (Number(dbBytes.diffs || 0) > 2) stubbedFields.push('diffs')
+    if (Number(dbBytes.buildChat || 0) > 2) stubbedFields.push('buildChat')
+    if (Number(dbBytes.timeline || 0) > 2) stubbedFields.push('timeline')
+    if (Number(dbBytes.evidence || 0) > 2) stubbedFields.push('evidence')
+    if (Number(dbBytes.question || 0) > 2) stubbedFields.push('question')
+    if (Number(dbBytes.fallbackHistory || 0) > 2) stubbedFields.push('fallbackHistory')
+    return {
+      ...scalar,
+      spec: '',
+      plan: '',
+      diffs: [],
+      buildChat: [],
+      timeline: [],
+      fallbackHistory: [],
+      evidence,
+      question: { active: false, options: [] },
+      diffCount,
+      hasPlan: Number(dbBytes.plan || 0) > 0,
+      stubbed: true,
+      stubbedFields,
+    }
+  }
+
+  /** C6A (#154): Keyset-paginated fetch of terminal (done/closed) todo summaries. */
+  function listArchivedTodos(run, input = {}) {
     const { userId, profile } = run.identity
-    const sqliteBuiltin = await probeSqlite()
+    const page = db.listArchivedTodosPage(userId, profile, {
+      cursor: input?.cursor || null,
+      limit: input?.limit ?? 40,
+    })
+    const topicProjectIds = new Map(db.listTopicProjectIds(userId, profile).map(t => [t.id, t.projectId]))
+    const items = page.items.map(td => buildTerminalTodoSummaryView(td, userId, profile, topicProjectIds))
+    const out = { items, hasMore: Boolean(page.hasMore) }
+    if (page.hasMore && page.nextCursor) out.nextCursor = page.nextCursor
+    return out
+  }
+
+  /** C6A (#154): Keyset-paginated fetch of older topic messages in chronological seq ASC order. */
+  function listTopicMessages(run, input = {}) {
+    const { userId, profile } = run.identity
+    const page = db.listTopicMessagesPage(userId, profile, input.topicId, {
+      cursor: input?.cursor || null,
+      before: input?.before ?? null,
+      limit: input?.limit ?? 40,
+    })
+    const items = page.items.some(m => String(m?.text || '').length > MAX_TOPIC_MESSAGE_CHARS)
+      ? page.items.map(m => (String(m?.text || '').length > MAX_TOPIC_MESSAGE_CHARS
+        ? { ...m, text: clampText(m.text, MAX_TOPIC_MESSAGE_CHARS), textTrimmed: true }
+        : m))
+      : page.items
+    const out = { items, hasMore: Boolean(page.hasMore) }
+    if (page.hasMore && page.nextCursor) out.nextCursor = page.nextCursor
+    return out
+  }
+
+  function resolveLiveEnginesCached(run, { warm = true } = {}) {
+    const { userId, profile } = run.identity
     const engCached = liveEnginesCache.get(profile)
     const ghCached = ghProbeCache.get(`${userId}:${profile}`)
     const warmKey = `${userId}:${profile}`
-
-    // Non-blocking cold-start acceleration: never stall initial UI boot on 500-900ms CLI probes!
-    const needWarm = (!engCached || Date.now() - engCached.ts >= 45000) || (!ghCached || Date.now() - ghCached.ts >= 30000)
-    if (needWarm && !warmingRuntimeProfiles.has(warmKey)) {
-      warmingRuntimeProfiles.add(warmKey)
-      void Promise.all([
-        probeLiveEngines(run, false),
-        getGithubStatusCached(userId, profile, false),
-      ]).then(() => {
-        emitUpdated(run, 'runtime.warmed')
-      }).catch(() => {}).finally(() => {
-        warmingRuntimeProfiles.delete(warmKey)
-      })
+    if (warm) {
+      const needWarm = (!engCached || Date.now() - engCached.ts >= 45000) || (!ghCached || Date.now() - ghCached.ts >= 30000)
+      if (needWarm && !warmingRuntimeProfiles.has(warmKey)) {
+        warmingRuntimeProfiles.add(warmKey)
+        void Promise.all([
+          probeLiveEngines(run, false),
+          getGithubStatusCached(userId, profile, false),
+        ]).then(() => {
+          emitUpdated(run, 'runtime.warmed')
+        }).catch(() => {}).finally(() => {
+          warmingRuntimeProfiles.delete(warmKey)
+        })
+      }
     }
-
     const liveEngines = engCached?.value || [
       { id: 'hermes', name: 'Hermes Agent', vendor: 'Nous', installed: true, version: '', modes: ['scoped'] },
     ]
@@ -1228,10 +1625,24 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       authSource: 'none',
       deviceFlow: getGithubDeviceLoginStatus(),
     }
+    return { liveEngines, githubCli }
+  }
 
-    const settings = db.getSettings(userId, profile, config)
-    // Agents and projects written before the limits may hold over-long strings; shorten the view only.
-    const agents = db.ensureDefaultAgents(userId, profile, liveEngines).map(a => {
+  function buildSettingsView(settings) {
+    let settingsView = String(settings.charter || '').length > MAX_CHARTER_CHARS
+      ? { ...settings, charter: clampText(settings.charter, MAX_CHARTER_CHARS), charterTrimmed: true }
+      : settings
+    if (String(settings.chiefAgentId || '').length > MAX_AGENT_REF_CHARS) {
+      settingsView = { ...settingsView, chiefAgentId: clampText(settings.chiefAgentId, MAX_AGENT_REF_CHARS), chiefAgentIdTrimmed: true }
+    }
+    if (String(settings.defaultCloneRoot || '').length > MAX_CLONE_ROOT_CHARS) {
+      settingsView = { ...settingsView, defaultCloneRoot: clampText(settings.defaultCloneRoot, MAX_CLONE_ROOT_CHARS), defaultCloneRootTrimmed: true }
+    }
+    return settingsView
+  }
+
+  function buildAgentsView(userId, profile, liveEngines) {
+    return db.ensureDefaultAgents(userId, profile, liveEngines).map(a => {
       const view = { ...a, cooldowns: db.listAgentCooldowns(a.id) }
       // Older rows may hold an over-long id or system prompt: shorten them in the view only.
       if (String(a.id || '').length > MAX_AGENT_REF_CHARS) {
@@ -1251,15 +1662,20 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       }
       return view
     })
-    const projects = db.listProjects(userId, profile).map(pj => {
+  }
+
+  function buildProjectsView(userId, profile) {
+    return db.listProjects(userId, profile).map(pj => {
       const trimmedFields = Object.keys(PROJECT_TEXT_LIMITS).filter(key => String(pj[key] || '').length > PROJECT_TEXT_LIMITS[key])
       if (!trimmedFields.length) return pj
       const view = { ...pj, trimmedFields }
       for (const key of trimmedFields) view[key] = clampText(pj[key], PROJECT_TEXT_LIMITS[key])
       return view
     })
-    // Memories written before the caps may be oversized; shorten the view only.
-    const memories = db.listMemories(userId, profile).map(m => {
+  }
+
+  function buildMemoriesView(userId, profile) {
+    return db.listMemories(userId, profile).map(m => {
       const longContent = String(m.content || '').length > MAX_MEMORY_CONTENT_CHARS
       const longTitle = String(m.title || '').length > MAX_MEMORY_TITLE_CHARS
       const longId = String(m.id || '').length > MAX_AGENT_REF_CHARS
@@ -1275,12 +1691,224 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (longTitle) { view.title = clampText(m.title, MAX_MEMORY_TITLE_CHARS); view.titleTrimmed = true }
       return view
     })
+  }
+
+  /** C1 (#152): Direct read-only view for MCP `list_agents` without constructing a full board snapshot. */
+  function listAgentsView(run) {
+    const { userId, profile } = run.identity
+    const { liveEngines } = resolveLiveEnginesCached(run, { warm: false })
+    const agents = buildAgentsView(userId, profile, liveEngines)
+    return { agents, liveEngines }
+  }
+
+  /** C1 (#152): Direct read-only view for MCP `get_system_config` without constructing a full board snapshot. */
+  function getSystemConfigView(run) {
+    const { userId, profile } = run.identity
+    const { liveEngines } = resolveLiveEnginesCached(run, { warm: false })
+    const settings = db.getSettings(userId, profile, config)
+    const settingsView = buildSettingsView(settings)
+    const agents = buildAgentsView(userId, profile, liveEngines)
+    const projects = buildProjectsView(userId, profile)
+    const memories = buildMemoriesView(userId, profile)
+    const activeBuilds = db.countActiveBuilds(userId, profile)
+    return {
+      settings: settingsView,
+      agents,
+      projects,
+      memories,
+      concurrency: { active: activeBuilds, limit: settings.maxConcurrentBuilds },
+      enabledMemoriesCount: memories.filter(m => m.enabled).length,
+      liveEngines,
+    }
+  }
+
+  function buildTodoViewFromFull(td, userId, profile, topicProjectIds) {
+    let act = null
+    if (td.phase === 'merging') {
+      act = todoMergeActivity.get(td.id) || { running: true, stage: 'merging', activeTool: 'git merge', toolCount: 0, startedAt: td.updatedAt }
+    } else if (td.phase === 'reviewing' && td.reviewSessionId) {
+      act = sessionActivity.get(td.reviewSessionId) || { running: true, stage: 'reviewing', activeTool: '', toolCount: 0, startedAt: td.updatedAt }
+    } else if (td.phase === 'building' && td.buildSessionId) {
+      act = sessionActivity.get(td.buildSessionId) || { running: true, stage: 'building', activeTool: '', toolCount: 0, startedAt: td.updatedAt }
+    }
+    // Rows written before the storage caps may still hold an oversized error or spec; shorten the view only.
+    const view = { ...td, liveActivity: act }
+    const mismatch = todoTopicMismatch(userId, profile, td, topicProjectIds)
+    if (mismatch) view.topicProjectMismatch = mismatch
+    // 0.9.70 (#85): derived, read-only, never stored: how long the card has been silent.
+    if (act && (td.phase === 'building' || td.phase === 'reviewing')) {
+      const stall = stallView(td.id)
+      if (stall) view.stall = stall
+    }
+    if (String(td.lastError || '').length > MAX_LAST_ERROR_CHARS) {
+      view.lastError = clampText(td.lastError, MAX_LAST_ERROR_CHARS)
+      view.lastErrorTrimmed = true
+    }
+    if (String(td.spec || '').length > MAX_SPEC_CHARS) {
+      view.spec = clampText(td.spec, MAX_SPEC_CHARS)
+      view.specTrimmed = true
+    }
+    const longIdFields = ['agentId', 'reviewerId', 'topicId'].filter(key => String(td[key] || '').length > MAX_AGENT_REF_CHARS)
+    if (longIdFields.length) {
+      for (const key of longIdFields) view[key] = clampText(td[key], MAX_AGENT_REF_CHARS)
+      view.trimmedFields = longIdFields
+    }
+    if (Array.isArray(td.tags) && (td.tags.length > MAX_TAGS || td.tags.some(tag => String(tag || '').length > MAX_TAG_CHARS))) {
+      view.tags = clampTags(td.tags)
+      view.tagsTrimmed = true
+    }
+    const questionView = clampQuestion(td.question)
+    if (questionView !== td.question) {
+      view.question = questionView
+      view.questionTrimmed = true
+    }
+    if (Buffer.byteLength(String(td.plan || '')) > MAX_PLAN_BYTES) {
+      view.plan = clampUtf8(td.plan, MAX_PLAN_BYTES)
+      view.planTrimmed = true
+    }
+    if (String(td.title || '').length > MAX_TITLE_CHARS) {
+      view.title = clampText(td.title, MAX_TITLE_CHARS)
+      view.titleTrimmed = true
+    }
+    if (Array.isArray(td.buildChat) && (td.buildChat.length > MAX_CHAT_ENTRIES || td.buildChat.some(m => String(m?.text || '').length > MAX_CHAT_ENTRY_CHARS))) {
+      view.buildChat = clampBuildChat(td.buildChat)
+      view.buildChatTrimmed = true
+    }
+    return view
+  }
+
+  function buildTodoScalarViewForStub(td, userId, profile, topicProjectIds) {
+    const view = {
+      id: td.id,
+      number: td.number,
+      title: String(td.title || '').length > MAX_TITLE_CHARS ? clampText(td.title, MAX_TITLE_CHARS) : td.title,
+      kind: td.kind,
+      phase: td.phase,
+      gateOwner: td.gateOwner,
+      gateKind: td.gateKind,
+      projectId: td.projectId,
+      topicId: String(td.topicId || '').length > MAX_AGENT_REF_CHARS ? clampText(td.topicId, MAX_AGENT_REF_CHARS) : td.topicId,
+      agentId: String(td.agentId || '').length > MAX_AGENT_REF_CHARS ? clampText(td.agentId, MAX_AGENT_REF_CHARS) : td.agentId,
+      reviewerId: String(td.reviewerId || '').length > MAX_AGENT_REF_CHARS ? clampText(td.reviewerId, MAX_AGENT_REF_CHARS) : td.reviewerId,
+      engine: td.engine,
+      withPlan: td.withPlan,
+      tags: Array.isArray(td.tags) && (td.tags.length > MAX_TAGS || td.tags.some(tag => String(tag || '').length > MAX_TAG_CHARS))
+        ? clampTags(td.tags)
+        : td.tags,
+      lastError: String(td.lastError || '').length > MAX_LAST_ERROR_CHARS ? clampText(td.lastError, MAX_LAST_ERROR_CHARS) : td.lastError,
+      revision: td.revision,
+      createdAt: td.createdAt,
+      updatedAt: td.updatedAt,
+      branch: td.branch,
+      worktreePath: td.worktreePath,
+      snapshotSha: td.snapshotSha,
+      reviewedSha: td.reviewedSha,
+      buildSessionId: td.buildSessionId,
+      reviewSessionId: td.reviewSessionId,
+    }
+    const mismatch = todoTopicMismatch(userId, profile, td, topicProjectIds)
+    if (mismatch) view.topicProjectMismatch = mismatch
+    return view
+  }
+
+  function mergeLightAndDetail(td, detail) {
+    return {
+      id: td.id,
+      projectId: td.projectId,
+      topicId: td.topicId,
+      number: td.number,
+      title: td.title,
+      kind: td.kind,
+      createdBy: td.createdBy,
+      tags: td.tags,
+      phase: td.phase,
+      gateOwner: td.gateOwner,
+      gateKind: td.gateKind,
+      withPlan: td.withPlan,
+      agentId: td.agentId,
+      reviewerId: td.reviewerId,
+      engine: td.engine,
+      activeConfigId: td.activeConfigId,
+      fallbackHistory: detail?.fallbackHistory ?? [],
+      branch: td.branch,
+      worktreePath: td.worktreePath,
+      baseCommit: td.baseCommit,
+      snapshotSha: td.snapshotSha,
+      reviewedSha: td.reviewedSha,
+      buildSessionId: td.buildSessionId,
+      buildRunId: td.buildRunId,
+      reviewSessionId: td.reviewSessionId,
+      reviewRunId: td.reviewRunId,
+      spec: detail?.spec ?? '',
+      plan: detail?.plan ?? '',
+      evidence: detail?.evidence ?? {},
+      question: detail?.question ?? { active: false, version: 0, title: '', why: '', options: [], answeredText: '' },
+      diffs: detail?.diffs ?? [],
+      buildChat: detail?.buildChat ?? [],
+      timeline: detail?.timeline ?? [],
+      lastError: td.lastError,
+      revision: td.revision,
+      createdAt: td.createdAt,
+      updatedAt: td.updatedAt,
+    }
+  }
+
+  async function buildSnapshot(run, opts = null) {
+    const { userId, profile } = run.identity
+    const sqliteBuiltin = await probeSqlite()
+    // Non-blocking cold-start acceleration: never stall initial UI boot on 500-900ms CLI probes!
+    const { liveEngines, githubCli } = resolveLiveEnginesCached(run, { warm: true })
+    // Single-direction emergency rollback switch; default ON (C6A workbench shell snapshot).
+    const useLightSnapshot = config?.useLightSnapshot !== false && typeof db.listActiveTodosFull === 'function'
+
+    const settings = db.getSettings(userId, profile, config)
+    // Agents and projects written before the limits may hold over-long strings; shorten the view only.
+    const agents = buildAgentsView(userId, profile, liveEngines)
+    const projects = buildProjectsView(userId, profile)
+    // Memories written before the caps may be oversized; shorten the view only.
+    const memories = buildMemoriesView(userId, profile)
     // #97: topics without a project that hold cards get their project here at the latest (first load).
     adoptOrphanTopics(run, userId, profile)
     const topicTally = topicTodoTally(userId, profile)
-    const topics = db.listTopics(userId, profile).map(t => {
+
+    // C6A (#154): Load all active (non-terminal) todos first so we know which topics are active.
+    const activeTodosRaw = useLightSnapshot ? db.listActiveTodosFull(userId, profile) : null
+    const terminalCounts = useLightSnapshot ? db.countTerminalTodosByPhase(userId, profile) : null
+    const recentTerminalPage = useLightSnapshot
+      ? db.listArchivedTodosPage(userId, profile, { limit: SNAPSHOT_RECENT_TERMINAL_TODOS })
+      : null
+
+    let activeTopicIds = null
+    let runningSessionIds = null
+    if (useLightSnapshot) {
+      activeTopicIds = new Set(launchingTopics)
+      if (Array.isArray(opts?.extraActiveTopicIds)) {
+        for (const tid of opts.extraActiveTopicIds) {
+          if (tid) activeTopicIds.add(tid)
+        }
+      }
+      for (const td of activeTodosRaw) {
+        if (td.topicId) activeTopicIds.add(td.topicId)
+      }
+      runningSessionIds = new Set()
+      for (const [sid, act] of sessionActivity.entries()) {
+        if (act?.running) runningSessionIds.add(sid)
+      }
+    }
+
+    const topicLoad = useLightSnapshot && typeof db.listTopicsForSnapshot === 'function'
+      ? db.listTopicsForSnapshot(userId, profile, {
+          maxMessages: SNAPSHOT_ACTIVE_TOPIC_MESSAGES,
+          activeTopicIds,
+          runningSessionIds,
+        })
+      : { topics: db.listTopics(userId, profile), messageCounts: null, queuesByTopic: null }
+
+    const topics = topicLoad.topics.map(t => {
       const act = t.chiefSessionId ? (sessionActivity.get(t.chiefSessionId) || null) : null
-      const queuedItems = db.listTopicQueue(userId, profile, t.id)
+      const queuedItems = topicLoad.queuesByTopic
+        ? (topicLoad.queuesByTopic.get(t.id) || [])
+        : db.listTopicQueue(userId, profile, t.id)
       const view = {
         ...t,
         isRunning: Boolean(t.isRunning || act?.running),
@@ -1319,77 +1947,30 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           ? { ...q, text: clampText(q.text, MAX_QUEUED_TEXT_CHARS), textTrimmed: true }
           : q))
       }
-      if (Array.isArray(t.messages) && t.messages.some(m => String(m?.text || '').length > MAX_TOPIC_MESSAGE_CHARS)) {
-        view.messages = t.messages.map(m => (String(m?.text || '').length > MAX_TOPIC_MESSAGE_CHARS
+      const rawMessages = Array.isArray(t.messages) ? t.messages : []
+      let omitted = 0
+      let totalMessages = rawMessages.length
+      let recentMessages = rawMessages
+      if (topicLoad.messageCounts) {
+        totalMessages = topicLoad.messageCounts.get(t.id) ?? rawMessages.length
+        omitted = Math.max(0, totalMessages - rawMessages.length)
+      } else {
+        omitted = rawMessages.length > MAX_TOPIC_MESSAGES_IN_VIEW
+          ? rawMessages.length - MAX_TOPIC_MESSAGES_IN_VIEW
+          : 0
+        recentMessages = omitted > 0 ? rawMessages.slice(-MAX_TOPIC_MESSAGES_IN_VIEW) : rawMessages
+      }
+      view.messages = recentMessages.some(m => String(m?.text || '').length > MAX_TOPIC_MESSAGE_CHARS)
+        ? recentMessages.map(m => (String(m?.text || '').length > MAX_TOPIC_MESSAGE_CHARS
           ? { ...m, text: clampText(m.text, MAX_TOPIC_MESSAGE_CHARS), textTrimmed: true }
           : m))
-      }
+        : recentMessages
+      view.messagesOmitted = omitted
+      view.messageCount = totalMessages
       return view
     })
     // #97: project of every topic, to flag cards that sit in a topic of another project.
-    const topicProjectIds = new Map(db.listTopicProjectIds(userId, profile).map(t => [t.id, t.projectId]))
-    const todos = db.listTodos(userId, profile).map(td => {
-      let act = null
-      if (td.phase === 'merging') {
-        act = todoMergeActivity.get(td.id) || { running: true, stage: 'merging', activeTool: 'git merge', toolCount: 0, startedAt: td.updatedAt }
-      } else if (td.phase === 'reviewing' && td.reviewSessionId) {
-        act = sessionActivity.get(td.reviewSessionId) || { running: true, stage: 'reviewing', activeTool: '', toolCount: 0, startedAt: td.updatedAt }
-      } else if (td.phase === 'building' && td.buildSessionId) {
-        act = sessionActivity.get(td.buildSessionId) || { running: true, stage: 'building', activeTool: '', toolCount: 0, startedAt: td.updatedAt }
-      }
-      // Rows written before the storage caps may still hold an oversized error or spec; shorten the view only.
-      const view = { ...td, liveActivity: act }
-      const mismatch = todoTopicMismatch(userId, profile, td, topicProjectIds)
-      if (mismatch) view.topicProjectMismatch = mismatch
-      // 0.9.70 (#85): derived, read-only, never stored: how long the card has been silent.
-      if (act && (td.phase === 'building' || td.phase === 'reviewing')) {
-        const stall = stallView(td.id)
-        if (stall) view.stall = stall
-      }
-      if (String(td.lastError || '').length > MAX_LAST_ERROR_CHARS) {
-        view.lastError = clampText(td.lastError, MAX_LAST_ERROR_CHARS)
-        view.lastErrorTrimmed = true
-      }
-      if (String(td.spec || '').length > MAX_SPEC_CHARS) {
-        view.spec = clampText(td.spec, MAX_SPEC_CHARS)
-        view.specTrimmed = true
-      }
-      const longIdFields = ['agentId', 'reviewerId', 'topicId'].filter(key => String(td[key] || '').length > MAX_AGENT_REF_CHARS)
-      if (longIdFields.length) {
-        for (const key of longIdFields) view[key] = clampText(td[key], MAX_AGENT_REF_CHARS)
-        view.trimmedFields = longIdFields
-      }
-      if (Array.isArray(td.tags) && (td.tags.length > MAX_TAGS || td.tags.some(tag => String(tag || '').length > MAX_TAG_CHARS))) {
-        view.tags = clampTags(td.tags)
-        view.tagsTrimmed = true
-      }
-      const questionView = clampQuestion(td.question)
-      if (questionView !== td.question) {
-        view.question = questionView
-        view.questionTrimmed = true
-      }
-      if (Buffer.byteLength(String(td.plan || '')) > MAX_PLAN_BYTES) {
-        view.plan = clampUtf8(td.plan, MAX_PLAN_BYTES)
-        view.planTrimmed = true
-      }
-      if (String(td.title || '').length > MAX_TITLE_CHARS) {
-        view.title = clampText(td.title, MAX_TITLE_CHARS)
-        view.titleTrimmed = true
-      }
-      if (Array.isArray(td.buildChat) && (td.buildChat.length > MAX_CHAT_ENTRIES || td.buildChat.some(m => String(m?.text || '').length > MAX_CHAT_ENTRY_CHARS))) {
-        view.buildChat = clampBuildChat(td.buildChat)
-        view.buildChatTrimmed = true
-      }
-      return view
-    })
-
-    const waitingTopics = topics.filter(t => !t.archived && String(t.brief?.waitingOnYou || '').trim()).length
-    const humanAttention = todos.filter(t => t.gateOwner === 'human' && t.phase !== 'done' && t.phase !== 'closed').length + waitingTopics
-    const chiefTracked = todos.filter(t => t.gateOwner === 'chief' && t.phase !== 'done' && t.phase !== 'closed').length
-    const building = todos.filter(t => t.phase === 'building' || t.phase === 'reviewing').length
-    const queued = todos.filter(t => t.phase === 'queued').length
-    const merging = todos.filter(t => t.phase === 'merging').length
-    const done = todos.filter(t => t.phase === 'done').length
+    const topicProjectIds = new Map(topicLoad.topics.map(t => [t.id, t.projectId || '']))
     const schedules = db.listSchedules(userId, profile)
     const quotaProviders = db.listQuotaProviders(userId, profile)
     const hostConfiguredTurns = readHostHermesMaxTurns(profile)
@@ -1397,64 +1978,84 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const turnBudget = hostTurnBudget({ configured: hostConfiguredTurns, envOverride: process.env.HERMES_BRIDGE_MAX_TURNS })
     // Only auto-open Onboarding Wizard for brand-new empty workspaces (never interrupt existing active users)
     const needsOnboarding = !settings.onboardingCompleted && projects.length === 0 && topics.length === 0
+    const settingsView = buildSettingsView(settings)
+    const waitingTopics = topics.filter(t => !t.archived && String(t.brief?.waitingOnYou || '').trim()).length
 
-    let settingsView = String(settings.charter || '').length > MAX_CHARTER_CHARS
-      ? { ...settings, charter: clampText(settings.charter, MAX_CHARTER_CHARS), charterTrimmed: true }
-      : settings
-    if (String(settings.chiefAgentId || '').length > MAX_AGENT_REF_CHARS) {
-      settingsView = { ...settingsView, chiefAgentId: clampText(settings.chiefAgentId, MAX_AGENT_REF_CHARS), chiefAgentIdTrimmed: true }
-    }
-    if (String(settings.defaultCloneRoot || '').length > MAX_CLONE_ROOT_CHARS) {
-      settingsView = { ...settingsView, defaultCloneRoot: clampText(settings.defaultCloneRoot, MAX_CLONE_ROOT_CHARS), defaultCloneRootTrimmed: true }
-    }
-
-    return {
-      settings: settingsView,
-      concurrency: { active: building, limit: settings.maxConcurrentBuilds, queued },
-      counts: {
-        humanAttention,
-        waitingTopics,
-        chiefTracked,
-        building: building + merging,
-        queued,
-        done,
-        total: todos.length,
-        memories: memories.filter(m => m.enabled).length,
-        schedules: schedules.filter(s => s.enabled).length,
-      },
-      projects,
-      agents,
-      memories,
-      topics,
-      todos,
-      schedules,
-      quotaProviders,
-      runtime: {
-        nodeVersion: process.version,
-        sqliteBuiltin,
-        profile,
-        mcpServer: 'ekko-todo',
-        mcpToolCount: 31,
-        dataDir,
-        chiefWorkspaceDir: ensureChiefWorkspace(),
-        liveEngines,
-        githubCli,
-        needsOnboarding,
-        hostMaxTurns,
-        hostTurnBudget: turnBudget,
-        isolationSync: isolationSyncState.get(`${userId}:${profile}`) || {
-          running: false,
-          mode: settings.sessionIsolationMode,
-          categoryName: settings.sessionCategoryName,
-          total: 0,
-          done: 0,
-          generation: 0,
-          lastFinishedAt: 0,
+    const makeEnvelope = (todosArr, { doneCount, totalCount, archivedTotal, archivedNextCursor } = {}) => {
+      const activeSrc = useLightSnapshot ? activeTodosRaw : todosArr
+      const humanAttention = activeSrc.filter(t => t.gateOwner === 'human' && t.phase !== 'done' && t.phase !== 'closed').length + waitingTopics
+      const chiefTracked = activeSrc.filter(t => t.gateOwner === 'chief' && t.phase !== 'done' && t.phase !== 'closed').length
+      const building = activeSrc.filter(t => t.phase === 'building' || t.phase === 'reviewing').length
+      const queued = activeSrc.filter(t => t.phase === 'queued').length
+      const merging = activeSrc.filter(t => t.phase === 'merging').length
+      const done = doneCount !== undefined ? doneCount : todosArr.filter(t => t.phase === 'done').length
+      const total = totalCount !== undefined ? totalCount : todosArr.length
+      const envelope = {
+        settings: settingsView,
+        concurrency: { active: building, limit: settings.maxConcurrentBuilds, queued },
+        counts: {
+          humanAttention,
+          waitingTopics,
+          chiefTracked,
+          building: building + merging,
+          queued,
+          done,
+          total,
+          memories: memories.filter(m => m.enabled).length,
+          schedules: schedules.filter(s => s.enabled).length,
         },
-        avatarSpec: AVATAR_UPLOAD_SPEC,
-        maxUploadBytes: MAX_CHAT_UPLOAD_BYTES,
-      },
+        projects,
+        agents,
+        memories,
+        topics,
+        todos: todosArr,
+        archivedTodosTotal: archivedTotal !== undefined ? archivedTotal : todosArr.filter(t => t.phase === 'done' || t.phase === 'closed').length,
+        schedules,
+        quotaProviders,
+        runtime: {
+          nodeVersion: process.version,
+          sqliteBuiltin,
+          profile,
+          mcpServer: 'ekko-todo',
+          mcpToolCount: hostStartupCheck ? hostStartupCheck.mcpToolCount : 0,
+          dataDir,
+          chiefWorkspaceDir: ensureChiefWorkspace(),
+          liveEngines,
+          githubCli,
+          needsOnboarding,
+          hostMaxTurns,
+          hostTurnBudget: turnBudget,
+          isolationSync: isolationSyncState.get(`${userId}:${profile}`) || {
+            running: false,
+            mode: settings.sessionIsolationMode,
+            categoryName: settings.sessionCategoryName,
+            total: 0,
+            done: 0,
+            generation: 0,
+            lastFinishedAt: 0,
+          },
+          avatarSpec: AVATAR_UPLOAD_SPEC,
+          maxUploadBytes: MAX_CHAT_UPLOAD_BYTES,
+        },
+      }
+      if (archivedNextCursor) envelope.archivedTodosNextCursor = archivedNextCursor
+      return envelope
     }
+
+    if (!useLightSnapshot) {
+      const todos = db.listTodos(userId, profile).map(td => buildTodoViewFromFull(td, userId, profile, topicProjectIds))
+      return makeEnvelope(todos)
+    }
+
+    // C6A (#154): O(1)-bounded workbench shell — all active cards (full) + newest 50 terminal cards (summary).
+    const activeViews = activeTodosRaw.map(td => buildTodoViewFromFull(td, userId, profile, topicProjectIds))
+    const terminalViews = recentTerminalPage.items.map(td => buildTerminalTodoSummaryView(td, userId, profile, topicProjectIds))
+    return makeEnvelope([...activeViews, ...terminalViews], {
+      doneCount: terminalCounts.done,
+      totalCount: activeTodosRaw.length + terminalCounts.total,
+      archivedTotal: terminalCounts.total,
+      archivedNextCursor: recentTerminalPage.hasMore ? recentTerminalPage.nextCursor : null,
+    })
   }
 
   async function addProject(run, input) {
@@ -1538,10 +2139,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (project) {
       // Stop live runs and drop plugin-owned worktrees first; branches and snapshot refs in the
       // user's repository are left untouched so no unmerged work is destroyed.
-      for (const todo of db.listTodos(userId, profile, projectId)) {
+      for (const todo of db.listTodosLight(userId, profile, { projectId })) {
         for (const sid of [todo.buildSessionId, todo.reviewSessionId]) {
           if (!sid) continue
-          if (['building', 'reviewing'].includes(todo.phase)) await run.host.sessions.stop(sid).catch(() => {})
+          if (['building', 'reviewing'].includes(todo.phase)) await safeHostSessionCall(run?.host, 'stop', [sid])
           sessionActivity.delete(sid)
         }
         todoMergeActivity.delete(todo.id)
@@ -1602,7 +2203,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const agent = db.upsertAgent(userId, profile, input)
     const settings = db.getSettings(userId, profile, config)
     if (agent.id === settings.chiefAgentId && agent.provider && agent.model) {
-      const topics = db.listTopics(userId, profile, { includeArchived: false })
+      const topics = db.listTopics(userId, profile, { includeArchived: false, includeMessages: false })
       for (const tp of topics.slice(0, 6)) {
         if (!tp.chiefSessionId) continue
         const payload = { provider: agent.provider, model: agent.model }
@@ -1994,12 +2595,12 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const { userId, profile } = run.identity
     const settings = db.getSettings(userId, profile, config)
     if (existingSessionId && !forceNew) {
-      if (workspace) await run.host.sessions.setWorkspace(existingSessionId, workspace).catch(() => {})
+      if (workspace) await safeHostSessionCall(run?.host, 'setWorkspace', [existingSessionId, workspace])
       if (cfg.model) {
         const modelPayload = { model: cfg.model }
         if (cfg.provider) modelPayload.provider = cfg.provider
         if (cfg.reasoningEffort) modelPayload.reasoning_effort = cfg.reasoningEffort
-        await run.host.sessions.setModel(existingSessionId, modelPayload).catch(() => {})
+        await safeHostSessionCall(run?.host, 'setModel', [existingSessionId, modelPayload])
       }
       await applySessionIsolation(run, existingSessionId, settings)
       return existingSessionId
@@ -2011,15 +2612,15 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (cfg.engine && cfg.engine !== 'hermes') {
       createBody.mode = cfg.mode === 'scoped' ? 'scoped' : 'global'
     }
-    const created = await run.host.sessions.create(createBody)
+    const created = (await invokeHostSession(run?.host, 'create', [createBody], { required: true })).value
     const sessionId = String(created?.session?.id || created?.id || created?.session_id || '')
     if (!sessionId) throw new Error('Host did not return a valid session ID')
-    if (workspace) await run.host.sessions.setWorkspace(sessionId, workspace).catch(() => {})
+    if (workspace) await safeHostSessionCall(run?.host, 'setWorkspace', [sessionId, workspace])
     if (cfg.model) {
       const modelPayload = { model: cfg.model }
       if (cfg.provider) modelPayload.provider = cfg.provider
       if (cfg.reasoningEffort) modelPayload.reasoning_effort = cfg.reasoningEffort
-      await run.host.sessions.setModel(sessionId, modelPayload).catch(() => {})
+      await safeHostSessionCall(run?.host, 'setModel', [sessionId, modelPayload])
     }
     await applySessionIsolation(run, sessionId, settings, { force: true })
     return sessionId
@@ -2085,8 +2686,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   async function readChiefTurnToolArgs(run, sessionId) {
     if (!sessionId) return ''
-    const res = await run.host.sessions.messages(sessionId, { limit: 300 }).catch(() => null)
-    const list = Array.isArray(res?.messages) ? res.messages : (Array.isArray(res) ? res : [])
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 300 }], null)
+    const list = extractHostList(res, ['messages', 'items', 'data'])
     let start = 0
     for (let i = list.length - 1; i >= 0; i -= 1) {
       if (list[i]?.role === 'user') { start = i; break }
@@ -2110,7 +2711,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (!beforeMap || beforeMap.size === 0) return
     chiefRepoFingerprints.delete(topicId)
     // Skip flagging if a legitimate merge_build ran in the last 30s
-    const recentMerged = db.listTodos(userId, profile).some(t => t.phase === 'done' && Date.now() - t.updatedAt < 30000)
+    const recentMerged = db.listTodosLight(userId, profile, { phase: 'done', limit: 5 }).some(t => Date.now() - t.updatedAt < 30000)
     // Only blame the Chief for repos its own tool calls in this turn referenced; changes made by the user
     // or other sessions during the turn are not Chief violations.
     const turnArgs = await readChiefTurnToolArgs(run, db.getTopic(userId, profile, topicId)?.chiefSessionId)
@@ -2171,8 +2772,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         }
         if (chiefWorkspace) runOptions.workspace = chiefWorkspace
         const hostInput = buildHostSessionInput(promptText, attachments, activeCfg)
-        const launched = await launchSessionRun(run, sessionId, hostInput, runOptions)
+        const launched = await launchSessionRun(run, sessionId, hostInput, runOptions, { topicId: topic.id, detachOnAbort: true })
         const runId = String(launched?.run_id || launched?.queue_id || '')
+        if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, sessionId, { bubbleId: launchingMessages.get(topic.id) || '' })
         const now = Date.now()
         sessionActivity.set(sessionId, {
           running: true,
@@ -2196,11 +2798,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       } catch (err) {
         const errText = err?.message || String(err)
         const classified = classifyModelFailure(errText)
-        if (!chiefAgent.autoFallback || !classified.switchable) {
+        if (err?.code === 'HOST_CAPABILITY_MISSING' || !chiefAgent.autoFallback || !classified.switchable) {
           // Failover decisions above use the raw host text; what the user reads is the readable form.
           const readable = readableLaunchFailure(errText)
           db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: '', lastError: readable })
-          throw new Error(readable, { cause: err })
+          const wrapped = new Error(readable, { cause: err })
+          if (err?.code) wrapped.code = err.code
+          throw wrapped
         }
         db.recordConfigFailure(chiefAgent.id, activeCfg.id, classified.category, errText)
         const next = selectNextFallbackConfig({
@@ -2321,14 +2925,22 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       out.reason = '这个话题还没有大总管会话，先发一条消息'
       return out
     }
-    const detail = await valueWithin(run.host.sessions.get(topic.chiefSessionId), 3000, null)
+    const hasSessionsGet = hasHostMethod(run?.host, ['sessions', 'get'])
+    const detail = hasSessionsGet
+      ? await valueWithin(safeHostSessionCall(run?.host, 'get', [topic.chiefSessionId], null), 3000, null)
+      : null
     const rec = detail?.session && typeof detail.session === 'object' ? detail.session : detail
     out.model = typeof rec?.model === 'string' ? rec.model.slice(0, 200) : ''
     out.provider = typeof rec?.provider === 'string' ? rec.provider.slice(0, 200) : ''
-    const channel = commandChannelOf(detail)
-    out.commandChannel = channel.channel
-    out.reason = channel.reason
-    if (typeof run.host.request === 'function') {
+    if (!hasSessionsGet) {
+      out.commandChannel = 'unknown'
+      out.reason = '当前宿主不提供 sessions.get，无法读取会话来源与上下文'
+    } else {
+      const channel = commandChannelOf(detail)
+      out.commandChannel = channel.channel
+      out.reason = channel.reason
+    }
+    if (typeof run?.host?.request === 'function') {
       const query = {}
       if (out.model) query.model = out.model
       if (out.provider) query.provider = out.provider
@@ -2410,13 +3022,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     })
     db.addTopicMessage(userId, profile, topic.id, { kind: 'system', text, progressNotice: text })
     emitUpdated(run, `topic.command.recorded:${topic.id}`)
-    return getSnapshot(run)
+    return getSnapshot(run, { extraActiveTopicIds: [topic.id] })
   }
 
-  async function executeTopicTurnNow(run, { userId, profile, topic, cleanText, attachments = [], mentionedAgentIds = [], isWake = false, recordHumanBubble = true, clientNonce = '', firstMessage = null, bubbleRef = null }) {
+  async function executeTopicTurnNow(run, { userId, profile, topic, cleanText, attachments = [], mentionedAgentIds = [], isWake = false, recordHumanBubble = true, clientNonce = '', firstMessage = null, bubbleRef = null, pendingBind = false }) {
     const launchStartedAt = Date.now()
     try {
-      return await executeTopicTurnInner(run, { userId, profile, topic, cleanText, attachments, mentionedAgentIds, isWake, recordHumanBubble, clientNonce, firstMessage, bubbleRef })
+      return await executeTopicTurnInner(run, { userId, profile, topic, cleanText, attachments, mentionedAgentIds, isWake, recordHumanBubble, clientNonce, firstMessage, bubbleRef, pendingBind })
     } finally {
       launchingMessages.delete(topic.id)
       warnSlowLaunch('Chief turn', launchStartedAt, { topicId: topic.id })
@@ -2425,7 +3037,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   // `bubbleRef.id` gets the id of the user bubble stored here ('' when none was stored), also when the launch
   // then fails, so the caller can take the bubble back or write the reason on it.
-  async function executeTopicTurnInner(run, { userId, profile, topic, cleanText, attachments = [], mentionedAgentIds = [], isWake = false, recordHumanBubble = true, clientNonce = '', firstMessage = null, bubbleRef = null }) {
+  async function executeTopicTurnInner(run, { userId, profile, topic, cleanText, attachments = [], mentionedAgentIds = [], isWake = false, recordHumanBubble = true, clientNonce = '', firstMessage = null, bubbleRef = null, pendingBind = false }) {
     // `firstMessage` is given by a caller that stored the user bubble itself before calling.
     const isFirstMessage = typeof firstMessage === 'boolean' ? firstMessage : (!isWake && topic.messages.length === 0)
     // 0.9.42: the user's message is stored and announced before anything slow (engine probe, host memory,
@@ -2433,7 +3045,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     // #105: a user message re-arms the automatic resumes, but never resets the idle count (only output does).
     if (!isWake) { db.setTopicChiefIdle(userId, profile, topic.id, { resumes: 0, exhaustedNoticed: false }); chiefToolsMissingNoticed.delete(topic.id) }
     if (!isWake && recordHumanBubble) {
-      const storedId = db.addTopicMessage(userId, profile, topic.id, { kind: 'human', text: cleanText, attachments, clientNonce })
+      const storedId = db.addTopicMessage(userId, profile, topic.id, { kind: 'human', text: cleanText, attachments, clientNonce, pendingBind })
       if (bubbleRef) bubbleRef.id = storedId
       if (storedId) launchingMessages.set(topic.id, storedId)
       if (storedId) emitUpdated(run, `topic.message.accepted:${topic.id}`)
@@ -2473,7 +3085,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       promptToSend = formatTodoDigest(digest.rows) + cleanText
     }
 
-    const activeTodos = todosManagedByTopic(topic, db.listTodos(userId, profile)).filter(t => t.phase !== 'done' && t.phase !== 'closed')
+    const activeTodos = todosManagedByTopic(topic, db.listTodosLight(userId, profile, { excludePhases: ['done', 'closed'] }))
     const memories = collectRelevantMemories(userId, profile, {
       projectId: activeProject?.id || '',
       agentId: chiefAgent.id,
@@ -2579,6 +3191,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             recordHumanBubble: true,
             clientNonce: first.clientNonce || '',
             bubbleRef,
+            pendingBind: true,
           })
         }
         for (const q of batch) { queueAttempts.delete(q.id); queueRetryAfter.delete(q.id) }
@@ -2674,8 +3287,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (inflightKey) inflightSends.add(inflightKey)
     let bubbleId = ''
     // False when the topic already holds this nonce as a message: someone else stored it, nothing to start.
-    const storeBubble = () => {
-      bubbleId = db.addTopicMessage(userId, profile, topic.id, { kind: 'human', text: cleanText, attachments, clientNonce: nonce })
+    const storeBubble = (pendingBind = false) => {
+      bubbleId = db.addTopicMessage(userId, profile, topic.id, { kind: 'human', text: cleanText, attachments, clientNonce: nonce, pendingBind })
       if (bubbleId) launchingMessages.set(topic.id, bubbleId)
       if (bubbleId) emitUpdated(run, `topic.message.accepted:${topic.id}`)
       return Boolean(bubbleId)
@@ -2695,7 +3308,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         // as running is the exception: there the message will most likely be queued, and a queued follow-up
         // is shown in the queue tray, never as a bubble, so the bubble waits for the probe's answer.
         const knownRunning = Boolean(topic.isRunning || (topic.chiefSessionId && sessionActivity.get(topic.chiefSessionId)?.running))
-        if ((!knownRunning || interrupt) && !storeBubble()) return
+        if ((!knownRunning || interrupt) && !storeBubble(Boolean(knownRunning && interrupt))) return
 
         const busyNow = await isTopicCurrentlyBusy(run, topic)
         // The probe can take 700 ms: check again that nobody stored this send meanwhile.
@@ -2711,7 +3324,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
         if (busyNow && interrupt) {
           if (topic.chiefSessionId) {
-            await run.host.sessions.stop(topic.chiefSessionId).catch(() => {})
+            await safeHostSessionCall(run?.host, 'stop', [topic.chiefSessionId])
             sessionActivity.delete(topic.chiefSessionId)
           }
           db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: '' })
@@ -2770,7 +3383,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const work = settled(async () => {
       try {
         if (topic.chiefSessionId) {
-          await run.host.sessions.stop(topic.chiefSessionId).catch(() => {})
+          await safeHostSessionCall(run?.host, 'stop', [topic.chiefSessionId])
           sessionActivity.delete(topic.chiefSessionId)
         }
         db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: '' })
@@ -2785,6 +3398,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           isWake: target.kind === 'wake',
           clientNonce: target.clientNonce || '',
           bubbleRef,
+          pendingBind: target.kind !== 'wake',
         })
       } catch (err) {
         // Back to the queue so the user's message is not lost, and only there: the bubble of this attempt
@@ -2808,6 +3422,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   const chiefPollStrikes = new Map() // `${sessionId}:${turnStartedAt}` -> count
   const CHIEF_POLL_WARN_PREFIX = '⚠️ 大总管正在轮询等待'
   const CHIEF_POLL_STOP_PREFIX = '已自动结束大总管的轮询等待'
+  const CHIEF_POLL_MAX_BOUNDED_SLEEP_S = 120
 
   function isShellToolName(toolName) {
     const lower = String(toolName || '').toLowerCase()
@@ -2815,8 +3430,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   }
 
   async function readLatestToolCallArgs(run, sessionId) {
-    const res = await run.host.sessions.messages(sessionId, { limit: 4 }).catch(() => null)
-    const list = Array.isArray(res?.messages) ? res.messages : (Array.isArray(res) ? res : [])
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 4 }], null)
+    const list = extractHostList(res, ['messages', 'items', 'data'])
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const calls = list[i]?.tool_calls
       if (Array.isArray(calls) && calls.length) {
@@ -2832,7 +3447,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     // Only real waiting counts: a long sleep, a sleep inside a loop, or watch / tail -f.
     // One-off reads (git log, grep, a quick sqlite query) are not busy-waits.
     const sleeps = [...args.matchAll(/\bsleep\s+(\d+)/g)].map(m => Number(m[1]))
-    if (sleeps.some(n => n >= 20)) return true
+    // #158: a bounded wait (`sleep 55; git log -1`) ends by itself within the tool call; stopping the turn for
+    // it cut the Chief off mid-plan (topic-3308cc30: five turns ended in the same second as a 20–55 s sleep,
+    // one of them right after creating a card and before dispatching it). Only waits that do not end by
+    // themselves, or that hold the turn for longer than CHIEF_POLL_MAX_BOUNDED_SLEEP_S in total, are polls.
+    if (sleeps.reduce((sum, n) => sum + n, 0) > CHIEF_POLL_MAX_BOUNDED_SLEEP_S) return true
     if (sleeps.length && /\b(while|until|for)\b[\s\S]*\bdo\b/.test(args)) return true
     if (/\bwatch\s+-n\b|\btail\s+-[A-Za-z]*f\b/.test(args)) return true
     return false
@@ -2843,8 +3462,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // A completed turn whose transcript ends on a tool result (or an empty assistant message) means the
   // model gave up — e.g. repeated empty responses from the provider. Surface it instead of going silent.
   async function chiefTurnEndedWithoutReply(run, sessionId) {
-    const res = await run.host.sessions.messages(sessionId, { limit: 6 }).catch(() => null)
-    const list = Array.isArray(res?.messages) ? res.messages : (Array.isArray(res) ? res : [])
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 6 }], null)
+    const list = extractHostList(res, ['messages', 'items', 'data'])
     if (!list.length) return false
     const last = list[list.length - 1]
     if (last?.role === 'tool') return true
@@ -2871,7 +3490,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (chiefPollStrikes.size > 200) chiefPollStrikes.delete(chiefPollStrikes.keys().next().value)
     // If the topic has unfinished todos, a wake is guaranteed (they get auto-watched below), so waiting
     // gains nothing: end the turn on the first sleep. Only warn when there is nothing to wake on.
-    const hasPendingTodos = db.listTodos(userId, profile).some(td => td.topicId === topicId && !['done', 'closed'].includes(td.phase))
+    const hasPendingTodos = db.listTodosLight(userId, profile, { topicId, excludePhases: ['done', 'closed'] }).length > 0
     if (strikes < 2 && !hasPendingTodos) {
       const msg = `${CHIEF_POLL_WARN_PREFIX}（sleep 循环），会长时间占用对话。任务有进展会自动唤醒总管；再轮询一次将自动结束本轮。`
       db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: msg, progressNotice: msg })
@@ -2880,16 +3499,24 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
     // Stop the busy-wait turn; watched todos will wake the Chief on change.
     if (String(msgs[msgs.length - 1]?.text || '').startsWith(CHIEF_POLL_STOP_PREFIX)) {
-      await run.host.sessions.stop(sessionId).catch(() => {})
+      await safeHostSessionCall(run?.host, 'stop', [sessionId])
       return
     }
     const topic = db.getTopic(userId, profile, topicId)
-    for (const td of db.listTodos(userId, profile)) {
-      if (td.topicId === topicId && !['done', 'closed'].includes(td.phase)) {
-        watchOwnTopic(userId, profile, td, 'Auto-watch after stopping Chief busy-poll')
-      }
+    for (const td of db.listTodosLight(userId, profile, { topicId, excludePhases: ['done', 'closed'] })) {
+      watchOwnTopic(userId, profile, td, 'Auto-watch after stopping Chief busy-poll')
     }
-    await run.host.sessions.stop(sessionId).catch(() => {})
+    // #158: this stop is an abort of the running turn by the plugin itself; it is recorded like the others.
+    recordRunAbort(run, {
+      stage: 'stream',
+      cause: 'plugin-stop',
+      elapsedMs: turnStartedAt ? Math.max(0, Date.now() - Number(turnStartedAt)) : 0,
+      sessionId,
+      runId: topic?.activeRunId || lastRunIdBySession.get(sessionId) || '',
+      topicId,
+      detail: 'Chief busy-poll guard',
+    })
+    await safeHostSessionCall(run?.host, 'stop', [sessionId])
     sessionActivity.delete(sessionId)
     db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: '' })
     const msg = `${CHIEF_POLL_STOP_PREFIX}：不必干等，任务有进展会自动唤醒总管继续。`
@@ -3211,7 +3838,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   // pickProjectTopic without creating anything: topicId is '' when a topic would have to be created.
   function planProjectTopic(userId, profile, project, titleSeed) {
-    const own = db.listTopics(userId, profile, { includeArchived: false }).filter(t => topicOwnsProject(t, project.id))
+    const own = db.listTopics(userId, profile, { includeArchived: false, includeMessages: false }).filter(t => topicOwnsProject(t, project.id))
     const attended = own.filter(t => t.chiefSessionId).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
     if (attended) return { topicId: attended.id, title: attended.title, unattended: false, created: false }
     if (own[0]) return { topicId: own[0].id, title: own[0].title, unattended: true, created: false }
@@ -3221,7 +3848,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // A topic of the project for a card: the most recently updated one with a Chief session, else one without,
   // else a new one (Autopilot off). Topics of other projects and topics without a project are never taken.
   function pickProjectTopic(userId, profile, project, titleSeed) {
-    const own = db.listTopics(userId, profile, { includeArchived: false }).filter(t => topicOwnsProject(t, project.id))
+    const own = db.listTopics(userId, profile, { includeArchived: false, includeMessages: false }).filter(t => topicOwnsProject(t, project.id))
     const attended = own.filter(t => t.chiefSessionId).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
     if (attended) return { topicId: attended.id, title: attended.title, unattended: false, created: false }
     if (own[0]) return { topicId: own[0].id, title: own[0].title, unattended: true, created: false }
@@ -3280,7 +3907,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // `tier` (#118) names the evidence the answer rests on: 'session' (identity.sessionId), 'by-name' (this
   // tool open under its own name), 'wrapper' (a tool_call wrapper open: some tool, not known which),
   // 'active-run' (a Chief run under way) or 'none'. `by` is 'caller-tool' for both by-name and wrapper.
-  function resolveChiefCaller(run, toolName = '', declaredTopicId = '') {
+  function resolveChiefCaller(run, toolName = '', declaredTopicId = '', { allowActiveRunDeclaration = false } = {}) {
     const { userId, profile } = run.identity
     adoptOrphanTopics(run, userId, profile)
     const callerSessionId = String(run.identity?.sessionId || '')
@@ -3292,20 +3919,28 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     // Without a session id the caller is one of `topics`. `ambiguous`: more than one Chief qualifies, or a
     // Chief and a session that is no Chief do; nothing then says which.
     // #108: caller_topic_id (declared) is the caller's own statement, so it is believed only with evidence
-    // that does not come from the caller. It settles the call when the named topic (a) is one of the
-    // candidates of this call and (b) its Chief session has this very tool open (openToolCalls). Any other
-    // declaration is refused (`declaredUnknown`, `declaredRefusal`: 'not-candidate' | 'no-open-tool') and
-    // the call with it — also when the candidates come from tool_call wrappers (the wrapper hides which tool
-    // is open) or from running Chiefs only (active-run), where nothing shows who holds this tool, and when
-    // there is no candidate at all. So a declaration is believed in the by-name tier only.
+    // that does not come from the caller. By default it settles the call only in the by-name tier (named
+    // topic is a candidate and its Chief session has this very tool open).
+    // #138: when `allowActiveRunDeclaration` is true (used by set_topic_project for CLI/external-channel
+    // Chiefs whose identity has no sessionId and whose MCP call arrives without openToolCalls), a declared
+    // topic is also accepted in the active-run tier when it belongs to the same (userId, profile), is not
+    // archived, and its chiefSessionId is actively running (activeChiefRuns + topic.isRunning). Cross-user
+    // or cross-profile calls, idle topics, tool_call wrappers on the declared topic, and bare declarations
+    // without an active run are still refused.
     const declared = String(declaredTopicId || '')
     const now = clock()
     const pattern = toolName ? toolNamePattern(toolName) : null
     const settle = (by, topics, other = false, tier = 'none') => {
       if (declared) {
         const named = topics.find(t => t.id === declared)
+        if (allowActiveRunDeclaration && tier === 'by-name' && other) {
+          return { by, topics, ambiguous: true, declaredUnknown: declared, declaredRefusal: 'non-chief-conflict', tier }
+        }
         const open = Boolean(named) && sessionHasToolOpen(named.chiefSessionId, pattern, now)
         if (named && open) return { by: 'declared', topics: [named], ambiguous: false, tier }
+        if (allowActiveRunDeclaration && tier === 'active-run' && named) {
+          return { by: 'declared', topics: [named], ambiguous: false, tier }
+        }
         return { by, topics, ambiguous: true, declaredUnknown: declared, declaredRefusal: named ? 'no-open-tool' : 'not-candidate', tier }
       }
       return { by, topics, ambiguous: topics.length > 1 || (other && topics.length > 0), tier }
@@ -3329,9 +3964,14 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (!topic || topic.archived) continue
       tier.chiefs.push({ topic, at: exactAt || wrapperAt })
     }
-    for (const [tierName, tier] of [['by-name', tiers.exact], ['wrapper', tiers.wrapper]]) {
-      if (tier.chiefs.length) return settle('caller-tool', tier.chiefs.sort((a, b) => b.at - a.at).map(c => c.topic), tier.other, tierName)
-      if (tier.other) return settle('not-chief', [], false, tierName)
+    if (tiers.exact.chiefs.length) return settle('caller-tool', tiers.exact.chiefs.sort((a, b) => b.at - a.at).map(c => c.topic), tiers.exact.other, 'by-name')
+    if (tiers.exact.other) return settle('not-chief', [], false, 'by-name')
+    if (tiers.wrapper.chiefs.length) {
+      if (!allowActiveRunDeclaration || !declared || tiers.wrapper.chiefs.some(c => c.topic.id === declared)) {
+        return settle('caller-tool', tiers.wrapper.chiefs.sort((a, b) => b.at - a.at).map(c => c.topic), tiers.wrapper.other, 'wrapper')
+      }
+    } else if (tiers.wrapper.other && (!allowActiveRunDeclaration || !declared)) {
+      return settle('not-chief', [], false, 'wrapper')
     }
     const running = []
     for (const [sessionId, entry] of [...activeChiefRuns]) {
@@ -3389,17 +4029,52 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const { userId, profile } = run.identity
     const wantTopicId = String(topicId || '')
     const wantProjectId = String(projectId || '')
-    const caller = resolveChiefCaller(run, 'set_topic_project')
+    const caller = resolveChiefCaller(run, 'set_topic_project', wantTopicId, { allowActiveRunDeclaration: true })
+    if (!run.identity?.sessionId) {
+      try {
+        log?.info?.('set_topic_project caller diagnostics', {
+          identity: {
+            userId: run.identity?.userId,
+            profile: run.identity?.profile,
+            sessionId: run.identity?.sessionId || '',
+            runId: run.identity?.runId || '',
+            runtime: run.identity?.runtime || '',
+            surface: run.identity?.surface || '',
+            workspace: run.identity?.workspace || '',
+          },
+          wantTopicId,
+          openToolCalls: [...openToolCalls.entries()].map(([sid, m]) => ({ sessionId: sid, tools: [...m.keys()] })),
+          activeChiefRuns: [...activeChiefRuns.entries()].map(([sid, e]) => ({ sessionId: sid, startedAt: e.startedAt, lastSeenAt: e.lastSeenAt })),
+          resolved: {
+            by: caller.by,
+            tier: caller.tier,
+            ambiguous: caller.ambiguous,
+            declaredRefusal: caller.declaredRefusal || '',
+            topics: caller.topics.map(t => t.id),
+          },
+        })
+      } catch {}
+    }
     const direct = '请按工具名直接调用 set_topic_project（不要经 tool_call 包装），topic_id 填你自己所在话题的 id（指令里 Current Topic 的 topic_id）；仍被拒绝时再请用户在话题菜单「改挂项目」操作。'
-    if (caller.tier !== 'session' && caller.tier !== 'by-name') {
+    const allowedTier = caller.tier === 'session'
+      || caller.tier === 'by-name'
+      || (caller.tier === 'active-run' && caller.by === 'declared' && !caller.ambiguous)
+    if (!allowedTier) {
       const why = caller.tier === 'wrapper'
         ? '本次调用经 tool_call 包装发出，包装看不出里面是哪个工具，不能当作调用方的证据'
-        : caller.tier === 'active-run' ? '调用未带会话身份，仅凭「有总管正在运行」不能确定是谁在调用' : '调用未带会话身份，也没有看到任何总管会话正开着本工具'
+        : caller.declaredUnknown && caller.tier === 'active-run'
+          ? `话题 ${wantTopicId || '（空）'} 当前没有活跃的总管运行，不能替未在运行或他人的话题修改项目归属`
+          : caller.tier === 'active-run'
+            ? '调用未带会话身份，无法确认要修改的是当前正在运行的总管话题'
+            : '调用未带会话身份，也没有看到任何活跃或正开着本工具的总管会话'
       throw codedError('CALLER_AMBIGUOUS', `无法确定调用方话题，未做任何改动：${why}。话题的项目归属只能由该话题自己的总管修改。${direct}`)
     }
-    if (caller.ambiguous || caller.topics.length > 1) {
+    if (caller.declaredUnknown || caller.ambiguous || caller.topics.length > 1) {
       const names = caller.topics.slice(0, 6).map(t => `「${t.title}」（${t.id}）`).join('、')
-      throw codedError('CALLER_AMBIGUOUS', `无法确定调用方话题，未做任何改动：调用未带会话身份，同时有多个会话正开着本工具（${names}${caller.topics.length > 1 ? '' : ' 与一个非总管会话'}），分不清是谁在调用。请稍后单独重试一次；${direct}`)
+      const why = caller.declaredRefusal === 'not-candidate'
+        ? `话题 ${wantTopicId || '（空）'} 不是当前正在调用本工具的总管话题（当前候选：${names || '无'}）`
+        : `调用未带会话身份，同时有多个会话正开着本工具（${names}${caller.topics.length > 1 ? '' : ' 与一个非总管会话'}），分不清是谁在调用`
+      throw codedError('CALLER_AMBIGUOUS', `无法确定调用方话题，未做任何改动：${why}。请稍后单独重试一次；${direct}`)
     }
     const own = caller.topics[0]
     if (!own) throw codedError('NOT_TOPIC_CHIEF', '未做任何改动：话题的项目归属只能由该话题自己的总管会话修改，本次调用方不是任何话题的总管会话。用户本人可在话题菜单「改挂项目」操作。')
@@ -3416,8 +4091,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const previous = topic.projectId ? db.getProject(userId, profile, topic.projectId) : null
     const previousName = topic.projectId ? (previous?.name || topic.projectId) : ''
     if (topic.projectId === project.id) return { topic, project, previousProjectId: topic.projectId, changed: false, foreignTodoCount: 0 }
-    const others = db.listTodos(userId, profile)
-      .filter(td => td.topicId === topic.id && td.projectId !== project.id)
+    const others = db.listTodosLight(userId, profile, { topicId: topic.id })
+      .filter(td => td.projectId !== project.id)
       .sort((a, b) => a.number - b.number)
     if (topic.projectId && others.length) {
       const numbers = list => `${list.slice(0, 20).map(td => `#${td.number}`).join('、')}${list.length > 20 ? ` 等 ${list.length} 张` : ''}`
@@ -3471,7 +4146,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const own = todo?.topicId ? db.getTopic(userId, profile, todo.topicId) : null
     const target = own && !own.archived && topicOwnsProject(own, projectId)
       ? own
-      : db.listTopics(userId, profile, { includeArchived: false })
+      : db.listTopics(userId, profile, { includeArchived: false, includeMessages: false })
         .filter(t => topicOwnsProject(t, projectId))
         .sort((a, b) => (Number(Boolean(b.chiefSessionId)) - Number(Boolean(a.chiefSessionId))) || ((b.updatedAt || 0) - (a.updatedAt || 0)))[0]
     const name = projectLabel(userId, profile, projectId)
@@ -3685,6 +4360,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     chiefDescribeStreak.delete(sessionId)
     chiefLoopStopped.delete(sessionId)
     chiefTurnTrackers.delete(sessionId)
+    chiefMemoryRefused.delete(sessionId)
   }
 
   // ── Chief orchestration boundary (0.9.63: notify only) ───────────────────────────────────────────────
@@ -3704,8 +4380,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // Neutral rounds leave everything as it is. Returns { verdict, broken }.
   async function settleChiefIdleRound(run, matchedTopic, sessionId) {
     const { userId, profile, topicId } = matchedTopic
-    const res = await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null)
-    const list = Array.isArray(res?.messages) ? res.messages : (Array.isArray(res) ? res : [])
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 60 }], null)
+    const list = extractHostList(res, ['messages', 'items', 'data'])
     const verdict = classifyChiefRound(list)
     const topic = db.getTopic(userId, profile, topicId)
     if (!topic) return { verdict, broken: false }
@@ -3777,11 +4453,70 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     emitUpdated(run, `chief.guard.flagged:${topicId}`)
   }
 
+  // ── #133: the Chief does not use the host's memory ───────────────────────────────────────────────────
+  // Two layers, see src/shared/chief-guard.mjs. chiefToolBefore is the host `tool.before` hook: it runs only in
+  // sessions of Studio's built-in agent and refuses the call. A Hermes session never reaches it; there the call
+  // is seen after it ran (chat.tool.completed / failed), flagged, and the Chief is told to use the topic brief.
+  const chiefMemoryRefused = new Set() // sessionIds whose running turn had a host memory call refused by the hook
+  const chiefMemoryCorrections = new Map() // topicId -> automatic corrections in a row
+
+  function chiefTurnTracker(sessionId) {
+    const tracker = chiefTurnTrackers.get(sessionId) || createChiefTurnTracker()
+    chiefTurnTrackers.set(sessionId, tracker)
+    if (chiefTurnTrackers.size > 200) chiefTurnTrackers.delete(chiefTurnTrackers.keys().next().value)
+    return tracker
+  }
+
+  /**
+   * `tool.before` hook. `value`: `{ name, input }` of the tool about to run; `run.identity.sessionId`: its
+   * session. Returns `{ deny }` for a host memory call in a Chief topic session, `{}` for everything else
+   * (Worker and review sessions, sessions that are not ours, every other tool). Never throws: this hook sits
+   * in front of every tool call of the built-in agent.
+   */
+  function chiefToolBefore(value, run) {
+    try {
+      const tool = hostMemoryToolIn(value?.name, value?.input)
+      if (!tool) return {}
+      const sessionId = String(run?.identity?.sessionId || '')
+      const matchedTopic = sessionId ? db.findTopicBySessionId(sessionId) : null
+      if (!matchedTopic) return {}
+      if (!chiefMemoryRefused.has(sessionId)) {
+        chiefMemoryRefused.add(sessionId)
+        if (chiefMemoryRefused.size > 400) chiefMemoryRefused.delete(chiefMemoryRefused.values().next().value)
+        chiefTurnTracker(sessionId).flagged.add('memory')
+        const notice = formatChiefMemoryNotice({ tool }, { refused: true })
+        db.addTopicMessage(matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, { kind: 'system', text: notice, progressNotice: notice })
+        try { log?.warn?.(`Chief host memory call refused (${tool})`, { topicId: matchedTopic.topicId, tool }) } catch {}
+      }
+      return { deny: formatChiefHostMemoryDeny(tool) }
+    } catch (err) {
+      try { log?.warn?.(`chiefToolBefore failed: ${String(err?.message || err).slice(0, 200)}`) } catch {}
+      return {}
+    }
+  }
+
+  // The call was not refused (no hook in this runtime): one topic line per turn, and a correction queued for
+  // the Chief, at most CHIEF_MAX_MEMORY_CORRECTIONS turns in a row.
+  function notifyChiefHostMemory(run, matchedTopic, verdict) {
+    const { userId, profile, topicId } = matchedTopic
+    const used = chiefMemoryCorrections.get(topicId) || 0
+    const corrected = used < CHIEF_MAX_MEMORY_CORRECTIONS
+    if (corrected) {
+      chiefMemoryCorrections.set(topicId, used + 1)
+      if (chiefMemoryCorrections.size > 400) chiefMemoryCorrections.delete(chiefMemoryCorrections.keys().next().value)
+      db.enqueueTopicItem(userId, profile, topicId, { kind: 'wake', text: formatChiefMemoryCorrection(verdict.tool) })
+    }
+    const notice = formatChiefMemoryNotice(verdict, { refused: false, corrected })
+    db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: notice, progressNotice: notice })
+    try { log?.warn?.(`Chief wrote host memory (${verdict.tool || 'memory'}; flagged, not refused)`, { topicId, tool: verdict.tool || '', corrected }) } catch {}
+    emitUpdated(run, `chief.guard.flagged:${topicId}`)
+  }
+
   // 0.9.63: the host did not load the Ekko ToDo tools into this Chief session; say so instead of "empty reply".
   async function noticeEkkoToolsMissing(run, matchedTopic, sessionId) {
     const { userId, profile, topicId } = matchedTopic
-    const res = await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null)
-    const list = Array.isArray(res?.messages) ? res.messages : (Array.isArray(res) ? res : [])
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 60 }], null)
+    const list = extractHostList(res, ['messages', 'items', 'data'])
     const hit = detectEkkoToolsMissing(list)
     if (!hit) return false
     if (chiefToolsMissingNoticed.has(topicId)) return true
@@ -3797,8 +4532,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // Returns true when the turn was stopped (or had already been stopped) for looping.
   async function checkChiefLoop(run, matchedTopic, sessionId, eventDescribeStreak = 0) {
     if (chiefLoopStopped.has(sessionId)) return true
-    const res = await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null)
-    const list = Array.isArray(res?.messages) ? res.messages : (Array.isArray(res) ? res : [])
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 60 }], null)
+    const list = extractHostList(res, ['messages', 'items', 'data'])
     let verdict = detectChiefLoop(list)
     // Tool events alone are enough for the schema-read streak when the transcript is behind or unreadable.
     if (!verdict && eventDescribeStreak >= DESCRIBE_ONLY_LIMIT) verdict = { kind: 'describe-only', count: eventDescribeStreak }
@@ -3808,13 +4543,20 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     chiefLoopStopped.set(sessionId, Date.now())
     if (chiefLoopStopped.size > 200) chiefLoopStopped.delete(chiefLoopStopped.keys().next().value)
     chiefDescribeStreak.delete(sessionId)
-    await run.host.sessions.stop(sessionId).catch(() => {})
+    await safeHostSessionCall(run?.host, 'stop', [sessionId])
     sessionActivity.delete(sessionId)
     db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: '' })
-    // A plugin reload in the middle of a stopped run loses the marker above; the notice at the tail of the
-    // topic then stands in for it. A run this process saw starting is a new turn and always gets its notice.
+    // A plugin reload in the middle of a stopped run loses the marker above; a loop-stop notice already
+    // recorded in the current turn (after the latest human message) then stands in for it, even if late
+    // assistant rows from the stopped run synced afterwards. A run this process saw starting is a new turn
+    // and always gets its notice.
     const tail = db.getTopic(userId, profile, topicId)?.messages || []
-    const alreadyNoticed = !chiefRunStartSeen.has(sessionId) && isLoopStopNotice(tail[tail.length - 1]?.text)
+    let noticedInCurrentTurn = false
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      if (tail[i]?.kind === 'human') break
+      if (isLoopStopNotice(tail[i]?.text)) { noticedInCurrentTurn = true; break }
+    }
+    const alreadyNoticed = !chiefRunStartSeen.has(sessionId) && noticedInCurrentTurn
     if (!alreadyNoticed) {
       const msg = formatLoopStopNotice(verdict)
       db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: msg, progressNotice: msg })
@@ -3830,7 +4572,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const topic = db.getTopic(userId, profile, topicId)
     if (!topic) throw new Error(`Topic not found: ${topicId}`)
     if (topic.chiefSessionId) {
-      await run.host.sessions.stop(topic.chiefSessionId).catch(() => {})
+      await safeHostSessionCall(run?.host, 'stop', [topic.chiefSessionId])
       sessionActivity.delete(topic.chiefSessionId)
     }
     db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: '' })
@@ -3846,17 +4588,18 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   /**
    * Read the tail of a host session, oldest first. The host returns the newest `limit` rows (tool rows
-   * included) and pages further back with `offset`. One page is enough when it reaches a message the plugin
-   * already holds; otherwise keep paging back, so an answer followed by more than a page of tool rows is not
-   * skipped for good. Bounded: at most HOST_TAIL_MAX_PAGES pages, and only while the host reports more rows.
+   * included) and pages further back with `offset`. When `deep` is false (default background sync), one page
+   * is enough once it reaches a message the plugin already holds. When `deep` is true (manual sync/refresh),
+   * scans up to HOST_TAIL_MAX_PAGES without early-breaking on the first known id, recovering orphaned replies
+   * pushed past page 0 by dense tool rows.
    */
-  async function readHostTranscriptTail(run, sessionId, knownIds) {
+  async function readHostTranscriptTail(run, sessionId, knownIds, { deep = false } = {}) {
     const pages = []
     let offset = 0
     let total = 0
     for (let i = 0; i < HOST_TAIL_MAX_PAGES; i += 1) {
       const query = offset > 0 ? { limit: HOST_TAIL_PAGE_ROWS, offset } : { limit: HOST_TAIL_PAGE_ROWS }
-      const res = await run.host.sessions.messages(sessionId, query).catch(() => null)
+      const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, query], null)
       if (!res) {
         if (i === 0) return null
         break
@@ -3865,7 +4608,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (i === 0) total = Number(res.total || page.length) || 0
       pages.unshift(page)
       if (!page.length || res.hasMore !== true) break
-      if (page.some(m => m.id && knownIds.has(m.id))) break
+      if (!deep && page.some(m => m.id && knownIds.has(m.id))) break
       offset += page.length
     }
     const seen = new Set()
@@ -3881,8 +4624,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return { messages, tail: `${total}:${last?.id || ''}:${last?.timestamp || 0}` }
   }
 
-  async function syncChiefTranscript(run, userId, profile, topicId, markDone = false) {
-    return (await syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone)).added
+  async function syncChiefTranscript(run, userId, profile, topicId, markDone = false, opts = {}) {
+    return (await syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone, opts)).added
   }
 
   /**
@@ -3890,16 +4633,51 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
    * id is the only idempotency key, and the store refuses a second row for the same (topic, host message id).
    * Returns { ok: host read succeeded, added, tail: fingerprint of the host tail, cleared: running flag reset }.
    */
-  async function syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone = false) {
+  async function syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone = false, { deep = false } = {}) {
     const topic = db.getTopic(userId, profile, topicId)
     if (!topic || !topic.chiefSessionId) return { ok: false, added: false, tail: '', cleared: false }
     const existingIds = new Set(topic.messages.map(m => m.hostMessageId).filter(Boolean))
-    const read = await readHostTranscriptTail(run, topic.chiefSessionId, existingIds)
+    const read = await readHostTranscriptTail(run, topic.chiefSessionId, existingIds, { deep })
     if (!read) return { ok: false, added: false, tail: '', cleared: false }
     const hostMsgs = read.messages
     const existingHumans = topic.messages.filter(m => m.kind === 'human')
     const existingChiefs = topic.messages.filter(m => m.kind === 'chief')
     let added = false
+
+    function matchesHostUserText(prevText, hostUserText) {
+      const prev = String(prevText || '').trim()
+      const host = String(hostUserText || '').trim()
+      if (!prev || !host) return false
+      if (prev === host || host.endsWith(prev)) return true
+      if (prev.length >= 2 && host.includes(prev)) return true
+      const normPrev = prev.replace(/\s+/g, ' ')
+      const normHost = host.replace(/\s+/g, ' ')
+      return normPrev.length >= 2 && (normPrev === normHost || normHost.includes(normPrev))
+    }
+
+    // #139: first pass binds numeric host_message_id onto matching plugin-originated human rows that had none,
+    // so both user and assistant messages share the host's true monotonic id order before new rows are inserted.
+    for (const hm of hostMsgs) {
+      if (hm.role !== 'user' || !/^\d+$/.test(String(hm.id || ''))) continue
+      const content = hm.content.trim()
+      if (!content) continue
+      const key = String(hm.id)
+      if (existingIds.has(key)) continue
+      const msgTs = hm.timestamp > 0 ? (hm.timestamp < 1e12 ? hm.timestamp * 1000 : hm.timestamp) : Date.now()
+      const userText = hostMessageText(content).trim()
+      if (isInternalWakeUserPrompt(userText)) continue
+      const matched = existingHumans.find(m => {
+        if (m.hostMessageId) return false
+        return matchesHostUserText(m.text, userText) && Math.abs((m.createdAt || 0) - msgTs) < 600000
+      })
+      if (matched) {
+        if (db.bindTopicMessageHostId(userId, profile, topic.id, matched.id, key)) {
+          matched.hostMessageId = key
+          added = true
+        }
+        existingIds.add(key)
+      }
+    }
 
     for (const hm of hostMsgs) {
       const content = hm.content.trim()
@@ -3948,10 +4726,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         const userText = hostMessageText(content).trim()
         if (isInternalWakeUserPrompt(userText)) continue
         // Strip internal digest/mention prefixes if any, and deduplicate against plugin-originated human bubbles
-        const dupHuman = existingHumans.some(m => {
-          const prev = m.text.trim()
-          return (prev === userText || userText.endsWith(prev)) && Math.abs((m.createdAt || 0) - msgTs) < 180000
-        })
+        const dupHuman = existingHumans.some(m => matchesHostUserText(m.text, userText) && Math.abs((m.createdAt || 0) - msgTs) < 600000)
         if (dupHuman) {
           existingIds.add(key)
           continue
@@ -4051,13 +4826,16 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   }
 
 
-  async function syncTopicSession(run, { topicId = '' } = {}) {
+  async function syncTopicSession(run, { topicId = '', deep = false } = {}) {
     const { userId, profile } = run.identity
     const topic = topicId
       ? db.getTopic(userId, profile, topicId)
-      : db.listTopics(userId, profile, { includeArchived: false })[0]
-    if (!topic || !topic.chiefSessionId) return getSnapshot(run)
+      : db.listTopics(userId, profile, { includeArchived: false, includeMessages: false })[0]
+    if (!topic) return getSnapshot(run)
+    const keepOpen = { extraActiveTopicIds: [topic.id] }
+    if (!topic.chiefSessionId) return getSnapshot(run, keepOpen)
 
+    const syncOpts = { deep: Boolean(deep) }
     const probe = await probeSessionWorking(run, topic.chiefSessionId, { timeoutMs: 1200 })
     if (probe.known) {
       if (probe.isWorking) {
@@ -4073,18 +4851,42 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         if (!topic.isRunning) {
           db.updateTopic(userId, profile, topic.id, { isRunning: true })
         }
-        await syncChiefTranscript(run, userId, profile, topic.id, false)
+        await syncChiefTranscript(run, userId, profile, topic.id, false, syncOpts)
       } else {
         // Host idle: copy what is there, correct a stale running flag, and ask for follow-up passes when
         // a turn just ended (the last message may not be stored yet).
         const wasRunning = Boolean(topic.isRunning || topic.activeRunId)
-        await syncChiefTranscript(run, userId, profile, topic.id, true)
+        await syncChiefTranscript(run, userId, profile, topic.id, true, syncOpts)
         if (wasRunning) requestChiefSettle(userId, profile, topic.id)
       }
     } else {
-      await syncChiefTranscript(run, userId, profile, topic.id, false)
+      await syncChiefTranscript(run, userId, profile, topic.id, false, syncOpts)
     }
-    return getSnapshot(run)
+    return getSnapshot(run, keepOpen)
+  }
+
+  /**
+   * #139: Persist an unmatched held Chief reply into the topic's local message history when the host
+   * transcript does not contain it after convergence. Anchored before newer messages sent after `createdAt`.
+   */
+  async function saveLocalChiefReply(run, { topicId = '', text = '', createdAt = 0, clientNonce = '' } = {}) {
+    const { userId, profile } = run.identity
+    const topic = db.getTopic(userId, profile, topicId)
+    if (!topic) throw new Error(`Topic not found: ${topicId}`)
+    const cleanText = String(text || '').trim()
+    if (!cleanText) throw new Error('Reply text is required')
+    const anchorTs = Number(createdAt) > 0 ? Math.floor(Number(createdAt)) : 0
+    const ts = anchorTs || Date.now()
+    const insertedId = db.addTopicMessage(userId, profile, topic.id, {
+      kind: 'chief',
+      text: cleanText,
+      progressNotice: '已保留为本地记录（服务端未同步到此条）',
+      clientNonce: String(clientNonce || ''),
+      createdAt: ts,
+      anchorBeforeTs: anchorTs,
+    })
+    if (insertedId) emitUpdated(run, `topic.reply.kept_local:${topic.id}`)
+    return getSnapshot(run, { extraActiveTopicIds: [topic.id] })
   }
 
   async function handleChiefFailureWithFailover(run, userId, profile, topicId, errorText) {
@@ -4115,7 +4917,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             firstCardBinds: topicBindsOnFirstCard(topic),
             projects,
             agents: db.listAgents(userId, profile),
-            activeTodos: todosManagedByTopic(topic, db.listTodos(userId, profile)).filter(t => t.phase !== 'done' && t.phase !== 'closed'),
+            activeTodos: todosManagedByTopic(topic, db.listTodosLight(userId, profile, { excludePhases: ['done', 'closed'] })),
             chiefAgent,
             settings,
             memories: collectRelevantMemories(userId, profile, { projectId: activeProject?.id || '', agentId: chiefAgent.id, includeChief: true }),
@@ -4402,8 +5204,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       const planned = plannedAdoption(userId, profile, topic.id, topicTodoTally(userId, profile))
       if (planned) topic = { ...topic, projectId: planned.best.project.id }
     }
-    const cards = db.listTodos(userId, profile)
-      .filter(td => td.topicId === topic.id && !topicOwnsProject(topic, td.projectId))
+    const cards = db.listTodosLight(userId, profile, { topicId: topic.id })
+      .filter(td => !topicOwnsProject(topic, td.projectId))
       .sort((a, b) => ((a.createdAt || 0) - (b.createdAt || 0)) || (a.number - b.number))
     const moved = []
     const skipped = []
@@ -4875,7 +5677,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           throw err
         }
         const classified = classifyModelFailure(errText)
-        if (!assignedAgent.autoFallback || !classified.switchable) {
+        if (err?.code === 'HOST_CAPABILITY_MISSING' || !assignedAgent.autoFallback || !classified.switchable) {
           db.updateTodo(userId, profile, todo.id, { phase: 'failed', gateOwner: 'human', gateKind: 'failed', lastError: errText })
           db.appendTimeline(userId, profile, todo.id, `启动失败：${errText}`, 'system')
           throw err
@@ -5086,7 +5888,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     let workerReport = ''
     let workerReportSource = 'stored'
     try {
-      const res = fresh.buildSessionId
+      const res = fresh.buildSessionId && hasHostMethod(run?.host, ['sessions', 'messages'])
         ? await run.host.sessions.messages(fresh.buildSessionId, { limit: 60 })
         : null
       const full = res ? currentTurnOutput(normalizeHostMessages(res)) : ''
@@ -5200,7 +6002,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       }
     }
     if (sessionId) {
-      const detail = await valueWithin(Promise.resolve().then(() => run.host.sessions.get(sessionId)), 3000, null)
+      const detail = await valueWithin(safeHostSessionCall(run?.host, 'get', [sessionId], null), 3000, null)
       const rec = detail?.session && typeof detail.session === 'object' ? detail.session : null
       for (const source of [rec, detail]) {
         if (!source || typeof source !== 'object') continue
@@ -5563,7 +6365,35 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (entry.errorNote && todo.lastError === entry.errorNote) db.updateTodo(userId, profile, todo.id, { lastError: '' })
   }
 
+  // P0-1: one background test gate per card. It is started by a settle, outlives that settle's host call, and
+  // its result is taken by the next settle of the same tree. A gate that throws resolves as a failed gate.
+  function startBackgroundGate(todoId, key, { cwd, command }) {
+    const gate = { key, done: false, result: null, startedAt: clock(), noted: false, promise: null }
+    gate.promise = Promise.resolve()
+      .then(() => runDeterministicTestGate({ cwd, command, timeoutMs: testGateTimeoutMs, signal: disposeController.signal }))
+      .catch(err => ({ exitCode: 1, summary: `门禁运行出错：${String(err?.message || err).slice(0, 200)}`, failures: [], failureCount: 0 }))
+      .then(result => {
+        gate.result = result
+        gate.done = true
+        return result
+      })
+    gateRuns.set(todoId, gate)
+    if (gateRuns.size > 64) gateRuns.delete(gateRuns.keys().next().value)
+    return gate
+  }
+
+  function gateInFlightFor(todoId) {
+    const gate = gateRuns.get(todoId)
+    return Boolean(gate && !gate.done)
+  }
+
   async function settleWorkerRunInner(run, userId, profile, todoId, { sessionId, outcome = 'completed', errorText = '', failureHint = '', interrupted = false, stopped = false }) {
+    // P0-1: this card's test gate is still running in the background. A normal end of its build session has
+    // nothing new to settle until the result is in: the settle that takes the result does the whole round.
+    if (gateInFlightFor(todoId) && outcome !== 'failed' && !stopped) {
+      const current = db.getTodo(userId, profile, todoId)
+      if (current && current.phase === 'building' && (!sessionId || sessionId === current.buildSessionId)) return current
+    }
     if (settlingTodos.has(todoId)) {
       // 0.9.52 (#50): a settle of a repeated review turn is asking the host and reading the transcript again.
       // The end of the requested run that arrives meanwhile is kept for it, so that settle writes that outcome
@@ -5628,7 +6458,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       }
 
       const msgRes = sessionId
-        ? await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null)
+        ? await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 60 }], null)
         : null
       // #69 (C03): a review transcript that could not be read is not an empty reply. Read as one, it was
       // settled as inconclusive and spent the one request for a verdict on a reviewer that may have given
@@ -5707,7 +6537,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             // ends with now. Same message: the requested run wrote nothing. Another message: that one is
             // settled like the end of any review turn. A reading that fails says neither, and nothing is
             // written (unless the requested run failed: that needs no text).
-            const againRes = await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null)
+            const againRes = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 60 }], null)
             if (settleSuperseded(userId, profile, todo)) return discardStaleWrite(run, userId, profile, todo.id, '审查结论')
             if (!againRes && waiting.lateEnd?.outcome !== 'failed') return db.getTodo(userId, profile, todo.id)
             if (againRes) {
@@ -5974,7 +6804,16 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           } else if (!stopped && !textKind && isSubstantiveReport(turnOutput, currentTurnToolCalls(hostMsgs))) {
             // 0.9.66: no commit, but a report with evidence (commands, commit ids, exit codes) rather than a plan.
             // Nudging it to "commit anything" would ask for a fake commit; the Chief / user decides instead.
-            return await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: 'report' })
+            // #134: not when the branch still carries work that is not in the default branch. The acceptance
+            // gate (`deliverable`) cannot be merged, and complete_todo refuses a card with unmerged commits:
+            // the card had no exit. It goes through the normal build gate below (test gate, then review).
+            const unmerged = branchChanged
+              || !(await isCommitMergedInto(project.repoPath, String(snap.headSha || ''), project.defaultBranch || 'main').catch(() => false))
+            if (!unmerged) {
+              return await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: 'report' })
+            }
+            db.appendTimeline(userId, profile, todo.id, `本轮没有新提交，执行方给出了带依据的说明（${turnOutput.length} 字）；分支上还有未合入 ${project.defaultBranch || 'main'} 的改动，按普通构建结果停在合并关口（不记为文字验收）`, 'orchestrator')
+            deliverableNote = turnOutput
           } else {
             // 0.9.57: the worker ended the round with words only ("接下来…然后提交"), a common way models stop
             // early. Before failing or switching models, the same session is told once to actually do it.
@@ -5990,12 +6829,25 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
       let testGate = null
       if (outcome !== 'failed' && !todo.withPlan && snap && todo.worktreePath && project.testCommand) {
-        testGate = await runDeterministicTestGate({
-          cwd: todo.worktreePath,
-          command: project.testCommand,
-          timeoutMs: testGateTimeoutMs,
-          signal: disposeController.signal,
-        })
+        // P0-1: the gate runs in the background (it may take longer than any host call is allowed to live)
+        // and is kept per card and tree. A settle that does not get the result within GATE_INLINE_WAIT_MS
+        // leaves the card `building` and returns; the next settle of the same tree takes the result.
+        const gateKey = `${snap.headSha || ''}:${snap.worktreeTreeSha || ''}:${todo.worktreePath}:${project.testCommand}`
+        let gate = gateRuns.get(todo.id)
+        if (!gate || gate.key !== gateKey) {
+          gate = startBackgroundGate(todo.id, gateKey, { cwd: todo.worktreePath, command: project.testCommand })
+        }
+        const gateResult = gate.done ? gate.result : await valueWithin(gate.promise, GATE_INLINE_WAIT_MS, null)
+        if (!gateResult) {
+          if (!gate.noted) {
+            gate.noted = true
+            db.appendTimeline(userId, profile, todo.id, '测试门禁在后台运行，结束后自动结算本轮', 'orchestrator')
+            emitUpdated(run, `todo.gate.running:${todo.id}`)
+          }
+          return db.getTodo(userId, profile, todo.id)
+        }
+        if (gateRuns.get(todo.id) === gate) gateRuns.delete(todo.id)
+        testGate = gateResult
         // #68: disposed while the gate ran (it was aborted with this instance): the result is dropped, the card
         // stays `building` and the next instance settles it with a gate of its own.
         if (disposed) return noteDisposedDrop(`#${todo.number} 的构建结算（${testGate.summary}）`, { todoId: todo.id })
@@ -6174,7 +7026,21 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return phase
   }
 
-  async function maybeWakeChief(run, userId, profile, todo, project, reason, { skipRun = false, deferRun = false } = {}) {
+  // C3 (#157): a finished card keeps no active watch, also when the wake below throws half-way (a host call,
+  // a topic write): the end of the card is the end of its watches, on every path that wakes for it.
+  async function maybeWakeChief(run, userId, profile, todo, project, reason, opts = {}) {
+    try {
+      return await maybeWakeChiefInner(run, userId, profile, todo, project, reason, opts)
+    } finally {
+      if (todo && (todo.phase === 'done' || todo.phase === 'closed')) {
+        try { db.clearWatchesForTodo(userId, profile, todo.id) } catch (err) {
+          log?.warn?.('Could not end the watches of a finished card', { todoId: todo.id, error: err?.message })
+        }
+      }
+    }
+  }
+
+  async function maybeWakeChiefInner(run, userId, profile, todo, project, reason, { skipRun = false, deferRun = false } = {}) {
     adoptOrphanTopics(run, userId, profile)
     const watches = db.getActiveWatchesForTodo(userId, profile, todo.id)
     // Terminal merge/done events deduplicate without revision suffix so retries never emit duplicate notices
@@ -6282,7 +7148,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         try {
           // #125: a wake turn answers no user message.
           setTurnMessage(topic.id, '')
-          const launched = await launchSessionRun(run, topic.chiefSessionId, wakePrompt, { wait: false })
+          const launched = await launchSessionRun(run, topic.chiefSessionId, wakePrompt, { wait: false }, { topicId: topic.id, detachOnAbort: true })
+          if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, topic.chiefSessionId, { wakeText: queuedWake })
           const now = Date.now()
           sessionActivity.set(topic.chiefSessionId, {
             running: true,
@@ -6351,9 +7218,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       : 'confirm'
     const nextVersion = (todo.question?.version || 0) + 1
 
+    // #134: the card keeps its kind (a bug / deploy card that asked used to come back as `feature`); the open
+    // question is `question.active` + gateKind `question`. `askedFrom` is where the card stood when it asked:
+    // the answer to a card that was parked at the merge gate puts it back there (see answerQuestion).
     db.updateTodo(userId, profile, todo.id, {
       phase: nextPhase,
-      kind: 'question',
       gateOwner: 'human',
       gateKind: 'question',
       question: {
@@ -6363,6 +7232,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         why: String(why || '').trim(),
         options: cleanOptions,
         answeredText: '',
+        askedFrom: { phase: todo.phase, gateKind: todo.gateKind, gateOwner: todo.gateOwner },
       },
     })
     db.appendTimeline(userId, profile, todo.id, `发起决策提问 v${nextVersion}：${title}`, 'chief')
@@ -6494,6 +7364,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const picked = findOptionById(todo.question?.options || [], optionId)
     const answer = String(note || '').trim() || picked?.label || '按推荐方案推进'
 
+    // #134: the question was asked while the card was parked at the merge gate. Nobody is building: the answer
+    // is the user's word on the gate, not an instruction to the worker. It is written on the card and the card
+    // goes back to the gate it left; no run is started, the review verdict and the test result stay.
+    if (questionAskedAtMergeGate(todo)) return answerAtMergeGate(run, todo, answer)
+
+    // A question stored before #134 changed the card's kind to `question` and has no `askedFrom`.
+    const legacyAsk = !todo.question?.askedFrom
     const resumed = await dispatchInstruction(run, todo, {
       kind: 'answer',
       text: answer,
@@ -6501,7 +7378,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       prompt: `The user answered your blocking question:\n"${answer}"\n\nContinue implementing Todo #${todo.number} in ${todo.worktreePath} based on this decision.`,
       record: () => {
         db.updateTodo(userId, profile, todo.id, {
-          kind: todo.kind === 'question' ? 'feature' : todo.kind,
+          ...(legacyAsk && todo.kind === 'question' ? { kind: 'feature' } : {}),
           question: { ...todo.question, active: false, answeredText: answer },
           spec: `${todo.spec}\n\nUser Decision (v${todo.question?.version || 1}): ${answer}`.trim(),
         })
@@ -6521,6 +7398,63 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       })
     }
     return resumed
+  }
+
+  // #134: gates of phase `review` at which a branch waits to be merged (or sent back).
+  const MERGE_GATE_KINDS = new Set(['merge', 'deploy', 'changes', 'none'])
+
+  function questionAskedAtMergeGate(todo) {
+    const from = todo.question?.active ? todo.question.askedFrom : null
+    return Boolean(from && from.phase === 'review' && MERGE_GATE_KINDS.has(String(from.gateKind || 'none'))
+      && todo.phase === 'confirm' && todo.gateKind === 'question')
+  }
+
+  /**
+   * #134: the user's answer to a question asked at the merge gate. Writes the answer, closes the question and
+   * puts the card back at the gate it left (`confirm` -> `review`, event ANSWER_AT_GATE; gateKind as it was,
+   * gateOwner recomputed for a merge / deploy gate like retry_merge does). Not written: kind, spec, evidence
+   * (review verdict, reviewedSha, test result), branch, snapshot. No worker run. The managing topic is told
+   * through maybeWakeChief (reason `question_answered`): in an AUTO topic its Chief reads the answer and goes
+   * on with merge_build, which checks every merge condition again; no merge is done here.
+   */
+  async function answerAtMergeGate(run, todo, answer) {
+    const { userId, profile } = run.identity
+    const key = instructionKey(todo.id, 'answer', answer)
+    pruneRecentInstructions(Date.now())
+    if (recentInstructions.has(key)) return { ...db.getTodo(userId, profile, todo.id), duplicate: true }
+    const writeLock = lockTodoForWrite(run, todo, '用户决策', '用户决策没有记下', { note: true })
+    try {
+      const from = todo.question.askedFrom
+      const gateKind = String(from.gateKind || 'none')
+      const project = db.getProject(userId, profile, todo.projectId)
+      const answered = { ...todo, question: { ...todo.question, active: false } }
+      const gateOwner = project && (gateKind === 'merge' || gateKind === 'deploy')
+        ? mergeGateOwner(userId, profile, answered, project)
+        : (from.gateOwner || 'human')
+      db.updateTodo(userId, profile, todo.id, {
+        phase: transitionTodoPhase(todo.phase, 'ANSWER_AT_GATE'),
+        gateOwner,
+        gateKind,
+        question: { ...todo.question, active: false, answeredText: answer },
+      })
+      recentInstructions.set(key, Date.now())
+      db.appendTimeline(userId, profile, todo.id, `用户决策：${answer}`, 'user')
+      db.appendTimeline(userId, profile, todo.id, '提问发自合并关口：已记下决定并回到合并关口，未唤醒执行者，审查结论与门禁结果保持不变', 'orchestrator')
+      if (todo.topicId && !todoTopicMismatch(userId, profile, todo)) {
+        db.addTopicMessage(userId, profile, todo.topicId, {
+          kind: 'system',
+          text: `已记下你对 #${todo.number} 的决定：${answer}。卡片回到合并关口，没有重新构建。`,
+          todoId: todo.id,
+          progressNotice: `关注的任务有进展：#${todo.number} → 待你处理`,
+        })
+      }
+      const settled = db.getTodo(userId, profile, todo.id)
+      if (project) await maybeWakeChief(run, userId, profile, settled, project, 'question_answered')
+      emitUpdated(run, `todo.question.answered:${todo.id}`)
+      return settled
+    } finally {
+      dropTodoWriteLock(todo.id, writeLock)
+    }
   }
 
   async function confirmPlan(run, { todoId, note }) {
@@ -7091,11 +8025,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     try {
       const project = db.getProject(userId, profile, todo.projectId)
       if (todo.buildSessionId) {
-        if (todo.buildSessionId !== stoppedSessionId) await run.host.sessions.stop(todo.buildSessionId).catch(() => {})
+        if (todo.buildSessionId !== stoppedSessionId) await safeHostSessionCall(run?.host, 'stop', [todo.buildSessionId])
         sessionActivity.delete(todo.buildSessionId)
       }
       if (todo.reviewSessionId) {
-        if (todo.reviewSessionId !== stoppedSessionId) await run.host.sessions.stop(todo.reviewSessionId).catch(() => {})
+        if (todo.reviewSessionId !== stoppedSessionId) await safeHostSessionCall(run?.host, 'stop', [todo.reviewSessionId])
         sessionActivity.delete(todo.reviewSessionId)
       }
       if (!stillOwnsWrite(todo.id, writeLock)) return discardStaleWrite(run, userId, profile, todo.id, '停止')
@@ -7268,7 +8202,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (wasRunning) {
         for (const sid of [todo.buildSessionId, todo.reviewSessionId]) {
           if (!sid) continue
-          await run.host.sessions.stop(sid).catch(() => {})
+          await safeHostSessionCall(run?.host, 'stop', [sid])
           sessionActivity.delete(sid)
         }
         if (!stillOwnsWrite(todo.id, writeLock)) return discardStaleWrite(run, userId, profile, todo.id, '关闭')
@@ -7311,7 +8245,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     try {
       for (const sid of [todo.buildSessionId, todo.reviewSessionId]) {
         if (!sid) continue
-        if (['building', 'reviewing', 'planning'].includes(todo.phase)) await run.host.sessions.stop(sid).catch(() => {})
+        if (['building', 'reviewing', 'planning'].includes(todo.phase)) await safeHostSessionCall(run?.host, 'stop', [sid])
         sessionActivity.delete(sid)
       }
       // 0.9.49: taken over while a session was being stopped: the card and its worktree are not removed.
@@ -7388,7 +8322,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return db.getTodo(userId, profile, todo.id)
   }
 
-  async function handleHostEvent(event, run) {
+  function readHostEventFields(event) {
     const data = event?.data && typeof event.data === 'object' ? event.data : {}
     const payload = event?.payload && typeof event.payload === 'object' ? event.payload : {}
     const subject = event?.subject && typeof event.subject === 'object' ? event.subject : {}
@@ -7400,8 +8334,33 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       || payload.session_id
       || '',
     )
+    return { data, payload, sessionId }
+  }
+
+  // P0-2 / P0-3: when the host last delivered any event of a session. A session that spoke recently is alive
+  // by evidence and is not probed; a running flag of a session silent for RUN_FLAG_STALE_MS may be ended.
+  // The end of a run is no evidence that the session is still alive: it forgets the session instead.
+  function noteHostEventAt(sessionId, type = '') {
+    if (!sessionId) return
+    hostEventAt.delete(sessionId)
+    if (isRunEndEvent(type)) return
+    hostEventAt.set(sessionId, clock())
+    if (hostEventAt.size > 600) hostEventAt.delete(hostEventAt.keys().next().value)
+  }
+
+  async function handleHostEvent(event, run) {
+    const { data, payload, sessionId } = readHostEventFields(event)
     if (!sessionId) return
     const type = String(event?.type || '')
+    noteHostEventAt(sessionId, type)
+    // #158: any event of the session confirms a detached launch; its run id is kept for abort logs.
+    confirmDetachedLaunch(sessionId)
+    const eventRunId = String(data.run_id || data.runId || payload.run_id || run?.identity?.runId || '')
+    if (eventRunId) {
+      lastRunIdBySession.delete(sessionId)
+      lastRunIdBySession.set(sessionId, eventRunId)
+      if (lastRunIdBySession.size > 600) lastRunIdBySession.delete(lastRunIdBySession.keys().next().value)
+    }
     // 0.9.70 (#85): a host event of a watched build / review session is activity of its card.
     // #91: except a pure status heartbeat (STALL_HEARTBEAT_EVENTS), which says nothing about the model.
     const watchedTodoId = stallSessions.get(sessionId)
@@ -7501,20 +8460,31 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           const describeStreak = trackChiefToolForLoop(sessionId, toolName)
           if (await checkChiefLoop(run, matchedTopic, sessionId, describeStreak)) return
         }
-        // Orchestration boundary: a write / execute / delegate call is flagged to the user (see notifyChiefGuard).
+        // Orchestration boundary: a write / mutating-execute / delegate call is flagged to the user (see notifyChiefGuard).
         if (type === 'chat.tool.started') {
           const settings = db.getSettings(matchedTopic.userId, matchedTopic.profile, config)
+          let rawArgs = ''
+          if (baseToolName(toolName) === 'tool_call' || isCommandInspectableTool(toolName)) {
+            const directArgs = data.arguments ?? data.args ?? data.input ?? payload.arguments ?? payload.args ?? payload.input ?? ''
+            rawArgs = typeof directArgs === 'string' ? directArgs : JSON.stringify(directArgs || '')
+            if (rawArgs.length <= 2) rawArgs = await readLatestToolCallArgs(run, sessionId)
+          }
+          const tracker = chiefTurnTracker(sessionId)
           if (settings.chiefStrictOrchestration !== false) {
-            let rawArgs = ''
-            if (baseToolName(toolName) === 'tool_call') {
-              rawArgs = JSON.stringify(data.arguments || data.args || payload.arguments || '')
-              if (rawArgs.length <= 2) rawArgs = await readLatestToolCallArgs(run, sessionId)
-            }
-            const tracker = chiefTurnTrackers.get(sessionId) || createChiefTurnTracker()
-            chiefTurnTrackers.set(sessionId, tracker)
-            if (chiefTurnTrackers.size > 200) chiefTurnTrackers.delete(chiefTurnTrackers.keys().next().value)
             const verdict = observeChiefTool(tracker, toolName, { rawArgs })
             if (verdict) notifyChiefGuard(run, matchedTopic, verdict)
+          }
+          // #133: a host memory call is noted here whatever the strict switch says, and reported when the call
+          // ends (below): by then it is known whether the tool.before hook refused it.
+          const memoryVerdict = observeChiefHostMemory(tracker, toolName, { rawArgs })
+          if (memoryVerdict) tracker.pendingMemory = memoryVerdict
+        } else {
+          const tracker = chiefTurnTrackers.get(sessionId)
+          // Only the end of the memory call itself (tool events of parallel calls arrive interleaved).
+          const memoryVerdict = (hostMemoryToolIn(toolName) || baseToolName(toolName) === 'tool_call') ? tracker?.pendingMemory : null
+          if (memoryVerdict) {
+            tracker.pendingMemory = null
+            if (!chiefMemoryRefused.has(sessionId)) notifyChiefHostMemory(run, matchedTopic, memoryVerdict)
           }
         }
         emitActivityThrottled(run, sessionId, `chief.tool:${matchedTopic.topicId}`, 450)
@@ -7564,95 +8534,200 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       return
     }
 
-    if (type === 'chat.run.completed' || type === 'chat.run.failed' || type === 'chat.run.stopped') {
-      activeChiefRuns.delete(sessionId)
-      chiefToolCalls.delete(sessionId)
-      openToolCalls.delete(sessionId)
-      sessionActivity.delete(sessionId)
-      clearChiefLoopState(sessionId)
-      const pendingUsage = sessionActivity.get(`usage:${sessionId}`)
-      if (pendingUsage) {
-        sessionActivity.delete(`usage:${sessionId}`)
-        try {
-          db.recordUsage(pendingUsage.userId, pendingUsage.profile, { ...pendingUsage, sessionId })
-        } catch {}
-      } else {
-        const u = data.usage || payload.usage || data.run_usage || null
-        if (u && (Number(u.inputTokens ?? u.input_tokens ?? 0) + Number(u.outputTokens ?? u.output_tokens ?? 0) > 0)) {
-          const scope = db.findTopicBySessionId(sessionId) || db.findTodoBySessionId(sessionId)
-          if (scope) {
-            try {
-              db.recordUsage(scope.userId, scope.profile, {
-                sessionId,
-                model: String(u.model || data.model || payload.model || ''),
-                inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0) || 0,
-                outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0) || 0,
-                cacheReadTokens: Number(u.cacheReadTokens ?? u.cache_read_tokens ?? 0) || 0,
-                cacheWriteTokens: Number(u.cacheWriteTokens ?? u.cache_write_tokens ?? 0) || 0,
-                reasoningTokens: Number(u.reasoningTokens ?? u.reasoning_tokens ?? 0) || 0,
-                costUsd: Number(u.costUsd ?? u.cost_usd ?? 0) || 0,
-              })
-            } catch {}
-          }
-        }
-      }
-      const outcome = type === 'chat.run.failed' ? 'failed' : 'completed'
-      const errorText = hostErrorText(data.error) || hostErrorText(data.message) || hostErrorText(payload.error)
-      // 0.9.46: the other fields of a failed run event, kept for a card whose event carries no error text.
-      const failureHint = outcome === 'failed'
-        ? ['code', 'stop_reason'].map(k => (hostErrorText(data[k] ?? payload[k]) ? `${k}=${hostErrorText(data[k] ?? payload[k]).slice(0, 80)}` : '')).filter(Boolean).join(' ')
-        : ''
-      const interrupted = outcome === 'failed' && (data.interrupted === true || payload.interrupted === true)
+    if (isRunEndEvent(type)) {
+      const job = acceptRunEnd(run, { sessionId, type, data, payload })
+      if (job) await processRunEnd(run, job)
+    }
+  }
 
-      const matchedTopic = db.findTopicBySessionId(sessionId)
-      if (matchedTopic) {
-        if (outcome === 'failed') {
-          await handleChiefFailureWithFailover(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, errorText)
-        } else {
-          await syncChiefTranscript(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, true)
-          requestChiefSettle(matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId)
-          await auditChiefRepoMutation(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId)
-          if (type === 'chat.run.completed' && await noticeEkkoToolsMissing(run, matchedTopic, sessionId)) {
-            // The specific notice replaces the generic empty-reply one; resuming would hit the same wall.
-          } else if (type === 'chat.run.completed') {
-            // #105: every completed round is classified and counted first (an empty reply after read-only
-            // probing is an idle round too); the breaker suppresses the automatic resume.
-            const idle = await settleChiefIdleRound(run, matchedTopic, sessionId)
-            if (await chiefTurnEndedWithoutReply(run, sessionId)) {
-              const model = String(data.model || payload.model || '')
-              const msg = `${CHIEF_EMPTY_REPLY_PREFIX}${model ? `（${model}）` : ''}，本轮没有结论。可发「继续」重试，或在设置里换总管模型。`
-              db.addTopicMessage(matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, { kind: 'system', text: msg, progressNotice: msg })
-            } else if (!idle.broken) {
-              await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict)
-            }
-          }
-          emitUpdated(run, `chief.settled:${matchedTopic.topicId}`)
-        }
-        // Strictly serialized queue: immediately drain the next waiting follow-up / wake once turn ends!
-        if (type !== 'chat.run.stopped') {
-          await drainTopicQueue(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId)
-        }
-        return
-      }
+  // ── P0-1: the end of a run is accepted in the event callback and settled outside it ──────────────────────
+  // The host runs every event callback under a hard 120 s budget and ends its handle with it. Settling a turn
+  // there (transcript copy, test gate up to 180 s, review dispatch, Chief wake, the next queued turn) was cut
+  // off half way: the topic stayed "running", the reply was not copied, and the turn the callback had started
+  // was cancelled with the handle. acceptRunEnd does the synchronous bookkeeping only (well under a second);
+  // processRunEnd does the rest. In production (index.mjs → handleHostEventDeferred) processRunEnd runs in the
+  // `run-end` scheduler action, with a fresh handle and its own budget; handleHostEvent still runs both in a
+  // row (tests and the `deferRunEnd: false` rollback switch).
 
-      const matchedTodo = db.findTodoBySessionId(sessionId)
-      if (matchedTodo) {
-        await settleWorkerRun(run, matchedTodo.userId, matchedTodo.profile, matchedTodo.todo.id, {
-          sessionId,
-          outcome,
-          errorText,
-          failureHint,
-          interrupted,
-          // 0.9.47: a stopped run settles as completed, but must never be rerun as an idle round.
-          stopped: type === 'chat.run.stopped',
-        })
+  /** Synchronous part of a run end. Returns the job processRunEnd settles, or null (not our session). */
+  function acceptRunEnd(run, { sessionId, type, data = {}, payload = {} }) {
+    activeChiefRuns.delete(sessionId)
+    chiefToolCalls.delete(sessionId)
+    openToolCalls.delete(sessionId)
+    sessionActivity.delete(sessionId)
+    // #133: a completed Chief turn without a host memory call gives the topic its corrections back.
+    if (type === 'chat.run.completed' && chiefMemoryCorrections.size && !chiefTurnTrackers.get(sessionId)?.flagged.has('memory')) {
+      const endedTopic = db.findTopicBySessionId(sessionId)
+      if (endedTopic) chiefMemoryCorrections.delete(endedTopic.topicId)
+    }
+    clearChiefLoopState(sessionId)
+    const pendingUsage = sessionActivity.get(`usage:${sessionId}`)
+    if (pendingUsage) {
+      sessionActivity.delete(`usage:${sessionId}`)
+      try {
+        db.recordUsage(pendingUsage.userId, pendingUsage.profile, { ...pendingUsage, sessionId })
+      } catch {}
+    } else {
+      const u = data.usage || payload.usage || data.run_usage || null
+      if (u && (Number(u.inputTokens ?? u.input_tokens ?? 0) + Number(u.outputTokens ?? u.output_tokens ?? 0) > 0)) {
+        const scope = db.findTopicBySessionId(sessionId) || db.findTodoBySessionId(sessionId)
+        if (scope) {
+          try {
+            db.recordUsage(scope.userId, scope.profile, {
+              sessionId,
+              model: String(u.model || data.model || payload.model || ''),
+              inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0) || 0,
+              outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0) || 0,
+              cacheReadTokens: Number(u.cacheReadTokens ?? u.cache_read_tokens ?? 0) || 0,
+              cacheWriteTokens: Number(u.cacheWriteTokens ?? u.cache_write_tokens ?? 0) || 0,
+              reasoningTokens: Number(u.reasoningTokens ?? u.reasoning_tokens ?? 0) || 0,
+              costUsd: Number(u.costUsd ?? u.cost_usd ?? 0) || 0,
+            })
+          } catch {}
+        }
       }
     }
+    const outcome = type === 'chat.run.failed' ? 'failed' : 'completed'
+    const errorText = hostErrorText(data.error) || hostErrorText(data.message) || hostErrorText(payload.error)
+    // 0.9.46: the other fields of a failed run event, kept for a card whose event carries no error text.
+    const failureHint = outcome === 'failed'
+      ? ['code', 'stop_reason'].map(k => (hostErrorText(data[k] ?? payload[k]) ? `${k}=${hostErrorText(data[k] ?? payload[k]).slice(0, 80)}` : '')).filter(Boolean).join(' ')
+      : ''
+    const interrupted = outcome === 'failed' && (data.interrupted === true || payload.interrupted === true)
+    const model = String(data.model || payload.model || '')
+
+    const matchedTopic = db.findTopicBySessionId(sessionId)
+    if (matchedTopic) {
+      const { userId, profile, topicId } = matchedTopic
+      if (outcome !== 'failed') {
+        // The turn is over: the running flag ends now, not after the transcript was read (a read cut off by
+        // the budget left the page on "大总管正在响应…"). A launch of the next turn under way keeps it. A
+        // failed turn keeps it until handleChiefFailureWithFailover decides between a retry and the end.
+        const cur = db.getTopic(userId, profile, topicId)
+        if (cur && (cur.isRunning || cur.activeRunId) && !launchingTopics.has(topicId)) {
+          db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: '' })
+        }
+        // The reply is copied by the `settle` action (own handle, retried) even when processRunEnd never runs.
+        requestChiefSettle(userId, profile, topicId)
+      }
+      emitUpdated(run, `chief.ended:${topicId}`)
+      return { kind: 'chief', sessionId, type, outcome, errorText, model, userId, profile, topicId }
+    }
+    const matchedTodo = db.findTodoBySessionId(sessionId)
+    if (matchedTodo) {
+      return {
+        kind: 'todo',
+        sessionId,
+        type,
+        outcome,
+        errorText,
+        failureHint,
+        interrupted,
+        // 0.9.47: a stopped run settles as completed, but must never be rerun as an idle round.
+        stopped: type === 'chat.run.stopped',
+        userId: matchedTodo.userId,
+        profile: matchedTodo.profile,
+        todoId: matchedTodo.todo.id,
+      }
+    }
+    return null
+  }
+
+  /** Everything after a run end that needs the host or takes time. */
+  async function processRunEnd(run, job) {
+    const { sessionId, type, outcome, errorText } = job
+    if (job.kind === 'chief') {
+      const { userId, profile, topicId } = job
+      if (!db.getTopic(userId, profile, topicId)) return
+      const matchedTopic = { userId, profile, topicId }
+      if (outcome === 'failed') {
+        await handleChiefFailureWithFailover(run, userId, profile, topicId, errorText)
+      } else {
+        // A turn started since the end (a queued follow-up, a user message) keeps its running flag.
+        const newerRun = Boolean(sessionActivity.get(sessionId)?.running) || launchingTopics.has(topicId)
+        await syncChiefTranscript(run, userId, profile, topicId, !newerRun)
+        await auditChiefRepoMutation(run, userId, profile, topicId)
+        if (type === 'chat.run.completed' && await noticeEkkoToolsMissing(run, matchedTopic, sessionId)) {
+          // The specific notice replaces the generic empty-reply one; resuming would hit the same wall.
+        } else if (type === 'chat.run.completed') {
+          // #105: every completed round is classified and counted first (an empty reply after read-only
+          // probing is an idle round too); the breaker suppresses the automatic resume.
+          const idle = await settleChiefIdleRound(run, matchedTopic, sessionId)
+          if (await chiefTurnEndedWithoutReply(run, sessionId)) {
+            const msg = `${CHIEF_EMPTY_REPLY_PREFIX}${job.model ? `（${job.model}）` : ''}，本轮没有结论。可发「继续」重试，或在设置里换总管模型。`
+            db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: msg, progressNotice: msg })
+          } else if (!idle.broken) {
+            await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict)
+          }
+        }
+        emitUpdated(run, `chief.settled:${topicId}`)
+      }
+      // Strictly serialized queue: immediately drain the next waiting follow-up / wake once turn ends!
+      if (type !== 'chat.run.stopped') {
+        await drainTopicQueue(run, userId, profile, topicId)
+      }
+      return
+    }
+    if (job.kind === 'todo') {
+      await settleWorkerRun(run, job.userId, job.profile, job.todoId, {
+        sessionId,
+        outcome,
+        errorText,
+        failureHint: job.failureHint,
+        interrupted: job.interrupted,
+        stopped: job.stopped,
+      })
+    }
+  }
+
+  /** Production entry of host events (index.mjs): a run end is queued, every other event handled as before. */
+  async function handleHostEventDeferred(event, run) {
+    const type = String(event?.type || '')
+    if (!isRunEndEvent(type)) return handleHostEvent(event, run)
+    const { sessionId, data, payload } = readHostEventFields(event)
+    if (!sessionId) return
+    noteHostEventAt(sessionId, type)
+    const job = acceptRunEnd(run, { sessionId, type, data, payload })
+    if (job) runEnds.enqueue(job)
+  }
+
+  /**
+   * Body of the `run-end` scheduler action. Jobs are taken in arrival order (one session's ends stay in order),
+   * a card whose test gate still runs in the background is held back, and no new job is started once
+   * RUN_END_BATCH_MS of the tick's budget are spent. A job whose handle ended mid-way is retried by a later
+   * tick (bounded); the reconcile loop stays the net for anything this queue loses (reload, overflow).
+   */
+  async function processRunEnds(run) {
+    const startedAt = clock()
+    let processed = 0
+    for (const job of runEnds.due(j => j.kind === 'todo' && gateInFlightFor(j.todoId))) {
+      if (run?.signal?.aborted) break
+      if (clock() - startedAt > RUN_END_BATCH_MS) break
+      if (job.profile !== run?.identity?.profile) continue
+      job.inFlight = true
+      try {
+        await processRunEnd(run, job)
+        job.inFlight = false
+        // The settle started this card's test gate and returned while it runs: the job waits for its result.
+        if (job.kind === 'todo' && gateInFlightFor(job.todoId)) continue
+        runEnds.remove(job)
+        processed += 1
+      } catch (err) {
+        const msg = String(err?.message || err || '')
+        if (run?.signal?.aborted || /abort|timed?\s*out|timeout/i.test(msg)) {
+          if (!runEnds.retry(job)) log?.warn?.(`Run end dropped after ${job.attempts} attempts: ${msg.slice(0, 200)}`, { sessionId: job.sessionId, kind: job.kind })
+        } else {
+          runEnds.remove(job)
+          log?.warn?.(`Run end settle failed: ${msg.slice(0, 200)}`, { sessionId: job.sessionId, kind: job.kind })
+        }
+      }
+    }
+    return { ok: true, processed, pending: runEnds.size }
   }
 
   async function syncLiveWorkerChat(run, userId, profile, todo, sessionId) {
     try {
-      const res = await run.host.sessions.messages(sessionId, { limit: 20 }).catch(() => null)
+      const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 20 }], null)
       if (!res) return false
       const hostMsgs = normalizeHostMessages(res).filter(m => m.role === 'assistant' && m.content.trim())
       if (!hostMsgs.length) return false
@@ -7850,6 +8925,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
    * running in the worktree, so the card must not go back (a new dispatch would race it).
    */
   async function stopStalledSession(run, sid) {
+    if (!hasHostMethod(run?.host, ['sessions', 'stop'])) {
+      return { ok: false, error: '当前宿主不提供 sessions.stop' }
+    }
     let timer = null
     try {
       const res = await Promise.race([
@@ -8098,6 +9176,19 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return reminded
   }
 
+  // P0-3: end a Chief running flag that the host could not confirm for the whole stale window. The reply is
+  // copied by the settle action; the next turn may start (the session said nothing for minutes).
+  function endStaleRunFlag(run, userId, profile, topic) {
+    db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: '' })
+    resolveDetachedLaunch(run, userId, profile, topic.id)
+    sessionActivity.delete(topic.chiefSessionId)
+    activeChiefRuns.delete(topic.chiefSessionId)
+    runFlagUnknownSince.delete(topic.id)
+    requestChiefSettle(userId, profile, topic.id)
+    try { log?.warn?.('Chief running flag ended without an end event (host could not tell, session silent)', { topicId: topic.id, staleMs: runFlagStaleMs }) } catch {}
+    emitUpdated(run, `chief.stale-ended:${topic.id}`)
+  }
+
   async function reconcileActiveRuns(run) {
     const {
       activeTodos,
@@ -8108,6 +9199,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     } = db.listActiveRuntimeItems()
     let syncedCount = 0
     const checkedTopicIds = new Set()
+    const topicQueueIds = new Set(topicsWithQueue.map(t => t.id))
 
     // Check active topics, recent topics (catches Web-UI-started runs), and any topic holding queued follow-ups!
     const candidateTopics = [...activeTopics]
@@ -8130,13 +9222,53 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         continue
       }
 
-      const probe = await probeSessionWorking(run, topic.chiefSessionId, { timeoutMs: 1200 })
+      // P0-2: probe only what the events do not already tell (see run-liveness.mjs).
+      const sid = topic.chiefSessionId
+      const now = clock()
+      const decision = topicProbeDecision({
+        isRunning: Boolean(topic.isRunning),
+        hasQueue: topicQueueIds.has(tp.id),
+        launching: launchingTopics.has(tp.id) || drainingTopics.has(tp.id),
+        topicUpdatedAt: Number(topic.updatedAt || 0),
+        lastEventAt: hostEventAt.get(sid) || 0,
+        idleProbe: topicIdleProbes.get(tp.id) || null,
+        now,
+      })
+      if (decision !== 'probe') {
+        if (decision === 'skip-fresh') runFlagUnknownSince.delete(tp.id)
+        continue
+      }
+
+      const probe = await probeSessionWorking(run, sid, { timeoutMs: RECONCILE_PROBE_MS })
       if (!probe.known) {
+        topicIdleProbes.delete(tp.id)
         // Working state unknown: leave the running flag alone, but still copy new messages.
         const added = await syncChiefTranscript(run, tp.user_id, tp.profile, tp.id, false)
         if (added) syncedCount += 1
+        // P0-3: a running flag the host cannot tell about, of a session that has said nothing for the whole
+        // window, is ended: the page must not show the turn as running forever.
+        if (topic.isRunning && !probe.handleEnded) {
+          if (!runFlagUnknownSince.has(tp.id)) runFlagUnknownSince.set(tp.id, now)
+          const ended = shouldEndStaleRunFlag({
+            isRunning: true,
+            launching: launchingTopics.has(tp.id) || drainingTopics.has(tp.id),
+            unknownSince: runFlagUnknownSince.get(tp.id),
+            lastEventAt: hostEventAt.get(sid) || 0,
+            now,
+            staleMs: runFlagStaleMs,
+          })
+          if (ended) {
+            endStaleRunFlag(run, tp.user_id, tp.profile, topic)
+            syncedCount += 1
+          }
+        } else {
+          runFlagUnknownSince.delete(tp.id)
+        }
         continue
       }
+      runFlagUnknownSince.delete(tp.id)
+      if (probe.isWorking) topicIdleProbes.delete(tp.id)
+      else topicIdleProbes.set(tp.id, { at: now, topicUpdatedAt: Number(topic.updatedAt || 0) })
 
       if (probe.isWorking) {
         const curAct = sessionActivity.get(topic.chiefSessionId)
@@ -8156,6 +9288,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         if (added) syncedCount += 1
       } else {
         const wasRunning = Boolean(topic.isRunning)
+        resolveDetachedLaunch(run, tp.user_id, tp.profile, tp.id)
         const added = await syncChiefTranscript(run, tp.user_id, tp.profile, tp.id, wasRunning)
         if (wasRunning) {
           requestChiefSettle(tp.user_id, tp.profile, tp.id)
@@ -8206,7 +9339,25 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       }
       const sid = todo.phase === 'reviewing' ? todo.reviewSessionId : todo.buildSessionId
       if (!sid) continue
-      const probe = await probeSessionWorking(run, sid, { timeoutMs: 1200 })
+      // P0-1: the round is waiting for its background test gate; the settle that takes the result follows.
+      if (todo.phase === 'building' && gateInFlightFor(todo.id)) continue
+      // P0-2: a session that delivered an event within EVENT_FRESH_MS is alive by evidence; it is not probed
+      // (its activity already feeds the stall watchdog through noteStallActivity). Its live progress is still
+      // copied into the card, at most every LIVE_CHAT_SYNC_MS.
+      if (!unlaunchedReview && todoProbeDecision({ lastEventAt: hostEventAt.get(sid) || 0, now: clock() }) !== 'probe') {
+        const lastSync = liveChatSyncedAt.get(todo.id) || 0
+        if (clock() - lastSync >= LIVE_CHAT_SYNC_MS) {
+          liveChatSyncedAt.set(todo.id, clock())
+          if (liveChatSyncedAt.size > 200) liveChatSyncedAt.delete(liveChatSyncedAt.keys().next().value)
+          if (await syncLiveWorkerChat(run, td.user_id, td.profile, todo, sid)) syncedCount += 1
+        }
+        // The stall watchdog keeps watching (it registers the session on its first pass); the events stand in
+        // for the probe's "working".
+        const watched = db.getTodo(td.user_id, td.profile, td.id)
+        if (watched && await watchStalledRun(run, td.user_id, td.profile, watched, sid, { known: true, isWorking: true, fromEvents: true }, stallBudget)) syncedCount += 1
+        continue
+      }
+      const probe = await probeSessionWorking(run, sid, { timeoutMs: RECONCILE_PROBE_MS })
       if (!probe.known) {
         // 0.9.49 (#46): the host cannot tell the state of the review session (it no longer knows it after a
         // restart, or the probe keeps failing). One such probe is not taken as idle: the review may be
@@ -8291,7 +9442,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (!project) throw new Error(`Project not found: ${projectId}`)
     // Only this project's cards annotate its branches (the filter object was a bare id before Todo #98,
     // which listed every project's cards).
-    const todos = db.listTodos(userId, profile, { projectId: project.id })
+    const todos = db.listTodosLight(userId, profile, { projectId: project.id })
     return listProjectBranches(project.repoPath, project.defaultBranch, todos)
   }
 
@@ -8425,12 +9576,27 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   function listOwnedTraceSessions(userId, profile) {
     const out = []
-    for (const tp of db.listTopics(userId, profile)) {
-      if (tp.chiefSessionId) out.push({ sessionId: tp.chiefSessionId, kind: 'chief', label: `总管 · ${tp.title}`, topicId: tp.id, updatedAt: tp.updatedAt || 0, running: Boolean(tp.isRunning) })
+    const topics = db.listTopics(userId, profile, { includeArchived: true, includeMessages: false })
+    const topicTitleById = new Map()
+    for (const tp of topics) {
+      const topicTitle = String(tp.title || '')
+      topicTitleById.set(tp.id, topicTitle)
+      if (tp.chiefSessionId) out.push({
+        sessionId: tp.chiefSessionId,
+        kind: 'chief',
+        label: `总管 · ${tp.title}`,
+        topicId: tp.id,
+        topicTitle,
+        projectId: tp.projectId || '',
+        archived: Boolean(tp.archived),
+        updatedAt: tp.updatedAt || 0,
+        running: Boolean(tp.isRunning),
+      })
     }
-    for (const td of db.listTodos(userId, profile)) {
-      if (td.buildSessionId) out.push({ sessionId: td.buildSessionId, kind: 'build', label: `#${td.number} 构建 · ${td.title}`, todoId: td.id, updatedAt: td.updatedAt || 0, running: ['building', 'merging'].includes(td.phase) })
-      if (td.reviewSessionId) out.push({ sessionId: td.reviewSessionId, kind: 'review', label: `#${td.number} 审查 · ${td.title}`, todoId: td.id, updatedAt: td.updatedAt || 0, running: td.phase === 'reviewing' })
+    for (const td of db.listTodosLight(userId, profile)) {
+      const topicTitle = td.topicId ? (topicTitleById.get(td.topicId) || '') : ''
+      if (td.buildSessionId) out.push({ sessionId: td.buildSessionId, kind: 'build', label: `#${td.number} 构建 · ${td.title}`, todoId: td.id, topicId: td.topicId || '', topicTitle, projectId: td.projectId || '', updatedAt: td.updatedAt || 0, running: ['building', 'merging'].includes(td.phase) })
+      if (td.reviewSessionId) out.push({ sessionId: td.reviewSessionId, kind: 'review', label: `#${td.number} 审查 · ${td.title}`, todoId: td.id, topicId: td.topicId || '', topicTitle, projectId: td.projectId || '', updatedAt: td.updatedAt || 0, running: td.phase === 'reviewing' })
     }
     return out.sort((a, b) => Number(b.updatedAt) - Number(a.updatedAt))
   }
@@ -8456,20 +9622,18 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   async function getSessionTrace(run, { sessionId = '', limit = 400 } = {}) {
     const { userId, profile } = run.identity
-    const sessions = listOwnedTraceSessions(userId, profile)
+    const allSessions = listOwnedTraceSessions(userId, profile)
+    const sessionsTotal = allSessions.length
+    const sessionsTruncated = sessionsTotal > TRACE_MAX_SESSIONS
+    const sessions = sessionsTruncated ? allSessions.slice(0, TRACE_MAX_SESSIONS) : allSessions
     const sid = String(sessionId || '').trim()
-    if (!sid) return { sessions, trace: null }
-    const owned = sessions.find(x => x.sessionId === sid)
+    if (!sid) return { sessions, sessionsTotal, sessionsTruncated, trace: null }
+    const owned = allSessions.find(x => x.sessionId === sid)
     if (!owned) throw new Error('只能查看 Ekko ToDo 自己创建的会话')
 
-    const [detail, msgRes] = await Promise.all([
-      run.host.sessions.get(sid).catch(() => null),
-      run.host.sessions.messages(sid, { limit: Math.max(20, Math.min(1000, Number(limit) || 400)) }).catch(() => null),
-    ])
-    const meta = detail?.session || detail || {}
-    const rawMsgs = Array.isArray(msgRes?.messages) ? msgRes.messages
-      : Array.isArray(msgRes) ? msgRes
-        : (Array.isArray(meta.messages) ? meta.messages : [])
+    const fetched = await fetchHostSessionTracePages(run?.host?.sessions, sid, { limit })
+    const meta = fetched.sessionMeta || {}
+    const rawMsgs = fetched.messages || []
 
     const toSec = t => { const n = Number(t || 0); return n > 1e12 ? n / 1000 : n }
     const resultsByCallId = new Map()
@@ -8523,10 +9687,21 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       }
     }
 
-    const live = await probeSessionWorking(run, sid, { timeoutMs: 900 }).catch(() => null)
+    const live = fetched.hostStatus === 'not_found'
+      ? null
+      : await probeSessionWorking(run, sid, { timeoutMs: 900 }).catch(() => null)
     const firstTs = steps.find(x => x.at)?.at || toSec(meta.started_at)
     const lastTs = prevTs || toSec(meta.last_active)
-    return {
+    const usageFallback = (!Number(meta.input_tokens || 0) && !Number(meta.output_tokens || 0))
+      ? aggregateMessageRunUsage(rawMsgs)
+      : { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 }
+    const currentTopicChiefSessionId = owned.topicId
+      ? String(db.getTopic(userId, profile, owned.topicId)?.chiefSessionId || '')
+      : ''
+    const latestSessionId = fetched.hostStatus === 'not_found'
+      ? pickFallbackTraceSession(sessions, owned, currentTopicChiefSessionId)
+      : ''
+    return fitSessionTraceBudget({
       sessions,
       trace: {
         sessionId: sid,
@@ -8534,33 +9709,39 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         label: owned.label,
         topicId: owned.topicId || '',
         todoId: owned.todoId || '',
+        archived: Boolean(owned.archived),
+        hostStatus: fetched.hostStatus,
+        ...(latestSessionId ? { latestSessionId } : {}),
+        ...(fetched.omittedOversizedCount > 0 ? { omittedOversizedCount: fetched.omittedOversizedCount } : {}),
         model: String(meta.model || ''),
         provider: String(meta.provider || meta.billing_provider || ''),
         agent: String(meta.agent || ''),
-        running: Boolean(live?.known ? live.isWorking : owned.running),
+        running: fetched.hostStatus === 'not_found' ? false : Boolean(live?.known ? live.isWorking : owned.running),
         startedAt: firstTs || 0,
         lastActiveAt: lastTs || 0,
         endReason: String(meta.end_reason || ''),
-        messageCount: Number(meta.message_count || rawMsgs.length),
+        messageCount: Number(fetched.total || meta.message_count || rawMsgs.length),
         toolCalls,
         toolErrors,
-        inputTokens: Number(meta.input_tokens || 0),
-        outputTokens: Number(meta.output_tokens || 0) || rawMsgs.reduce((acc, m) => acc + (m?.role === 'assistant' ? Number(m.token_count || 0) : 0), 0),
-        cacheReadTokens: Number(meta.cache_read_tokens || 0),
+        inputTokens: Number(meta.input_tokens || 0) || usageFallback.inputTokens,
+        outputTokens: Number(meta.output_tokens || 0)
+          || usageFallback.outputTokens
+          || rawMsgs.reduce((acc, m) => acc + (m?.role === 'assistant' ? Number(m.token_count || 0) : 0), 0),
+        cacheReadTokens: Number(meta.cache_read_tokens || 0) || usageFallback.cacheReadTokens,
         reasoningTokens: Number(meta.reasoning_tokens || 0),
-        costUsd: Number(meta.actual_cost_usd ?? meta.estimated_cost_usd ?? 0) || 0,
+        costUsd: Number(meta.actual_cost_usd ?? meta.estimated_cost_usd ?? 0) || usageFallback.costUsd || 0,
         steps,
       },
-    }
+    })
   }
 
   async function getTokenUsage(run, { range = '7d' } = {}) {
     const { userId, profile } = run.identity
-    const todos = db.listTodos(userId, profile)
-    const topics = db.listTopics(userId, profile)
+    const todos = db.listTodosLight(userId, profile)
+    const topics = db.listTopics(userId, profile, { includeArchived: true, includeMessages: false })
     // Session totals come from the Hermes engine ledger; the plugin's own usage_records only add sessions the
     // ledger does not know (other engines), so nothing is counted twice.
-    const sessions = collectPluginSessions(db.listTopics(userId, profile, { includeArchived: true }), todos)
+    const sessions = collectPluginSessions(topics, todos)
     const usageMap = readHermesSessionUsage(sessions.map(x => x.sessionId), { profile })
     const ledger = sessionUsageToRecords(sessions, usageMap)
     const own = db.listUsageRecords(userId, profile).filter(r => !usageMap.has(String(r.session_id || '')))
@@ -8720,6 +9901,46 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return getSnapshot(run)
   }
 
+  // C3 (#157): daily low-peak retention of wake_log / todo_watches / topic_messages / todos, run by the
+  // `retention` scheduler action (index.mjs, every 15 minutes; it only works inside the configured hour and
+  // at most once per 20 h). One run at a time; the run itself yields between batches (retention.mjs).
+  const retentionCfg = normalizeRetentionConfig(config)
+  let retentionRunning = false
+  async function runRetentionIfDue(_run, { force = false, now = clock() } = {}) {
+    if (!retentionCfg.enabled && !force) return { ran: false, reason: 'disabled' }
+    if (retentionRunning) return { ran: false, reason: 'running' }
+    if (!force) {
+      if (new Date(now).getHours() !== retentionCfg.hourLocal) return { ran: false, reason: 'not-low-peak' }
+      const last = db.getRetentionStatus().lastRun
+      if (last && now - last.startedAt < 20 * 3600 * 1000) return { ran: false, reason: 'ran-today' }
+    }
+    retentionRunning = true
+    try {
+      const report = await db.runRetention({ config, trigger: force ? 'manual' : 'schedule', log })
+      return { ran: true, ok: Boolean(report.ok), summary: summarizeRetention(report).slice(0, 400) }
+    } finally {
+      retentionRunning = false
+    }
+  }
+
+  /** C3 (#157): read-only status for the settings page (运行环境 → 数据保留清理). */
+  function getRetentionStatus(_run) {
+    const st = db.getRetentionStatus()
+    const out = {
+      enabled: retentionCfg.enabled,
+      hourLocal: retentionCfg.hourLocal,
+      wakeLogDays: retentionCfg.wakeLogDays,
+      watchesDays: retentionCfg.watchesDays,
+      systemMessageDays: retentionCfg.systemMessageDays,
+      coldMessageDays: retentionCfg.coldMessageDays,
+      todoTrimDays: retentionCfg.todoTrimDays,
+      adoptKeys: st.adoptKeys,
+      running: retentionRunning,
+    }
+    if (st.lastRun) out.lastRun = st.lastRun
+    return out
+  }
+
   async function tickDueSchedules(run) {
     const now = Date.now()
     const due = db.listDueSchedules(now).filter(s => s.profile === run.identity.profile)
@@ -8733,6 +9954,14 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   return {
     getSnapshot,
+    getState,
+    computeStateEtag,
+    listAgentsView,
+    getSystemConfigView,
+    getHostCapabilities,
+    getRetentionStatus,
+    runRetentionIfDue: disposedSafe('保留清理', runRetentionIfDue),
+    setStartupCheck,
     getModelCatalog,
     readHostMemory,
     getGithubAuthStatus,
@@ -8743,9 +9972,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     uploadChatFile,
     completeOnboarding,
     syncSessionIsolation,
+    // #133: the host `tool.before` hook (registered in index.mjs).
+    chiefToolBefore,
     // #64: exposed so tests can lock the dead-handle behaviour of the probe and the launch directly.
     probeSessionWorking,
     launchSessionRun,
+    recordRpcAbort,
+    listRecentAborts,
     syncTopicSession,
     getTopicContext,
     beginTopicCompress,
@@ -8775,6 +10008,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     deleteTodo,
     getTodoDiffs,
     getTodoDetail,
+    listArchivedTodos,
+    listTopicMessages,
     searchWorkspace,
     saveAgent,
     clearAgentCooldowns,
@@ -8794,6 +10029,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     promoteTopicQueueItem,
     stopTopicRun,
     syncChiefTranscript,
+    saveLocalChiefReply,
     createTodo,
     // #97: topic / project ownership.
     repairTodoTopic,
@@ -8831,6 +10067,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     refreshTodoDiff,
     // #68: the background entries of an old instance end with one "已废弃" log line once it is disposed.
     handleHostEvent: disposedSafe('事件结算', handleHostEvent),
+    // P0-1: production entry of host events and the `run-end` scheduler action (index.mjs).
+    handleHostEventDeferred: disposedSafe('事件结算', handleHostEventDeferred),
+    processRunEnds: disposedSafe('运行收尾', processRunEnds),
+    acceptRunEnd,
+    processRunEnd,
+    runEndQueueSize: () => runEnds.size,
+    gateInFlightFor,
     reconcileActiveRuns: disposedSafe('定时对账', reconcileActiveRuns),
     settlePendingTopics: disposedSafe('话题收尾', settlePendingTopics),
     dispose,

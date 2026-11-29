@@ -23,6 +23,16 @@ import { ShortcutsDialog } from './components/ShortcutsDialog.jsx'
 import { useConfirm } from './components/ConfirmDialog.jsx'
 import { LocalFilePreview } from './components/LocalFilePreview.jsx'
 import { computeStateFingerprint } from './state-fingerprint.js'
+import { createVisibilityPoller, isDocumentVisible } from './state-poller.js'
+import {
+  mergeArchivedTodos,
+  mergeFetchedTopicTail,
+  mergedTopicMessages,
+  prependOlderTopicMessages,
+  reconcileTopicHistoryCache,
+  resolveArchivedNextCursor,
+  resolveTopicMessagesView,
+} from './pagination.js'
 import {
   isMacPlatform, isTypingTarget, loadErrorText, quickConfirmPlan, resolveGlobalShortcut, runQuickConfirm,
 } from './interaction.js'
@@ -35,7 +45,8 @@ import { setLocalFileRpc } from './local-files.js'
 import { chiefEffortToast, createTaskWithTopic } from './trust-view.js'
 import { repairScopeResult } from './topic-scope.js'
 import {
-  HELD_REPLY_PENDING_AFTER_MS, HELD_SYNC_SAVED_FLASH_MS, clearHeldReply, runHeldSync, createStreamDebug, holdFinalReply, hostBoundaryOf, loadHeldReply, resolveHeldReply, saveHeldReply,
+  HELD_REPLY_PENDING_AFTER_MS, HELD_REPLY_MAX_WAIT_MS, HELD_REPLY_MAX_RETRIES, HELD_SYNC_SAVED_FLASH_MS,
+  clearHeldReply, runHeldSync, createStreamDebug, holdFinalReply, hostBoundaryOf, loadHeldReply, resolveHeldReply, saveHeldReply,
 } from './stream-settle.js'
 import {
   addPendingSend, createClientNonce, createPendingSend, isUserMessageUpdate, markPendingFailed, prunePendingSends, refreshWaitMs,
@@ -241,8 +252,22 @@ export function App({ ctx }) {
   const [composerFocusSeq, setComposerFocusSeq] = useState(0)
   const [liveStream, setLiveStream] = useState(EMPTY_STREAM)
   const [refreshingHomeQuotas, setRefreshingHomeQuotas] = useState(false)
+  // C6A (#154): on-demand archived todos and per-topic older message history caches.
+  const [archivedPageState, setArchivedPageState] = useState({ items: [], nextCursor: null, hasMore: false, paged: false })
+  const [loadingMoreArchived, setLoadingMoreArchived] = useState(false)
+  const archivedLoadingRef = useRef(false)
+  const [topicHistoryCache, setTopicHistoryCache] = useState({})
+  // Mirrors the committed cache so applyNextState can judge completion events on the merged message view.
+  const topicHistoryCacheRef = useRef({})
+  topicHistoryCacheRef.current = topicHistoryCache
+  const [loadingOlderTopicId, setLoadingOlderTopicId] = useState('')
+  const [loadingInitialTopicId, setLoadingInitialTopicId] = useState('')
+  const topicFetchInFlightRef = useRef(new Set())
 
   const fingerprintRef = useRef('')
+  const lastEtagRef = useRef('')
+  const lastCheckedAtRef = useRef(0)
+  const pollerRef = useRef(null)
   const prevLiveStateRef = useRef(null)
   const seenNotifyIdsRef = useRef(new Set())
   const streamBufRef = useRef({ ...EMPTY_STREAM, tools: [] })
@@ -309,11 +334,33 @@ export function App({ ctx }) {
     }, 7500)
   }, [])
 
+  // #156: every "open this topic" entry outside the chat pane (notification toast, system notification, 运行记录
+  // 「前往所属话题」) must also bring the phone's single visible pane back to the chat; picking the topic alone
+  // left a phone on the board. data-mobile-pane only has CSS effect at <= 780px, so desktop is unchanged.
+  const openTopicInChat = useCallback(topicId => {
+    if (!topicId) return
+    setSelectedTopicId(topicId)
+    setActiveView('workbench')
+    setMobilePane('chat')
+  }, [])
+
   const applyNextState = useCallback(next => {
-    if (!next) return
+    if (!next || next.notModified === true) return
+    if (typeof next.etag === 'string' && next.etag) {
+      lastEtagRef.current = next.etag
+    } else {
+      // Snapshots returned by mutating RPCs / sync-topic-session carry no etag;
+      // clear the cached etag so the next conditional poll refreshes it cleanly.
+      lastEtagRef.current = ''
+    }
+    lastCheckedAtRef.current = Date.now()
     const prev = prevLiveStateRef.current
     if (prev && !isSettingsSlot) {
-      const events = detectCompletionEvents(prev, next)
+      // #154: judge on what the page shows (cache + snapshot tail); idle topics come back with messages: [].
+      const cacheNow = topicHistoryCacheRef.current
+      const events = detectCompletionEvents(prev, next, {
+        messagesOf: tp => mergedTopicMessages(tp, cacheNow[tp?.id]),
+      })
       const s = next.settings || {}
       for (const ev of events) {
         if (seenNotifyIdsRef.current.has(ev.id)) continue
@@ -330,13 +377,16 @@ export function App({ ctx }) {
             tag: ev.id,
             onClick: () => {
               if (ev.todoId) setSelectedTodoId(ev.todoId)
-              else if (ev.topicId) { setSelectedTopicId(ev.topicId); setActiveView('workbench') }
+              else if (ev.topicId) openTopicInChat(ev.topicId)
             },
           })
         }
       }
     }
     prevLiveStateRef.current = next
+    // #154: write every full snapshot's topic messages back into the history cache (the cache is the
+    // source of truth for the open topic; a topic going idle must not take its newest replies with it).
+    setTopicHistoryCache(prevCache => reconcileTopicHistoryCache(prevCache, next))
 
     const fp = computeStateFingerprint(next)
     if (fp !== fingerprintRef.current) {
@@ -349,7 +399,7 @@ export function App({ ctx }) {
       const firstLive = next.topics.find(t => !t.archived) || next.topics[0]
       return firstLive?.id || ''
     })
-  }, [isSettingsSlot, pushNotificationPopup])
+  }, [isSettingsSlot, pushNotificationPopup, openTopicInChat])
 
   // Coalesce refreshes: a running build emits board.updated many times per second; one get-state in flight plus
   // at most one queued, spaced ≥ 800 ms, keeps tunnels/VPS proxies below their rate limits (nginx limit_req → 429).
@@ -361,17 +411,33 @@ export function App({ ctx }) {
   // 0.9.42: `urgent` (the user's own message was stored, queued or refused) skips the 800 ms wait. The
   // window only spaces out the refreshes caused by build output and activity ticks.
   const loadState = useCallback(async ({ urgent = false } = {}) => {
+    if (!isDocumentVisible(document)) {
+      pollerRef.current?.markDirtyWhileHidden?.()
+      return
+    }
     const gate = loadGate.current
     if (gate.inflight) { gate.queued = true; if (urgent) gate.urgent = true; return }
     gate.inflight = true
     try {
       const wait = urgent ? refreshWaitMs({ urgent }) : gate.last + 800 - Date.now()
       if (wait > 0) await new Promise(r => setTimeout(r, wait))
+      if (!isDocumentVisible(document)) {
+        pollerRef.current?.markDirtyWhileHidden?.()
+        return
+      }
       gate.last = Date.now()
+      // #154: name the open topic so it always carries its newest messages (folded into the etag server-side).
+      const openTopicId = activeTopicRef.current?.id || ''
       const epoch = stateEpochRef.current
-      const next = await ctx.rpc.call('get-state')
-      if (epoch !== stateEpochRef.current) gate.queued = true
-      else applyNextState(next)
+      const next = await ctx.rpc.call('get-state', { ifNoneMatch: lastEtagRef.current, ...(openTopicId ? { activeTopicId: openTopicId } : {}) })
+      if (epoch !== stateEpochRef.current) {
+        gate.queued = true
+      } else if (next && next.notModified === true) {
+        if (typeof next.etag === 'string' && next.etag) lastEtagRef.current = next.etag
+        lastCheckedAtRef.current = Number(next.checkedAt || Date.now())
+      } else {
+        applyNextState(next)
+      }
     } catch {
       // swallow transient reconnect poll errors
     } finally {
@@ -380,7 +446,8 @@ export function App({ ctx }) {
         const nextUrgent = Boolean(gate.urgent)
         gate.queued = false
         gate.urgent = false
-        void loadState({ urgent: nextUrgent })
+        if (isDocumentVisible(document)) void loadState({ urgent: nextUrgent })
+        else pollerRef.current?.markDirtyWhileHidden?.()
       }
     }
   }, [ctx, applyNextState])
@@ -476,6 +543,109 @@ export function App({ ctx }) {
     || state?.topics?.[0]
     || null
 
+  const allTodos = useMemo(
+    () => mergeArchivedTodos(state?.todos, archivedPageState.items),
+    [state?.todos, archivedPageState.items],
+  )
+  const activeTopicCache = activeTopic?.id ? topicHistoryCache[activeTopic.id] : null
+  const activeTopicMsgView = useMemo(
+    () => resolveTopicMessagesView(activeTopic, activeTopicCache),
+    [activeTopic, activeTopicCache],
+  )
+  const activeTopicWithMessages = useMemo(
+    () => (activeTopic ? { ...activeTopic, messages: activeTopicMsgView.messages } : null),
+    [activeTopic, activeTopicMsgView.messages],
+  )
+
+  // C6A (#154): When opening an inactive topic (snapshot has messages: [], messagesOmitted > 0),
+  // fetch ONLY the newest 20 messages once — never auto-fetch full history.
+  useEffect(() => {
+    const tid = activeTopic?.id
+    if (!tid || !activeTopicMsgView.needsInitialTailFetch) return
+    const key = `init:${tid}`
+    if (topicFetchInFlightRef.current.has(key)) return
+    topicFetchInFlightRef.current.add(key)
+    setLoadingInitialTopicId(tid)
+    let alive = true
+    ctx.rpc.call('list-topic-messages', { topicId: tid, limit: 20 })
+      .then(res => {
+        if (!alive) return
+        // #154: merge the newest page into what is cached (older pages the user loaded stay).
+        setTopicHistoryCache(prev => ({ ...prev, [tid]: mergeFetchedTopicTail(prev[tid], res) }))
+      })
+      .catch(() => {
+        if (!alive) return
+        setTopicHistoryCache(prev => ({
+          ...prev,
+          [tid]: prev[tid] ? { ...prev[tid], initialFetched: true } : { items: [], nextCursor: null, hasMore: false, initialFetched: true },
+        }))
+      })
+      .finally(() => {
+        topicFetchInFlightRef.current.delete(key)
+        setLoadingInitialTopicId(cur => (cur === tid ? '' : cur))
+      })
+    return () => { alive = false }
+  }, [ctx, activeTopic?.id, activeTopicMsgView.needsInitialTailFetch])
+
+  const loadMoreArchivedTodos = useCallback(async () => {
+    if (archivedLoadingRef.current || !state) return []
+    const cursor = resolveArchivedNextCursor(state, archivedPageState)
+    if (!cursor) return []
+    archivedLoadingRef.current = true
+    setLoadingMoreArchived(true)
+    try {
+      const res = await ctx.rpc.call('list-archived-todos', { cursor, limit: 40 })
+      const pageItems = Array.isArray(res?.items) ? res.items : []
+      const nextCursor = res?.hasMore && res?.nextCursor ? res.nextCursor : null
+      setArchivedPageState(prev => ({
+        items: mergeArchivedTodos(prev.items, pageItems),
+        nextCursor,
+        hasMore: Boolean(res?.hasMore),
+        paged: true,
+      }))
+      return pageItems
+    } catch {
+      return []
+    } finally {
+      archivedLoadingRef.current = false
+      setLoadingMoreArchived(false)
+    }
+  }, [ctx, state, archivedPageState])
+
+  const loadOlderTopicMessages = useCallback(async () => {
+    const tid = activeTopic?.id
+    if (!tid) return []
+    const key = `older:${tid}`
+    if (topicFetchInFlightRef.current.has(key)) return []
+    const cursor = activeTopicMsgView.nextCursor
+    if (!cursor) return []
+    topicFetchInFlightRef.current.add(key)
+    setLoadingOlderTopicId(tid)
+    try {
+      const res = await ctx.rpc.call('list-topic-messages', { topicId: tid, cursor, limit: 40 })
+      const olderItems = Array.isArray(res?.items) ? res.items : []
+      const nextCursor = res?.hasMore && res?.nextCursor ? res.nextCursor : null
+      setTopicHistoryCache(prev => {
+        const existing = prev[tid]?.items?.length ? prev[tid].items : activeTopicMsgView.messages
+        return {
+          ...prev,
+          [tid]: {
+            items: prependOlderTopicMessages(existing, olderItems),
+            nextCursor,
+            hasMore: Boolean(res?.hasMore),
+            initialFetched: true,
+          },
+        }
+      })
+      return olderItems
+    } catch {
+      return []
+    } finally {
+      topicFetchInFlightRef.current.delete(key)
+      setLoadingOlderTopicId(cur => (cur === tid ? '' : cur))
+    }
+  }, [ctx, activeTopic?.id, activeTopicMsgView.nextCursor, activeTopicMsgView.messages])
+
   // v0.9.43: Chief context capsule, manual /compress and slash commands (fed by the live subscription below).
   const chiefContext = useChiefContext({
     ctx,
@@ -488,12 +658,12 @@ export function App({ ctx }) {
 
   // Resolves to { applied, next, error } and never throws: background callers ignore it (a failed poll is
   // retried by the next one); the held-reply "sync now" button judges it (#76).
-  const syncActiveTopic = useCallback(async (tid = '') => {
+  const syncActiveTopic = useCallback(async (tid = '', { deep = false } = {}) => {
     const target = tid || activeTopic?.id || ''
     if (!target) return { applied: false, next: null, error: null }
     try {
       const epoch = stateEpochRef.current
-      const next = await ctx.rpc.call('sync-topic-session', { topicId: target })
+      const next = await ctx.rpc.call('sync-topic-session', deep ? { topicId: target, deep: true } : { topicId: target })
       if (epoch === stateEpochRef.current) applyNextState(next)
       // Not applied = a write landed meanwhile; the caller still gets the snapshot to judge.
       return { applied: epoch === stateEpochRef.current, next, error: null }
@@ -503,32 +673,50 @@ export function App({ ctx }) {
     }
   }, [ctx, activeTopic?.id, applyNextState])
 
+  const syncActiveTopicRef = useRef(syncActiveTopic)
+  syncActiveTopicRef.current = syncActiveTopic
+
   useEffect(() => {
-    void loadState()
+    if (isDocumentVisible(document)) void loadState()
     const offMsg = ctx.messages?.on?.('board.updated', ev => {
+      if (!isDocumentVisible(document)) {
+        pollerRef.current?.markDirtyWhileHidden?.()
+        return
+      }
       const reason = ev?.data?.reason ?? ev?.payload?.reason ?? ev?.reason
       void loadState({ urgent: isUserMessageUpdate(reason) })
     })
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void loadState()
-        if (activeTopic?.id) void syncActiveTopic(activeTopic.id)
-      }
-    }
-    document.addEventListener('visibilitychange', onVisible)
+    const poller = createVisibilityPoller({
+      doc: document,
+      hasActiveRuntime,
+      onPoll: () => { void loadState() },
+      onResume: () => {
+        void loadState({ urgent: true })
+        const curTopic = activeTopicRef.current
+        if (curTopic?.id && curTopic?.chiefSessionId) void syncActiveTopicRef.current(curTopic.id)
+      },
+    })
+    pollerRef.current = poller
+    poller.start()
     return () => {
-      document.removeEventListener('visibilitychange', onVisible)
+      poller.dispose()
+      if (pollerRef.current === poller) pollerRef.current = null
       try { offMsg?.() } catch {}
     }
-  }, [ctx, loadState, syncActiveTopic, activeTopic?.id])
+  }, [ctx, loadState])
 
   useEffect(() => {
-    const intervalMs = hasActiveRuntime ? 3000 : 12000
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void loadState()
-    }, intervalMs)
-    return () => clearInterval(timer)
-  }, [hasActiveRuntime, loadState])
+    pollerRef.current?.setActive(hasActiveRuntime)
+  }, [hasActiveRuntime])
+
+  // #154: switching topics changes which topic get-state must carry messages for (and its etag): refresh now.
+  const lastOpenTopicRef = useRef('')
+  useEffect(() => {
+    const tid = activeTopic?.id || ''
+    const prevTid = lastOpenTopicRef.current
+    lastOpenTopicRef.current = tid
+    if (tid && prevTid && tid !== prevTid) void loadState({ urgent: true })
+  }, [activeTopic?.id, loadState])
 
   // Sync live host session messages & working state whenever user switches topic
   useEffect(() => {
@@ -665,7 +853,7 @@ export function App({ ctx }) {
     }
   }, [activeTopic?.chiefSessionId, activeTopic?.id, ctx.host, loadState, syncActiveTopic])
 
-  topicMessagesRef.current = activeTopic?.messages || []
+  topicMessagesRef.current = activeTopicMsgView.messages || []
   const activeTopicRef = useRef(null)
   activeTopicRef.current = activeTopic
 
@@ -716,8 +904,9 @@ export function App({ ctx }) {
   }, [liveStream.isWorking, syncActiveTopic, clearLiveWorking])
 
   const heldView = useMemo(
-    () => resolveHeldReply(heldReply && heldReply.topicId === activeTopic?.id ? heldReply : null, activeTopic?.messages, Math.max(heldClock, Date.now())),
-    [heldReply, activeTopic?.id, activeTopic?.messages, heldClock],
+    // #154: judge against the merged view (cache + snapshot tail), not the snapshot's own messages.
+    () => resolveHeldReply(heldReply && heldReply.topicId === activeTopic?.id ? heldReply : null, activeTopicMsgView.messages, Math.max(heldClock, Date.now())),
+    [heldReply, activeTopic?.id, activeTopicMsgView.messages, heldClock],
   )
 
   // Remove the held copy only once the saved list has the reply.
@@ -737,22 +926,33 @@ export function App({ ctx }) {
     return () => clearTimeout(heldSyncTimerRef.current)
   }, [heldSync])
 
-  // While a reply is held: ask the server again twice, then mark it as waiting (retry button) at 8s.
+  // While a reply is held: ask the server again twice, mark it as waiting (retry button) at 8s,
+  // and converge to terminal 'unmatched' at 90s (or after 3 failed manual syncs).
   useEffect(() => {
     if (!heldReply) return
     const tid = heldReply.topicId
     const waited = Date.now() - heldReply.endedAt
-    const timers = [2500, 6000].filter(ms => ms > waited).map(ms => setTimeout(() => { void syncActiveTopic(tid) }, ms - waited))
-    timers.push(setTimeout(() => {
-      streamDebug.record('held.pending', { topicId: tid, savedHit: false, waitedMs: Date.now() - heldReply.endedAt })
+    if (waited >= HELD_REPLY_MAX_WAIT_MS || (heldReply.failedSyncs || 0) >= HELD_REPLY_MAX_RETRIES) {
       setHeldClock(Date.now())
-    }, Math.max(0, HELD_REPLY_PENDING_AFTER_MS - waited)))
+      return undefined
+    }
+    const timers = [2500, 6000].filter(ms => ms > waited).map(ms => setTimeout(() => { void syncActiveTopic(tid) }, ms - waited))
+    if (waited < HELD_REPLY_PENDING_AFTER_MS) {
+      timers.push(setTimeout(() => {
+        streamDebug.record('held.pending', { topicId: tid, savedHit: false, waitedMs: Date.now() - heldReply.endedAt })
+        setHeldClock(Date.now())
+      }, Math.max(0, HELD_REPLY_PENDING_AFTER_MS - waited)))
+    }
+    timers.push(setTimeout(() => {
+      streamDebug.record('held.unmatched', { topicId: tid, savedHit: false, waitedMs: Date.now() - heldReply.endedAt })
+      setHeldClock(Date.now())
+    }, Math.max(0, HELD_REPLY_MAX_WAIT_MS - waited)))
     return () => timers.forEach(clearTimeout)
   }, [heldReply, syncActiveTopic])
 
   const retryHeldSync = useCallback(async () => {
     if (!heldReply || heldSyncBusyRef.current) return
-    const sync = () => syncActiveTopic(heldReply.topicId)
+    const sync = () => syncActiveTopic(heldReply.topicId, { deep: true })
     const held = heldReply
     heldSyncBusyRef.current = true
     streamDebug.record('held.retry', { topicId: held.topicId })
@@ -761,7 +961,30 @@ export function App({ ctx }) {
       const outcome = await runHeldSync({ held, before: topicMessagesRef.current, sync, onState: mark })
       streamDebug.record('held.retry.result', { topicId: held.topicId, state: outcome.state, reason: outcome.reason })
       // The snapshot was dropped (another write landed meanwhile): fetch a fresh one.
-      if (/快照已过期/.test(outcome.reason)) void loadState()
+      if (/快照已过期/.test(outcome.reason)) {
+        void loadState()
+      } else if (outcome.state === 'still-unsaved' || outcome.state === 'failed') {
+        const nextFailed = (held.failedSyncs || 0) + 1
+        const updated = { ...held, failedSyncs: nextFailed }
+        saveHeldReply(heldReplyStorage(), updated)
+        setHeldReply(prev => (prev && prev.topicId === held.topicId && prev.endedAt === held.endedAt ? updated : prev))
+        if (nextFailed >= HELD_REPLY_MAX_RETRIES) setHeldClock(Date.now())
+      }
+    } finally {
+      heldSyncBusyRef.current = false
+    }
+  }, [heldReply, syncActiveTopic, loadState])
+
+  const refreshHeldReply = useCallback(async () => {
+    if (!heldReply || heldSyncBusyRef.current) return
+    const held = heldReply
+    heldSyncBusyRef.current = true
+    const mark = s => setHeldSync({ topicId: held.topicId, endedAt: held.endedAt, state: s.state, reason: s.reason || '' })
+    try {
+      const sync = () => syncActiveTopic(held.topicId, { deep: true })
+      const outcome = await runHeldSync({ held, before: topicMessagesRef.current, sync, onState: mark })
+      if (/快照已过期/.test(outcome.reason)) await loadState({ urgent: true })
+      setHeldClock(Date.now())
     } finally {
       heldSyncBusyRef.current = false
     }
@@ -786,6 +1009,33 @@ export function App({ ctx }) {
     }
     return runGatedRpc(rpcGateRef.current, { name, input, free }, exec)
   }, [ctx, applyNextState])
+
+  const keepHeldReplyLocally = useCallback(async () => {
+    if (!heldReply || heldSyncBusyRef.current) return
+    const held = heldReply
+    const textToSave = (heldView.status !== 'saved' && heldView.text) ? heldView.text : held.text
+    if (!String(textToSave || '').trim()) return
+    heldSyncBusyRef.current = true
+    setHeldSync({ topicId: held.topicId, endedAt: held.endedAt, state: 'saving', reason: '' })
+    try {
+      const nonce = `keep-${Number(held.endedAt || Date.now()).toString(36)}`
+      const next = await callRpc(
+        'save-local-chief-reply',
+        { topicId: held.topicId, text: textToSave, createdAt: held.endedAt || Date.now(), clientNonce: nonce },
+        '已保留为此话题的本地记录',
+        { free: true },
+      )
+      if (next) {
+        clearHeldReply(heldReplyStorage(), held.topicId)
+        setHeldReply(null)
+        setHeldSync(null)
+      } else {
+        setHeldSync({ topicId: held.topicId, endedAt: held.endedAt, state: 'failed', reason: '保存本地记录失败，请重试' })
+      }
+    } finally {
+      heldSyncBusyRef.current = false
+    }
+  }, [heldReply, heldView, callRpc])
 
   // Todo #98: one search for the palette, the board filter, the project workspace and memory search.
   const searchWorkspace = useCallback(input => ctx.rpc.call('search-workspace', input), [ctx])
@@ -818,6 +1068,7 @@ export function App({ ctx }) {
 
   const fetchModelCatalog = useCallback((engine, refresh = false) => ctx.rpc.call('get-model-catalog', { engine, refresh }), [ctx])
   const fetchHostMemory = useCallback(() => ctx.rpc.call('get-host-memory'), [ctx])
+  const fetchHostCapabilities = useCallback(() => ctx.rpc.call('get-host-capabilities'), [ctx])
   const listGithubRepos = useCallback(opts => ctx.rpc.call('list-github-repos', opts || {}), [ctx])
   const refreshGithubAuth = useCallback(opts => ctx.rpc.call('github-auth-status', opts || { refresh: true }), [ctx])
   const startGithubDevice = useCallback(() => ctx.rpc.call('github-auth-start-device'), [ctx])
@@ -1058,6 +1309,16 @@ export function App({ ctx }) {
         },
       },
     )
+    const sentInvalid = sent !== null && !Array.isArray(sent?.topics)
+    if (sentInvalid) {
+      if (nonce) setPendingSends(prev => markPendingFailed(prev, nonce, '服务端未返回有效会话状态，请重试。'))
+      void loadState({ urgent: true })
+      if (!alreadyRunning) {
+        streamBufRef.current = { ...EMPTY_STREAM, tools: [], connected: streamBufRef.current.connected }
+        setLiveStream({ ...EMPTY_STREAM, connected: streamBufRef.current.connected })
+      }
+      return { ok: false, topicId: targetTopicId }
+    }
     // The Chief never started (callRpc already showed why): take back the optimistic "running" state set
     // above, otherwise the spinner keeps running next to the failure banner. An interrupted run is left
     // alone because the previous run may still be alive.
@@ -1107,6 +1368,7 @@ export function App({ ctx }) {
     onDeleteMemory: id => callRpc('delete-memory', { id }, '记忆已删除'),
     onFetchModelCatalog: fetchModelCatalog,
     onFetchHostMemory: fetchHostMemory,
+    onFetchHostCapabilities: fetchHostCapabilities,
     onRefreshGithubAuth: refreshGithubAuth,
     onStartGithubDevice: startGithubDevice,
     onSaveGithubToken: saveGithubToken,
@@ -1120,7 +1382,7 @@ export function App({ ctx }) {
         id: `test-${Date.now()}`,
         tone: 'success',
         title: '完成通知测试成功',
-        body: '任务完成、进入待你处理关口或执行失败时将以弹窗 + 提示音提醒你。',
+        body: '任务完成、待你处理或失败时弹窗提醒。',
       })
       showBrowserNotification({
         title: 'Ekko ToDo 通知测试',
@@ -1171,7 +1433,7 @@ export function App({ ctx }) {
     )
   }
 
-  const drawerTodo = state.todos.find(t => t.id === selectedTodoId) || null
+  const drawerTodo = allTodos.find(t => t.id === selectedTodoId) || null
   const drawerProject = drawerTodo ? state.projects.find(p => p.id === drawerTodo.projectId) : null
   const decisionTopic = state.topics.find(t => t.id === decisionTopicId) || null
   const decisionProject = decisionTopic
@@ -1370,6 +1632,10 @@ export function App({ ctx }) {
                   ctx={ctx}
                   initialSessionId={traceSessionId}
                   onBack={() => setActiveView('workbench')}
+                  onOpenTopic={tid => {
+                    if (tid) openTopicInChat(tid)
+                    else setActiveView('workbench')
+                  }}
                 />
               ) : activeView === 'schedules' ? (
                 <SchedulesView
@@ -1391,14 +1657,22 @@ export function App({ ctx }) {
                     ctx={ctx}
                     onOpenTrace={openTrace}
                     state={state}
-                    topic={activeTopic}
+                    topic={activeTopicWithMessages}
                     projects={state.projects}
-                    todos={state.todos}
+                    todos={allTodos}
+                    hasMoreOlderMessages={activeTopicMsgView.hasMore}
+                    remainingOlderMessages={activeTopicMsgView.remainingCount}
+                    loadingOlderMessages={Boolean(activeTopic?.id && loadingOlderTopicId === activeTopic.id)}
+                    loadingInitialMessages={Boolean(activeTopic?.id && loadingInitialTopicId === activeTopic.id)}
+                    onLoadOlderMessages={loadOlderTopicMessages}
                     liveStream={liveStream}
                     pendingSends={pendingSends}
                     heldReply={heldView.status === 'saved' ? null : heldView}
+                    heldReplyEndedAt={heldReply && heldReply.topicId === activeTopic?.id ? (heldReply.endedAt || 0) : 0}
                     heldSync={heldSync && heldSync.topicId === activeTopic?.id && (heldSync.state === 'saved' || heldSync.endedAt === heldReply?.endedAt) ? heldSync : null}
                     onRetryHeldSync={retryHeldSync}
+                    onKeepHeldReply={keepHeldReplyLocally}
+                    onRefreshHeldReply={refreshHeldReply}
                     showSidebarTrigger={isNarrow}
                     boardHidden={boardHidden}
                     busy={busy}
@@ -1455,7 +1729,11 @@ export function App({ ctx }) {
                     projects={state.projects}
                     agents={state.agents}
                     topics={state.topics}
-                    todos={state.todos}
+                    todos={allTodos}
+                    archivedTodosTotal={state.archivedTodosTotal || 0}
+                    archivedHasMore={Boolean(resolveArchivedNextCursor(state, archivedPageState))}
+                    loadingMoreArchived={loadingMoreArchived}
+                    onLoadMoreArchived={loadMoreArchivedTodos}
                     quotaProviders={state.quotaProviders || []}
                     quotaRefreshing={refreshingHomeQuotas}
                     selectedProjectId={boardProjectId}
@@ -1490,7 +1768,7 @@ export function App({ ctx }) {
                     className={`ot-notify-toast is-${pop.tone || 'success'}`}
                     onClick={() => {
                       if (pop.todoId) setSelectedTodoId(pop.todoId)
-                      else if (pop.topicId) { setSelectedTopicId(pop.topicId); setActiveView('workbench') }
+                      else if (pop.topicId) openTopicInChat(pop.topicId)
                       setNotifyPopups(prev => prev.filter(x => x.id !== pop.id))
                     }}
                   >
@@ -1533,6 +1811,8 @@ export function App({ ctx }) {
               todo={drawerTodo}
               project={drawerProject}
               topics={state.topics}
+              todoId={selectedTodoId}
+              projects={state.projects}
               agents={state.agents}
               busy={busy}
               onClose={() => setSelectedTodoId('')}

@@ -299,3 +299,37 @@ test('#71 D: a read that succeeds and settles resets the count; a single later f
     assert.ok(!timeline(ctx, todo.id).some(e => NOTE_RE.test(e)), 'one failure after a settle is failure 1, not 3')
   } finally { ctx.cleanup() }
 })
+
+/* ── #158: the deferral is not the Chief interruption, and an abort-refused read does not move the phase ── */
+
+// The 123 `Build transcript could not be read; settle deferred` lines of the incident log all belong to one card
+// (td-fcd1dc20, session 18a96f73, surface schedule, 04:39–04:52), hours before the Chief interruptions of
+// topic-3308cc30 (11:38–13:19): not the same source. Here the read is refused the way a handle whose call ended
+// refuses it ("This operation was aborted"): the card stays building, nothing failed, nothing sent to review.
+test('#158 4: a build transcript read refused with "This operation was aborted" defers the settle; the phase is not moved', async () => {
+  const ctx = setup()
+  try {
+    const { todo } = await buildingTodo(ctx)
+    const sid = todo.buildSessionId
+    const runs = ctx.calls.run
+    finishRound(ctx, sid, REPORT)
+    const realMessages = ctx.run.host.sessions.messages
+    let refused = 0
+    ctx.run.host.sessions.messages = async (id, opts) => {
+      if (id === sid && refused < 1) { refused += 1; throw new Error('This operation was aborted') }
+      return realMessages(id, opts)
+    }
+    await completed(ctx, sid)
+    const card = get(ctx, todo.id)
+    console.log(`[#158 4] phase=${card.phase} gateKind=${card.gateKind} lastError=${JSON.stringify(card.lastError)} refused=${refused}`)
+    assert.equal(refused, 1, 'the read was refused once')
+    assert.equal(card.phase, 'building', 'not moved to review / failed')
+    assert.notEqual(card.gateKind, 'failed')
+    assert.ok(!card.lastError)
+    assert.equal(ctx.calls.run, runs, 'no nudge, no rerun')
+    const deferral = ctx.warnings.find(w => /Build transcript could not be read/.test(w.msg))
+    assert.ok(deferral, 'the deferral is logged')
+    assert.equal(deferral.meta.todoId, todo.id)
+    assert.equal(deferral.meta.sessionId, sid)
+  } finally { ctx.cleanup() }
+})

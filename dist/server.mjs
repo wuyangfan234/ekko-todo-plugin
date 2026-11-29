@@ -784,9 +784,9 @@ var require_dist2 = __commonJS({
 });
 
 // src/server/index.mjs
-import { readFileSync as readFileSync6, existsSync as existsSync7 } from "node:fs";
+import { readFileSync as readFileSync6, existsSync as existsSync9 } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { join as join7 } from "node:path";
+import { join as join8 } from "node:path";
 
 // sdk/harness/contracts.mjs
 var types = /* @__PURE__ */ new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
@@ -1086,6 +1086,7 @@ var MAX_SPEC_CHARS = 2e4;
 var MAX_TITLE_CHARS = 200;
 var MAX_CHARTER_CHARS = 2e4;
 var MAX_TOPIC_MESSAGE_CHARS = 2e4;
+var MAX_TOPIC_MESSAGES_IN_VIEW = 40;
 var MAX_QUEUED_ITEMS_IN_VIEW = 20;
 var omittedProjectAvatarMarker = (projectId) => `omitted:${projectId}`;
 function clampText(value, maxChars) {
@@ -1625,7 +1626,7 @@ function fitSnapshotBudget(snapshot, budget = SNAPSHOT_BUDGET) {
 }
 
 // src/server/db.mjs
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 
 // src/shared/turn-budget.mjs
 var MAX_AGENT_TURNS = 2e3;
@@ -1652,8 +1653,8 @@ function hostTurnBudget({ configured = null, envOverride = null } = {}) {
 }
 
 // src/server/db.mjs
-import { mkdirSync } from "node:fs";
-import { join as join2 } from "node:path";
+import { mkdirSync as mkdirSync2 } from "node:fs";
+import { join as join3 } from "node:path";
 import { randomUUID as randomUUID2 } from "node:crypto";
 
 // src/server/failover.mjs
@@ -2062,6 +2063,7 @@ function createSearchEngine(db) {
         WHEN ${HIT(B3("next"))} THEN ${S.brief_next}
         WHEN ${HIT(B3("waitingOnYou"))} OR ${HIT(B3("waitingTitle"))} OR ${HIT(B3("blocked"))} THEN ${S.brief_waiting}
         WHEN EXISTS (SELECT 1 FROM topic_messages m WHERE m.topic_id = tp.id AND ${HIT("m.text")}) THEN ${S.messages}
+        WHEN EXISTS (SELECT 1 FROM topic_messages_cold c WHERE c.user_id = tp.user_id AND c.profile = tp.profile AND c.topic_id = tp.id AND ${HIT("ekko_cold_text(c.payload)")}) THEN ${S.messages}
         ${termsClause(hay, terms, "lower(tp.title)")}
         ELSE 0 END` : "1";
     const order = q3 ? "score DESC, archived ASC, updated_at DESC" : "archived ASC, pinned DESC, updated_at DESC";
@@ -2080,9 +2082,16 @@ function createSearchEngine(db) {
           WHEN ${S.brief_next} THEN ${B3("next")}
           WHEN ${S.brief_waiting} THEN coalesce(${B3("waitingTitle")}, '') || ' ' || coalesce(${B3("waitingOnYou")}, '') || ' ' || coalesce(${B3("blocked")}, '')
           WHEN ${S.terms} THEN tp.title || ' \xB7 ' || coalesce(${B3("goal")}, '')
-          WHEN ${S.messages} THEN (SELECT ${WINDOW("m.text")} FROM topic_messages m WHERE m.topic_id = tp.id AND ${HIT("m.text")}
-                                   ORDER BY m.created_at DESC LIMIT 1)
-          ELSE NULL END AS snippet_src
+          WHEN ${S.messages} THEN coalesce(
+            (SELECT ${WINDOW("m.text")} FROM topic_messages m WHERE m.topic_id = tp.id AND ${HIT("m.text")}
+             ORDER BY m.created_at DESC LIMIT 1),
+            (SELECT ${WINDOW("ekko_cold_text(c.payload)")} FROM topic_messages_cold c
+             WHERE c.user_id = tp.user_id AND c.profile = tp.profile AND c.topic_id = tp.id AND ${HIT("ekko_cold_text(c.payload)")}
+             ORDER BY c.created_at DESC LIMIT 1))
+          ELSE NULL END AS snippet_src,
+        CASE WHEN top.score = ${S.messages} THEN
+          CASE WHEN EXISTS (SELECT 1 FROM topic_messages m WHERE m.topic_id = tp.id AND ${HIT("m.text")}) THEN 'hot' ELSE 'cold' END
+        END AS message_source
       FROM top JOIN topics tp ON tp.id = top.id LEFT JOIN projects p ON p.id = top.project_id
       ORDER BY ${order.replace(/(\w+) /g, "top.$1 ")}`;
     const rows = prep(sql).all({ ...id, q: q3, limit, pid: projectId || "", ...termParams(terms) });
@@ -2101,7 +2110,10 @@ function createSearchEngine(db) {
           topicId: r2.id,
           projectName: r2.p_alias || r2.p_name || "",
           archived: Boolean(r2.archived),
-          updatedAt: r2.updated_at
+          updatedAt: r2.updated_at,
+          // C3 rework: where the message hit is ('hot' = topic_messages, 'cold' = topic_messages_cold); only
+          // for matchedField 'messages'.
+          ...r2.message_source ? { messageSource: r2.message_source } : {}
         };
       })
     };
@@ -2243,15 +2255,636 @@ function createSearchEngine(db) {
   return { search };
 }
 
+// src/server/retention.mjs
+import { gzipSync, gunzipSync } from "node:zlib";
+import { performance } from "node:perf_hooks";
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+var TOPIC_ADOPT_PREFIX = "topic-adopt:";
+var ADOPT_RANGE = "wake_key >= 'topic-adopt:' AND wake_key < 'topic-adopt;'";
+var DAY_MS = 864e5;
+var TERMINAL = "('done', 'closed')";
+var RETENTION_DEFAULTS = Object.freeze({
+  enabled: true,
+  wakeLogDays: 30,
+  watchesDays: 7,
+  systemMessageDays: 30,
+  coldMessageDays: 60,
+  todoTrimDays: 30,
+  hourLocal: 4,
+  backupKeep: 3,
+  autoVacuumMigrate: true,
+  batchSize: 500,
+  // topic_messages carries ~12 indexes: 500 deleted rows measured 3.5–8 ms of lock, so its batches are smaller.
+  messageBatchSize: 200,
+  coldBatchSize: 50,
+  todoBatchSize: 20,
+  wakeLogHardCap: 5e4,
+  incrementalVacuumPages: 200,
+  incrementalVacuumMaxSteps: 50,
+  buildChatTrimBytes: 16384
+});
+var intIn = (v, lo2, hi, d2) => {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) ? Math.max(lo2, Math.min(hi, n)) : d2;
+};
+function normalizeRetentionConfig(cfg = {}) {
+  const c3 = cfg && typeof cfg === "object" ? cfg : {};
+  const d2 = RETENTION_DEFAULTS;
+  return {
+    ...d2,
+    enabled: c3.retentionEnabled !== false && c3.enabled !== false,
+    wakeLogDays: intIn(c3.retentionWakeLogDays ?? c3.wakeLogDays, 0, 3650, d2.wakeLogDays),
+    watchesDays: intIn(c3.retentionWatchesDays ?? c3.watchesDays, 0, 3650, d2.watchesDays),
+    systemMessageDays: intIn(c3.retentionSystemMessageDays ?? c3.systemMessageDays, 0, 3650, d2.systemMessageDays),
+    coldMessageDays: intIn(c3.retentionColdMessageDays ?? c3.coldMessageDays, 0, 3650, d2.coldMessageDays),
+    todoTrimDays: intIn(c3.retentionTodoTrimDays ?? c3.todoTrimDays, 0, 3650, d2.todoTrimDays),
+    hourLocal: intIn(c3.retentionHourLocal ?? c3.hourLocal, 0, 23, d2.hourLocal),
+    backupKeep: intIn(c3.retentionBackupKeep ?? c3.backupKeep, 1, 30, d2.backupKeep),
+    autoVacuumMigrate: (c3.retentionAutoVacuumMigrate ?? c3.autoVacuumMigrate) !== false,
+    batchSize: intIn(c3.batchSize, 1, 500, d2.batchSize),
+    messageBatchSize: intIn(c3.messageBatchSize, 1, 500, d2.messageBatchSize),
+    coldBatchSize: intIn(c3.coldBatchSize, 1, 500, d2.coldBatchSize),
+    todoBatchSize: intIn(c3.todoBatchSize, 1, 500, d2.todoBatchSize)
+  };
+}
+function ensureRetentionSchema(raw) {
+  raw.exec(`
+    CREATE TABLE IF NOT EXISTS topic_adopt_keys (
+      wake_key TEXT PRIMARY KEY,
+      topic_id TEXT NOT NULL,
+      fired_at INTEGER NOT NULL,
+      moved_from_wake_log INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_topic_adopt_keys_topic ON topic_adopt_keys(topic_id);
+    CREATE INDEX IF NOT EXISTS idx_wake_log_fired ON wake_log(fired_at);
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_system_tail ON topic_messages(topic_id, seq DESC) WHERE kind = 'system';
+    CREATE TABLE IF NOT EXISTS topic_messages_cold (
+      id TEXT PRIMARY KEY,
+      topic_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      profile TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      host_message_id TEXT NOT NULL DEFAULT '',
+      client_nonce TEXT NOT NULL DEFAULT '',
+      todo_id TEXT NOT NULL DEFAULT '',
+      raw_bytes INTEGER NOT NULL DEFAULT 0,
+      payload BLOB NOT NULL,
+      moved_at INTEGER NOT NULL,
+      FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_cold_seq ON topic_messages_cold(user_id, profile, topic_id, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_cold_host ON topic_messages_cold(topic_id, host_message_id) WHERE host_message_id != '';
+    CREATE TABLE IF NOT EXISTS retention_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      started_at INTEGER NOT NULL,
+      finished_at INTEGER NOT NULL,
+      ok INTEGER NOT NULL DEFAULT 0,
+      trigger TEXT NOT NULL DEFAULT 'schedule',
+      report_json TEXT NOT NULL DEFAULT '{}'
+    );
+  `);
+  const coldCols = raw.prepare("PRAGMA table_info(topic_messages_cold)").all().map((c3) => c3.name);
+  if (!coldCols.includes("todo_id")) raw.exec("ALTER TABLE topic_messages_cold ADD COLUMN todo_id TEXT NOT NULL DEFAULT ''");
+  raw.exec("CREATE INDEX IF NOT EXISTS idx_topic_msgs_cold_todo ON topic_messages_cold(user_id, profile, todo_id, created_at DESC) WHERE todo_id != ''");
+  if (!coldCols.includes("todo_id")) {
+    const write = raw.prepare("UPDATE topic_messages_cold SET todo_id = ? WHERE id = ?");
+    for (const r2 of raw.prepare("SELECT id, seq, payload FROM topic_messages_cold WHERE todo_id = ''").all()) {
+      let row = null;
+      try {
+        row = decodeColdRow(r2);
+      } catch {
+      }
+      if (row && row.todo_id) write.run(String(row.todo_id), r2.id);
+    }
+  }
+}
+function coldPayloadText(payload) {
+  if (!payload) return "";
+  try {
+    return String(JSON.parse(gunzipSync(Buffer.from(payload)).toString("utf8")).text || "");
+  } catch {
+    return "";
+  }
+}
+function migrateTopicAdoptKeys(raw) {
+  const count = (sql) => Number(raw.prepare(sql).get()?.n || 0);
+  const found = count(`SELECT COUNT(*) AS n FROM wake_log WHERE ${ADOPT_RANGE}`);
+  const already = count("SELECT COUNT(*) AS n FROM topic_adopt_keys");
+  if (!found) return { found: 0, moved: 0, missing: 0, verified: true, adoptKeysTotal: already };
+  raw.exec("BEGIN IMMEDIATE");
+  try {
+    raw.exec(`
+      INSERT OR IGNORE INTO topic_adopt_keys (wake_key, topic_id, fired_at, moved_from_wake_log)
+      SELECT wake_key, topic_id, fired_at, 1 FROM wake_log WHERE ${ADOPT_RANGE}
+    `);
+    const missing = count(`SELECT COUNT(*) AS n FROM wake_log w WHERE ${ADOPT_RANGE.replaceAll("wake_key", "w.wake_key")}
+      AND NOT EXISTS (SELECT 1 FROM topic_adopt_keys k WHERE k.wake_key = w.wake_key AND k.topic_id = w.topic_id)`);
+    if (missing) {
+      raw.exec("ROLLBACK");
+      return { found, moved: 0, missing, verified: false, adoptKeysTotal: already };
+    }
+    const res = raw.prepare(`DELETE FROM wake_log WHERE ${ADOPT_RANGE}`).run();
+    raw.exec("COMMIT");
+    return { found, moved: Number(res.changes || 0), missing: 0, verified: true, adoptKeysTotal: count("SELECT COUNT(*) AS n FROM topic_adopt_keys") };
+  } catch (err) {
+    try {
+      raw.exec("ROLLBACK");
+    } catch {
+    }
+    throw err;
+  }
+}
+function isTopicAdoptKey(key) {
+  return String(key || "").startsWith(TOPIC_ADOPT_PREFIX);
+}
+var RETENTION_SQL = Object.freeze({
+  wakeLog: `
+    DELETE FROM wake_log WHERE rowid IN (
+      SELECT w.rowid FROM wake_log w
+      WHERE w.fired_at < :cutoff
+        AND w.wake_key NOT LIKE 'topic-adopt:%'
+        AND NOT EXISTS (SELECT 1 FROM todos t WHERE t.id = w.todo_id AND t.phase NOT IN ${TERMINAL})
+      ORDER BY w.fired_at ASC
+      LIMIT :batch
+    )`,
+  watchZombies: `
+    UPDATE todo_watches SET active = 0 WHERE rowid IN (
+      SELECT w.rowid FROM todo_watches w JOIN todos t ON t.id = w.todo_id
+      WHERE w.active = 1 AND t.phase IN ${TERMINAL}
+      LIMIT :batch
+    )`,
+  watchDelete: `
+    DELETE FROM todo_watches WHERE rowid IN (
+      SELECT w.rowid FROM todo_watches w LEFT JOIN todos t ON t.id = w.todo_id
+      WHERE t.id IS NULL
+         OR (w.active = 0 AND t.phase IN ${TERMINAL} AND t.updated_at < :cutoff)
+      LIMIT :batch
+    )`,
+  systemMessages: `
+    DELETE FROM topic_messages WHERE rowid IN (
+      SELECT m.rowid FROM topic_messages m
+      WHERE m.kind = 'system'
+        AND m.created_at < :cutoff
+        AND m.send_error = '' AND m.question_todo_id = ''
+        AND m.rowid NOT IN (
+          SELECT rid FROM (
+            SELECT rowid AS rid, ROW_NUMBER() OVER (PARTITION BY topic_id ORDER BY seq DESC, rowid DESC) AS rn
+            FROM topic_messages WHERE kind = 'system'
+          ) WHERE rn = 1
+        )
+      LIMIT :batch
+    )`,
+  coldCandidates: `
+    SELECT m.rowid AS rid, m.* FROM topic_messages m JOIN topics tp ON tp.id = m.topic_id
+    WHERE m.kind != 'system'
+      AND (m.created_at < :cutoff OR tp.archived = 1)
+      AND m.seq > 0 AND m.pending_bind = 0 AND m.send_error = '' AND m.question_todo_id = ''
+      AND m.seq < (SELECT MAX(s.seq) FROM topic_messages s WHERE s.topic_id = m.topic_id)
+    ORDER BY m.rowid ASC
+    LIMIT :batch`,
+  todoCandidates: `
+    SELECT id, revision, updated_at, diffs_json, build_chat_json FROM todos
+    WHERE phase IN ${TERMINAL} AND updated_at < :cutoff AND id > :after
+      AND (diffs_json GLOB '*"hunk":"[^"]*'
+        OR (OCTET_LENGTH(build_chat_json) > :chatBytes AND instr(build_chat_json, '"retentionTrimmed":true') = 0))
+    ORDER BY id ASC
+    LIMIT :batch`
+});
+var TRIMMED_DIFF_NOTE = "\u5DF2\u8FC7\u4FDD\u7559\u671F\uFF0C\u5DEE\u5F02\u6B63\u6587\u5DF2\u88C1\u526A\uFF1B\u5B8C\u6574\u6539\u52A8\u8BF7\u5728 Git \u5386\u53F2\u4E2D\u67E5\u770B";
+function trimDiffEntries(diffs) {
+  if (!Array.isArray(diffs)) return { value: diffs, changed: false };
+  let changed = false;
+  const value = diffs.map((entry) => {
+    if (!entry || typeof entry !== "object" || !String(entry.hunk || "")) return entry;
+    changed = true;
+    return { ...entry, hunk: "", hunkTrimmed: true, note: entry.note || TRIMMED_DIFF_NOTE };
+  });
+  return { value, changed };
+}
+function trimBuildChat(chat, maxBytes = RETENTION_DEFAULTS.buildChatTrimBytes) {
+  if (!Array.isArray(chat)) return { value: chat, changed: false };
+  if (chat.some((e) => e && e.retentionTrimmed === true)) return { value: chat, changed: false };
+  if (Buffer.byteLength(JSON.stringify(chat)) <= maxBytes) return { value: chat, changed: false };
+  const clip = (e) => e && typeof e === "object" && String(e.text ?? "").length > 1e3 ? { ...e, text: `${String(e.text).slice(0, 1e3)} \u2026` } : e;
+  const head = chat.length ? [clip(chat[0])] : [];
+  const tail = chat.length > 6 ? chat.slice(-5) : chat.slice(1);
+  const dropped = Math.max(0, chat.length - head.length - tail.length);
+  const marker = [{ role: "\u7CFB\u7EDF", time: "", text: `\u5DF2\u8FC7\u4FDD\u7559\u671F\uFF1A\u88C1\u526A\u4E86 ${dropped} \u6761\u4E2D\u95F4\u5BF9\u8BDD\uFF0C\u6B63\u6587\u5DF2\u622A\u77ED\u5230 1000 \u5B57`, retentionTrimmed: true }];
+  return { value: [...head, ...marker, ...tail.map(clip)], changed: true };
+}
+var defaultYield = () => new Promise((resolve5) => setImmediate(resolve5));
+function fileBytes(dbPath) {
+  if (!dbPath) return { main: 0, wal: 0 };
+  const size = (p2) => {
+    try {
+      return statSync(p2).size;
+    } catch {
+      return 0;
+    }
+  };
+  return { main: size(dbPath), wal: size(`${dbPath}-wal`) };
+}
+function pragma(raw, name) {
+  return Object.values(raw.prepare(`PRAGMA ${name}`).get() || {})[0];
+}
+function backupAndVerify(raw, backupDir, now = Date.now()) {
+  mkdirSync(backupDir, { recursive: true });
+  const stamp = new Date(now).toISOString().replace(/[-:]/g, "").replace(/\..*$/, "");
+  let path2 = join(backupDir, `ekko-todo-retention-${stamp}.sqlite`);
+  for (let i = 1; existsSync(path2); i += 1) path2 = join(backupDir, `ekko-todo-retention-${stamp}-${i}.sqlite`);
+  const t0 = performance.now();
+  raw.exec(`VACUUM INTO '${path2.replaceAll("'", "''")}'`);
+  const copy = new DatabaseSync(path2, { readOnly: true });
+  let integrity = "";
+  try {
+    integrity = String(copy.prepare("PRAGMA integrity_check").all().map((r2) => Object.values(r2)[0]).join("; "));
+  } finally {
+    copy.close();
+  }
+  const bytes = statSync(path2).size;
+  if (integrity !== "ok") throw Object.assign(new Error(`backup integrity_check failed: ${integrity}`), { backupPath: path2 });
+  return { path: path2, bytes, integrity, ms: round(performance.now() - t0) };
+}
+function pruneBackups(backupDir, keep) {
+  let removed = 0;
+  try {
+    const files = readdirSync(backupDir).filter((f2) => /^ekko-todo-retention-.*\.sqlite$/.test(f2)).sort();
+    for (const f2 of files.slice(0, Math.max(0, files.length - keep))) {
+      try {
+        unlinkSync(join(backupDir, f2));
+        removed += 1;
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return removed;
+}
+var round = (n) => Math.round(n * 1e3) / 1e3;
+async function batched(raw, stat, step, { yieldFn, maxBatches = 1e5 }) {
+  for (let i = 0; i < maxBatches; i += 1) {
+    const t0 = performance.now();
+    raw.exec("BEGIN IMMEDIATE");
+    let n = 0;
+    try {
+      n = Number(step() || 0);
+      raw.exec("COMMIT");
+    } catch (err) {
+      try {
+        raw.exec("ROLLBACK");
+      } catch {
+      }
+      throw err;
+    }
+    const ms2 = performance.now() - t0;
+    stat.lockSamplesMs.push(round(ms2));
+    if (n <= 0) break;
+    stat.batches += 1;
+    stat.maxBatchRows = Math.max(stat.maxBatchRows, n);
+    await yieldFn();
+  }
+}
+function newStat() {
+  return { batches: 0, maxBatchRows: 0, lockSamplesMs: [] };
+}
+function countHumanChief(raw) {
+  const hot = raw.prepare("SELECT kind, COUNT(*) AS n FROM topic_messages WHERE kind IN ('human', 'chief') GROUP BY kind").all();
+  const cold = raw.prepare("SELECT kind, COUNT(*) AS n FROM topic_messages_cold WHERE kind IN ('human', 'chief') GROUP BY kind").all();
+  const out = { human: 0, chief: 0, hotHuman: 0, hotChief: 0, coldHuman: 0, coldChief: 0 };
+  for (const r2 of hot) {
+    out[r2.kind] += Number(r2.n);
+    out[r2.kind === "human" ? "hotHuman" : "hotChief"] = Number(r2.n);
+  }
+  for (const r2 of cold) {
+    out[r2.kind] += Number(r2.n);
+    out[r2.kind === "human" ? "coldHuman" : "coldChief"] = Number(r2.n);
+  }
+  return out;
+}
+function decodeColdRow(row) {
+  const payload = row?.payload;
+  if (!payload) return null;
+  const out = JSON.parse(gunzipSync(Buffer.from(payload)).toString("utf8"));
+  if (row.seq !== void 0 && row.seq !== null) out.seq = Number(row.seq);
+  return out;
+}
+async function runRetention(raw, options = {}) {
+  const cfg = normalizeRetentionConfig(options.config || {});
+  const now = Number(options.now) || Date.now();
+  const yieldFn = options.yieldFn || defaultYield;
+  const log = options.log;
+  const startedAt = Date.now();
+  const t0 = performance.now();
+  const report = {
+    startedAt,
+    finishedAt: 0,
+    durationMs: 0,
+    ok: false,
+    trigger: String(options.trigger || "schedule"),
+    now,
+    config: { wakeLogDays: cfg.wakeLogDays, watchesDays: cfg.watchesDays, systemMessageDays: cfg.systemMessageDays, coldMessageDays: cfg.coldMessageDays, todoTrimDays: cfg.todoTrimDays, batchSize: cfg.batchSize, messageBatchSize: cfg.messageBatchSize, coldBatchSize: cfg.coldBatchSize, todoBatchSize: cfg.todoBatchSize },
+    skipped: [],
+    fileBytesBefore: fileBytes(options.dbPath),
+    synchronous: Number(pragma(raw, "synchronous"))
+  };
+  try {
+    if (options.backupDir) {
+      report.backup = backupAndVerify(raw, options.backupDir, now);
+      report.backup.pruned = pruneBackups(options.backupDir, cfg.backupKeep);
+    } else if (options.requireBackup !== false) {
+      throw new Error("retention needs a backupDir (VACUUM INTO) before it deletes anything");
+    } else {
+      report.skipped.push("backup");
+    }
+    const avBefore = Number(pragma(raw, "auto_vacuum"));
+    report.autoVacuum = { before: avBefore, after: avBefore, migrated: false };
+    if (avBefore !== 2 && cfg.autoVacuumMigrate) {
+      const bytesBefore = fileBytes(options.dbPath);
+      const v0 = performance.now();
+      raw.exec("PRAGMA auto_vacuum = INCREMENTAL");
+      raw.exec("VACUUM");
+      raw.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      report.autoVacuum = { before: avBefore, after: Number(pragma(raw, "auto_vacuum")), migrated: true, vacuumMs: round(performance.now() - v0), fileBytesBefore: bytesBefore, fileBytesAfter: fileBytes(options.dbPath) };
+    }
+    report.wakeLog = { deleted: 0, ...newStat() };
+    if (cfg.wakeLogDays > 0) {
+      const stmt = raw.prepare(RETENTION_SQL.wakeLog);
+      const cutoff = now - cfg.wakeLogDays * DAY_MS;
+      await batched(raw, report.wakeLog, () => {
+        const n = Number(stmt.run({ ":cutoff": cutoff, ":batch": cfg.batchSize }).changes || 0);
+        report.wakeLog.deleted += n;
+        return n;
+      }, { yieldFn });
+      report.wakeLog.rowsAfter = Number(raw.prepare("SELECT COUNT(*) AS n FROM wake_log").get().n);
+      report.wakeLog.overHardCap = report.wakeLog.rowsAfter > cfg.wakeLogHardCap;
+      if (report.wakeLog.overHardCap) log?.warn?.(`[retention] wake_log has ${report.wakeLog.rowsAfter} rows (> ${cfg.wakeLogHardCap}); not deleted automatically`);
+    } else report.skipped.push("wake_log");
+    report.watches = { deactivated: 0, deleted: 0, ...newStat() };
+    if (cfg.watchesDays > 0) {
+      const off = raw.prepare(RETENTION_SQL.watchZombies);
+      await batched(raw, report.watches, () => {
+        const n = Number(off.run({ ":batch": cfg.batchSize }).changes || 0);
+        report.watches.deactivated += n;
+        return n;
+      }, { yieldFn });
+      const del = raw.prepare(RETENTION_SQL.watchDelete);
+      const cutoff = now - cfg.watchesDays * DAY_MS;
+      await batched(raw, report.watches, () => {
+        const n = Number(del.run({ ":cutoff": cutoff, ":batch": cfg.batchSize }).changes || 0);
+        report.watches.deleted += n;
+        return n;
+      }, { yieldFn });
+    } else report.skipped.push("todo_watches");
+    report.messages = { systemDeleted: 0, movedCold: 0, rawBytes: 0, gzBytes: 0, humanChiefBefore: countHumanChief(raw), ...newStat() };
+    if (cfg.systemMessageDays > 0) {
+      const del = raw.prepare(RETENTION_SQL.systemMessages);
+      const cutoff = now - cfg.systemMessageDays * DAY_MS;
+      await batched(raw, report.messages, () => {
+        const n = Number(del.run({ ":cutoff": cutoff, ":batch": cfg.messageBatchSize }).changes || 0);
+        report.messages.systemDeleted += n;
+        return n;
+      }, { yieldFn });
+    } else report.skipped.push("topic_messages.system");
+    if (cfg.coldMessageDays > 0) {
+      const pick = raw.prepare(RETENTION_SQL.coldCandidates);
+      const reread = raw.prepare("SELECT rowid AS rid, * FROM topic_messages WHERE rowid = ? AND id = ?");
+      const put = raw.prepare(`INSERT OR IGNORE INTO topic_messages_cold
+        (id, topic_id, user_id, profile, kind, seq, created_at, host_message_id, client_nonce, todo_id, raw_bytes, payload, moved_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const drop = raw.prepare("DELETE FROM topic_messages WHERE rowid = ? AND id = ?");
+      const hotHC = raw.prepare("SELECT COUNT(*) AS n FROM topic_messages WHERE topic_id = ? AND kind IN ('human', 'chief')");
+      const coldHC = raw.prepare("SELECT COUNT(*) AS n FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND topic_id = ? AND kind IN ('human', 'chief')");
+      const inHot = raw.prepare("SELECT COUNT(*) AS n FROM topic_messages WHERE id = ?");
+      const inCold = raw.prepare("SELECT COUNT(*) AS n FROM topic_messages_cold WHERE id = ?");
+      const topicCounts = (keys) => keys.map((k2) => {
+        const [u3, pf, t2] = JSON.parse(k2);
+        return Number(hotHC.get(t2).n) + Number(coldHC.get(u3, pf, t2).n);
+      });
+      const cutoff = now - cfg.coldMessageDays * DAY_MS;
+      const stale = /* @__PURE__ */ new Set();
+      for (let guard = 0; guard < 1e5; guard += 1) {
+        const rows = pick.all({ ":cutoff": cutoff, ":batch": cfg.coldBatchSize }).filter((r2) => !stale.has(r2.rid));
+        if (!rows.length) break;
+        const packed = rows.map((r2) => {
+          const { rid, ...row } = r2;
+          const json = JSON.stringify(row);
+          const gz = gzipSync(Buffer.from(json, "utf8"));
+          if (gunzipSync(gz).toString("utf8") !== json) throw new Error(`cold payload round trip failed for ${row.id}`);
+          return { rid, row, json, gz };
+        });
+        const topicKeys = [...new Set(packed.map((p2) => JSON.stringify([p2.row.user_id, p2.row.profile, p2.row.topic_id])))];
+        let moved = 0;
+        await batched(raw, report.messages, /* @__PURE__ */ (() => {
+          let done = false;
+          return () => {
+            if (done) return 0;
+            done = true;
+            const sp = "sp_retention_cold";
+            raw.exec(`SAVEPOINT ${sp}`);
+            const countsBefore = topicCounts(topicKeys);
+            const movedIds = [];
+            for (const p2 of packed) {
+              const cur = reread.get(p2.rid, p2.row.id);
+              if (!cur) continue;
+              const { rid: _r2, ...curRow } = cur;
+              if (JSON.stringify(curRow) !== p2.json) {
+                stale.add(p2.rid);
+                continue;
+              }
+              const put1 = put.run(
+                p2.row.id,
+                p2.row.topic_id,
+                p2.row.user_id,
+                p2.row.profile,
+                p2.row.kind,
+                Number(p2.row.seq || 0),
+                p2.row.created_at,
+                p2.row.host_message_id || "",
+                p2.row.client_nonce || "",
+                p2.row.todo_id || "",
+                Buffer.byteLength(p2.json),
+                p2.gz,
+                Date.now()
+              );
+              if (!Number(put1.changes || 0)) {
+                stale.add(p2.rid);
+                continue;
+              }
+              drop.run(p2.rid, p2.row.id);
+              movedIds.push(p2);
+            }
+            const countsAfter = topicCounts(topicKeys);
+            const misplaced = movedIds.filter((p2) => Number(inHot.get(p2.row.id).n) !== 0 || Number(inCold.get(p2.row.id).n) !== 1);
+            if (JSON.stringify(countsBefore) !== JSON.stringify(countsAfter) || misplaced.length) {
+              raw.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+              raw.exec(`RELEASE SAVEPOINT ${sp}`);
+              report.messages.coldBatchRolledBack = (report.messages.coldBatchRolledBack || 0) + 1;
+              throw new Error(`cold move check failed, batch rolled back (human/chief ${countsBefore.join(",")} -> ${countsAfter.join(",")}, misplaced ${misplaced.length})`);
+            }
+            raw.exec(`RELEASE SAVEPOINT ${sp}`);
+            for (const p2 of movedIds) {
+              moved += 1;
+              report.messages.rawBytes += Buffer.byteLength(p2.json);
+              report.messages.gzBytes += p2.gz.length;
+            }
+            return moved;
+          };
+        })(), { yieldFn, maxBatches: 2 });
+        report.messages.movedCold += moved;
+      }
+    } else report.skipped.push("topic_messages.cold");
+    report.messages.humanChiefAfter = countHumanChief(raw);
+    const hcB = report.messages.humanChiefBefore;
+    const hcA = report.messages.humanChiefAfter;
+    if (hcB.human !== hcA.human || hcB.chief !== hcA.chief) {
+      throw new Error(`human/chief message count changed (${hcB.human}/${hcB.chief} -> ${hcA.human}/${hcA.chief})`);
+    }
+    report.todos = { trimmed: 0, bytesBefore: 0, bytesAfter: 0, ...newStat() };
+    if (cfg.todoTrimDays > 0) {
+      const pick = raw.prepare(RETENTION_SQL.todoCandidates);
+      const write = raw.prepare(`UPDATE todos SET diffs_json = ?, build_chat_json = ?
+        WHERE id = ? AND revision = ? AND updated_at = ? AND phase IN ${TERMINAL}`);
+      const cutoff = now - cfg.todoTrimDays * DAY_MS;
+      let after = "";
+      for (let guard = 0; guard < 1e5; guard += 1) {
+        const rows = pick.all({ ":cutoff": cutoff, ":after": after, ":chatBytes": cfg.buildChatTrimBytes, ":batch": cfg.todoBatchSize });
+        if (!rows.length) break;
+        after = rows[rows.length - 1].id;
+        const plans = [];
+        for (const r2 of rows) {
+          let diffs, chat;
+          try {
+            diffs = JSON.parse(r2.diffs_json || "[]");
+          } catch {
+            diffs = null;
+          }
+          try {
+            chat = JSON.parse(r2.build_chat_json || "[]");
+          } catch {
+            chat = null;
+          }
+          const d2 = trimDiffEntries(diffs);
+          const c3 = trimBuildChat(chat, cfg.buildChatTrimBytes);
+          if (!d2.changed && !c3.changed) continue;
+          const nd = d2.changed ? JSON.stringify(d2.value) : r2.diffs_json;
+          const nc = c3.changed ? JSON.stringify(c3.value) : r2.build_chat_json;
+          plans.push({ r: r2, nd, nc, before: Buffer.byteLength(r2.diffs_json) + Buffer.byteLength(r2.build_chat_json), afterBytes: Buffer.byteLength(nd) + Buffer.byteLength(nc) });
+        }
+        if (!plans.length) continue;
+        let done = false;
+        await batched(raw, report.todos, () => {
+          if (done) return 0;
+          done = true;
+          let n = 0;
+          for (const p2 of plans) {
+            const res = write.run(p2.nd, p2.nc, p2.r.id, p2.r.revision, p2.r.updated_at);
+            if (Number(res.changes || 0) > 0) {
+              n += 1;
+              report.todos.bytesBefore += p2.before;
+              report.todos.bytesAfter += p2.afterBytes;
+            }
+          }
+          report.todos.trimmed += n;
+          return n;
+        }, { yieldFn, maxBatches: 2 });
+      }
+    } else report.skipped.push("todos");
+    report.vacuum = { freelistBefore: Number(pragma(raw, "freelist_count")), steps: 0, lockSamplesMs: [] };
+    if (Number(pragma(raw, "auto_vacuum")) === 2) {
+      for (let i = 0; i < cfg.incrementalVacuumMaxSteps; i += 1) {
+        if (Number(pragma(raw, "freelist_count")) <= 0) break;
+        const v0 = performance.now();
+        raw.prepare(`PRAGMA incremental_vacuum(${cfg.incrementalVacuumPages})`).all();
+        report.vacuum.lockSamplesMs.push(round(performance.now() - v0));
+        report.vacuum.steps += 1;
+        await yieldFn();
+      }
+    }
+    report.vacuum.freelistAfter = Number(pragma(raw, "freelist_count"));
+    report.wal = raw.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() || {};
+    report.synchronousAfter = Number(pragma(raw, "synchronous"));
+    report.ok = true;
+  } catch (err) {
+    report.ok = false;
+    report.error = String(err?.message || err).slice(0, 500);
+    if (err?.backupPath) report.backup = { path: err.backupPath, integrity: "failed" };
+  }
+  const allLocks = [report.wakeLog, report.watches, report.messages, report.todos].filter(Boolean).flatMap((s) => s.lockSamplesMs);
+  report.maxLockMs = allLocks.length ? Math.max(...allLocks) : 0;
+  report.fileBytesAfter = fileBytes(options.dbPath);
+  report.finishedAt = Date.now();
+  report.durationMs = round(performance.now() - t0);
+  try {
+    raw.prepare("INSERT INTO retention_runs (started_at, finished_at, ok, trigger, report_json) VALUES (?, ?, ?, ?, ?)").run(report.startedAt, report.finishedAt, report.ok ? 1 : 0, report.trigger, JSON.stringify(report));
+    raw.prepare("DELETE FROM retention_runs WHERE id NOT IN (SELECT id FROM retention_runs ORDER BY id DESC LIMIT 30)").run();
+  } catch {
+  }
+  const line = summarizeRetention(report);
+  if (report.ok) log?.info?.(`[retention] ${line}`);
+  else log?.warn?.(`[retention] ${line}`);
+  return report;
+}
+function summarizeRetention(r2) {
+  if (!r2) return "";
+  const parts = [
+    r2.ok ? "ok" : `failed: ${r2.error || ""}`,
+    `wake_log -${r2.wakeLog?.deleted ?? 0}`,
+    `todo_watches off ${r2.watches?.deactivated ?? 0} / -${r2.watches?.deleted ?? 0}`,
+    `topic_messages system -${r2.messages?.systemDeleted ?? 0} cold +${r2.messages?.movedCold ?? 0}`,
+    `todos trimmed ${r2.todos?.trimmed ?? 0}`,
+    `freelist ${r2.vacuum?.freelistBefore ?? "-"}\u2192${r2.vacuum?.freelistAfter ?? "-"}`,
+    `${Math.round(r2.durationMs || 0)} ms`,
+    `max lock ${r2.maxLockMs ?? 0} ms`
+  ];
+  return parts.join(" \xB7 ");
+}
+function readLastRetentionRun(raw) {
+  const row = raw.prepare("SELECT report_json FROM retention_runs ORDER BY id DESC LIMIT 1").get();
+  if (!row) return null;
+  let r2;
+  try {
+    r2 = JSON.parse(row.report_json);
+  } catch {
+    return null;
+  }
+  const out = {
+    startedAt: Number(r2.startedAt || 0),
+    finishedAt: Number(r2.finishedAt || 0),
+    durationMs: Math.max(0, Math.round(Number(r2.durationMs || 0))),
+    ok: Boolean(r2.ok),
+    trigger: String(r2.trigger || "schedule").slice(0, 40),
+    maxLockMs: Math.max(0, Number(r2.maxLockMs || 0)),
+    wakeLogDeleted: Number(r2.wakeLog?.deleted || 0),
+    watchesDeactivated: Number(r2.watches?.deactivated || 0),
+    watchesDeleted: Number(r2.watches?.deleted || 0),
+    systemMessagesDeleted: Number(r2.messages?.systemDeleted || 0),
+    messagesMovedCold: Number(r2.messages?.movedCold || 0),
+    todosTrimmed: Number(r2.todos?.trimmed || 0),
+    freelistBefore: Number(r2.vacuum?.freelistBefore || 0),
+    freelistAfter: Number(r2.vacuum?.freelistAfter || 0),
+    fileBytesBefore: Number(r2.fileBytesBefore?.main || 0),
+    fileBytesAfter: Number(r2.fileBytesAfter?.main || 0),
+    summary: summarizeRetention(r2).slice(0, 400)
+  };
+  if (r2.error) out.error = String(r2.error).slice(0, 500);
+  if (r2.backup?.path) out.backupPath = String(r2.backup.path).slice(0, 1e3);
+  if (r2.backup?.integrity) out.backupIntegrity = String(r2.backup.integrity).slice(0, 200);
+  return out;
+}
+
 // src/server/quota-engine.mjs
 import { execFile } from "node:child_process";
-import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
 import https from "node:https";
-import { join } from "node:path";
+import { join as join2 } from "node:path";
 import { promisify } from "node:util";
 
 // src/server/credential-paths.mjs
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync as existsSync2, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 function platformInfo(over = {}) {
@@ -2264,54 +2897,54 @@ function platformInfo(over = {}) {
 var clean = (v) => String(v || "").trim();
 var uniq = (list) => [...new Set(list.filter(Boolean))];
 function hermesHomes({ profile = "", ...over } = {}) {
-  const { platform, env, home, join: join8 } = platformInfo(over);
+  const { platform, env, home, join: join9 } = platformInfo(over);
   const suffix = clean(env.HERMES_DATA_DIR_SUFFIX);
   const roots = [];
   if (clean(env.HERMES_HOME)) roots.push(clean(env.HERMES_HOME));
   if (platform === "win32") {
-    const local = clean(env.LOCALAPPDATA) || join8(home, "AppData", "Local");
-    roots.push(join8(local, `hermes${suffix}`));
+    const local = clean(env.LOCALAPPDATA) || join9(home, "AppData", "Local");
+    roots.push(join9(local, `hermes${suffix}`));
   }
-  roots.push(join8(home, `.hermes${suffix}`));
+  roots.push(join9(home, `.hermes${suffix}`));
   const prof = clean(profile).replace(/[^A-Za-z0-9._-]/g, "");
   const out = [];
   for (const r2 of uniq(roots)) {
-    if (prof && prof !== "default" && !/[\\/]profiles[\\/][^\\/]+[\\/]?$/.test(r2)) out.push(join8(r2, "profiles", prof));
+    if (prof && prof !== "default" && !/[\\/]profiles[\\/][^\\/]+[\\/]?$/.test(r2)) out.push(join9(r2, "profiles", prof));
     out.push(r2);
   }
   return uniq(out);
 }
 function credentialCandidates(provider, over = {}) {
-  const { platform, env, home, join: join8 } = platformInfo(over);
-  const xdg = clean(env.XDG_CONFIG_HOME) || join8(home, ".config");
-  const appData = clean(env.APPDATA) || join8(home, "AppData", "Roaming");
+  const { platform, env, home, join: join9 } = platformInfo(over);
+  const xdg = clean(env.XDG_CONFIG_HOME) || join9(home, ".config");
+  const appData = clean(env.APPDATA) || join9(home, "AppData", "Roaming");
   switch (provider) {
     case "codex":
-      return uniq([clean(env.CODEX_HOME) && join8(clean(env.CODEX_HOME), "auth.json"), join8(home, ".codex", "auth.json")]);
+      return uniq([clean(env.CODEX_HOME) && join9(clean(env.CODEX_HOME), "auth.json"), join9(home, ".codex", "auth.json")]);
     case "claude":
       return uniq([
-        clean(env.CLAUDE_CONFIG_DIR) && join8(clean(env.CLAUDE_CONFIG_DIR), ".credentials.json"),
-        join8(home, ".claude", ".credentials.json"),
-        platform === "linux" && join8(xdg, "claude", ".credentials.json")
+        clean(env.CLAUDE_CONFIG_DIR) && join9(clean(env.CLAUDE_CONFIG_DIR), ".credentials.json"),
+        join9(home, ".claude", ".credentials.json"),
+        platform === "linux" && join9(xdg, "claude", ".credentials.json")
       ]);
     case "gemini":
       return uniq([
-        clean(env.GEMINI_CLI_HOME) && join8(clean(env.GEMINI_CLI_HOME), ".gemini", "oauth_creds.json"),
-        join8(home, ".gemini", "oauth_creds.json")
+        clean(env.GEMINI_CLI_HOME) && join9(clean(env.GEMINI_CLI_HOME), ".gemini", "oauth_creds.json"),
+        join9(home, ".gemini", "oauth_creds.json")
       ]);
     case "grok":
-      return uniq([clean(env.GROK_HOME) && join8(clean(env.GROK_HOME), "auth.json"), join8(home, ".grok", "auth.json")]);
+      return uniq([clean(env.GROK_HOME) && join9(clean(env.GROK_HOME), "auth.json"), join9(home, ".grok", "auth.json")]);
     case "kimi":
       return uniq([
-        clean(env.KIMI_SHARE_DIR) && join8(clean(env.KIMI_SHARE_DIR), "credentials", "kimi-code.json"),
-        join8(home, ".kimi", "credentials", "kimi-code.json")
+        clean(env.KIMI_SHARE_DIR) && join9(clean(env.KIMI_SHARE_DIR), "credentials", "kimi-code.json"),
+        join9(home, ".kimi", "credentials", "kimi-code.json")
       ]);
     case "kimi-config":
       return uniq([
-        clean(env.KIMI_SHARE_DIR) && join8(clean(env.KIMI_SHARE_DIR), "config.toml"),
-        join8(home, ".kimi", "config.toml"),
-        join8(xdg, "kimi", "config.toml"),
-        platform === "win32" && join8(appData, "kimi", "config.toml")
+        clean(env.KIMI_SHARE_DIR) && join9(clean(env.KIMI_SHARE_DIR), "config.toml"),
+        join9(home, ".kimi", "config.toml"),
+        join9(xdg, "kimi", "config.toml"),
+        platform === "win32" && join9(appData, "kimi", "config.toml")
       ]);
     default:
       return [];
@@ -2320,7 +2953,7 @@ function credentialCandidates(provider, over = {}) {
 function usesMacKeychain(over = {}) {
   return platformInfo(over).platform === "darwin";
 }
-function readJsonFirst(paths, { exists = existsSync, read = (p2) => readFileSync(p2, "utf8") } = {}) {
+function readJsonFirst(paths, { exists = existsSync2, read = (p2) => readFileSync(p2, "utf8") } = {}) {
   for (const p2 of paths) {
     try {
       if (!exists(p2)) continue;
@@ -2331,7 +2964,7 @@ function readJsonFirst(paths, { exists = existsSync, read = (p2) => readFileSync
   }
   return null;
 }
-function readDotEnvFirst(paths, keys, { exists = existsSync, read = (p2) => readFileSync(p2, "utf8") } = {}) {
+function readDotEnvFirst(paths, keys, { exists = existsSync2, read = (p2) => readFileSync(p2, "utf8") } = {}) {
   for (const p2 of paths) {
     try {
       if (!exists(p2)) continue;
@@ -2360,16 +2993,16 @@ var STUDIO_ENV_KEYS = {
 };
 function discoverStudioCredential(provider, { profile = "", io: io2, ...over } = {}) {
   const homes = hermesHomes({ profile, ...over });
-  const { join: join8 } = platformInfo(over);
+  const { join: join9 } = platformInfo(over);
   const envKeys = STUDIO_ENV_KEYS[provider];
   if (envKeys) {
-    const v = readDotEnvFirst(homes.map((h) => join8(h, ".env")), envKeys, io2);
+    const v = readDotEnvFirst(homes.map((h) => join9(h, ".env")), envKeys, io2);
     return v ? { secret: v, sourceLabel: "Ekko Studio \u51ED\u636E" } : null;
   }
   const ids = STUDIO_OAUTH_IDS[provider];
   if (!ids) return null;
   for (const h of homes) {
-    const hit = readJsonFirst([join8(h, "auth.json")], io2);
+    const hit = readJsonFirst([join9(h, "auth.json")], io2);
     if (!hit) continue;
     const store = hit.data;
     for (const id of ids) {
@@ -2613,7 +3246,7 @@ function postLoopbackHttpsJson(port, path2, headers, bodyObj, timeoutMs = 3e3) {
   });
 }
 function readTomlKey(filePath, keyNames) {
-  if (!existsSync2(filePath)) return "";
+  if (!existsSync3(filePath)) return "";
   try {
     const raw = readFileSync2(filePath, "utf8");
     for (const key of keyNames) {
@@ -2626,7 +3259,7 @@ function readTomlKey(filePath, keyNames) {
   return "";
 }
 function hermesEnvFiles() {
-  return hermesHomes().map((h) => join(h, ".env"));
+  return hermesHomes().map((h) => join2(h, ".env"));
 }
 function discoverKimiLocalSecret() {
   const fromEnv = String(process.env.KIMI_CODE_API_KEY || process.env.KIMI_API_KEY || "").trim();
@@ -4166,8 +4799,8 @@ function ensureSingleManagingTopic(raw) {
   `);
 }
 function createDatabase(dataDir, options = {}) {
-  mkdirSync(dataDir, { recursive: true });
-  const dbPath = join2(dataDir, "ekko-todo.sqlite");
+  mkdirSync2(dataDir, { recursive: true });
+  const dbPath = join3(dataDir, "ekko-todo.sqlite");
   const defaultMaxConcurrent = Math.max(1, Math.min(8, Number(options.maxConcurrentBuilds) || 2));
   const defaultStall = {
     enabled: options.buildStallWatchdog !== false,
@@ -4175,8 +4808,9 @@ function createDatabase(dataDir, options = {}) {
     healMs: clampStallHealMs(options.buildStallHealMs ?? 18e5),
     cooldownMs: clampStallCooldownMs(options.buildStallCooldownMs ?? 3e5)
   };
-  const db = new DatabaseSync(dbPath);
+  const db = new DatabaseSync2(dbPath);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+  db.exec("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -32768; PRAGMA mmap_size = 67108864; PRAGMA temp_store = MEMORY;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (
       user_id INTEGER NOT NULL,
@@ -4302,6 +4936,8 @@ function createDatabase(dataDir, options = {}) {
       tools_json TEXT NOT NULL DEFAULT '[]',
       host_message_id TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 0,
+      pending_bind INTEGER NOT NULL DEFAULT 0,
       FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE
     );
 
@@ -4428,6 +5064,9 @@ function createDatabase(dataDir, options = {}) {
   } catch (err) {
     options.log?.warn?.("Could not add the unique host message index", { error: err?.message });
   }
+  ensureColumn(db, "topic_messages", "seq", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "topic_messages", "pending_bind", "INTEGER NOT NULL DEFAULT 0");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_topic_msgs_seq ON topic_messages(topic_id, seq ASC)");
   ensureColumn(db, "todos", "created_by", "TEXT NOT NULL DEFAULT 'chief'");
   ensureColumn(db, "todos", "tags_json", "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, "todos", "reviewed_sha", "TEXT NOT NULL DEFAULT ''");
@@ -4447,6 +5086,21 @@ function createDatabase(dataDir, options = {}) {
   ensureColumn(db, "settings", "chief_gate_stale_ms", "INTEGER NOT NULL DEFAULT 1200000");
   ensureColumn(db, "topics", "chief_idle_json", "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, "settings", "confirm_unreviewed_merge", "INTEGER NOT NULL DEFAULT 1");
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_phase_updated ON todos(user_id, profile, phase, updated_at DESC, number DESC);
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_project_updated ON todos(user_id, profile, project_id, updated_at DESC, number DESC);
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_topic_updated ON todos(user_id, profile, topic_id, updated_at DESC, number DESC);
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_terminal_updated_id ON todos(user_id, profile, updated_at DESC, id DESC) WHERE phase IN ('done', 'closed');
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_active_updated ON todos(user_id, profile, updated_at DESC, number DESC) WHERE phase NOT IN ('done', 'closed');
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_topic_proj_upd ON todos(user_id, profile, topic_id, project_id, updated_at) WHERE topic_id != '';
+    CREATE INDEX IF NOT EXISTS idx_todos_rev_scope ON todos(user_id, profile, revision, updated_at) WHERE revision >= 0;
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_todo ON topic_messages(user_id, profile, todo_id, created_at DESC) WHERE todo_id != '';
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_scope_seq ON topic_messages(user_id, profile, seq, host_message_id);
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_topic_seq_desc ON topic_messages(user_id, profile, topic_id, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_send_err ON topic_messages(user_id, profile, id, send_error) WHERE send_error != '';
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_qtodo ON topic_messages(user_id, profile, id, question_todo_id) WHERE question_todo_id != '';
+    CREATE INDEX IF NOT EXISTS idx_todo_watches_scope_active ON todo_watches(user_id, profile, topic_id, todo_id) WHERE active = 1;
+  `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS todo_counters (
       user_id INTEGER NOT NULL,
@@ -4468,6 +5122,7 @@ function createDatabase(dataDir, options = {}) {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_topic_queue_topic ON topic_queue(topic_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_topic_queue_scope ON topic_queue(user_id, profile, created_at);
 
     -- 0.9.42: worker instructions that arrived while the todo's build session was busy; drained in order
     -- when that run finishes (see orchestrator settleWorkerRunInner).
@@ -4585,6 +5240,19 @@ function createDatabase(dataDir, options = {}) {
   } catch (err) {
     watchConvergence = { deactivate: [], repoint: [], error: err?.message || String(err) };
     options.log?.warn?.("Could not store the one-managing-topic rule for card watches", { error: err?.message });
+  }
+  let adoptMigration = { found: 0, moved: 0, missing: 0, verified: true, adoptKeysTotal: 0, error: "" };
+  ensureRetentionSchema(db);
+  db.function("ekko_cold_text", { deterministic: true }, coldPayloadText);
+  try {
+    adoptMigration = { ...migrateTopicAdoptKeys(db), error: "" };
+    if (adoptMigration.found) {
+      const level = adoptMigration.verified ? "info" : "warn";
+      options.log?.[level]?.("[retention] topic-adopt sentinels moved out of wake_log", adoptMigration);
+    }
+  } catch (err) {
+    adoptMigration = { ...adoptMigration, verified: false, error: err?.message || String(err) };
+    options.log?.warn?.("[retention] could not move the topic-adopt sentinels; wake_log keeps them", { error: err?.message });
   }
   db.exec(`
     DELETE FROM quota_providers WHERE id = 'magpie' OR (provider_type = 'magpie' AND endpoint LIKE '%/v1/magpie%');
@@ -4806,10 +5474,173 @@ function createDatabase(dataDir, options = {}) {
       tools: safeJsonParse(row.tools_json, []),
       hostMessageId: row.host_message_id,
       createdAt: row.created_at,
+      seq: Number(row.seq || 0),
       // Present only when set, so rows stored before 0.9.42 look exactly as they did.
       ...row.client_nonce ? { clientNonce: row.client_nonce } : {},
       ...row.send_error ? { sendError: row.send_error } : {}
     };
+  }
+  const TOPIC_COLUMNS = [
+    "id",
+    "project_id",
+    "title",
+    "is_user_named",
+    "pinned",
+    "archived",
+    "brief_json",
+    "last_error",
+    "active_config_id",
+    "autopilot",
+    "chief_session_id",
+    "active_run_id",
+    "is_running",
+    "last_digest_at",
+    "chief_idle_json",
+    "created_at",
+    "updated_at"
+  ].join(", ");
+  const TOPIC_MESSAGE_COLUMNS = [
+    "id",
+    "topic_id",
+    "kind",
+    "text",
+    "attachments_json",
+    "duration_ms",
+    "todo_id",
+    "question_todo_id",
+    "progress_notice",
+    "tools_json",
+    "host_message_id",
+    "created_at",
+    "seq",
+    "client_nonce",
+    "send_error"
+  ].join(", ");
+  const TODO_SCALAR_COLUMNS = [
+    "id",
+    "project_id",
+    "topic_id",
+    "number",
+    "title",
+    "kind",
+    "created_by",
+    "tags_json",
+    "phase",
+    "gate_owner",
+    "gate_kind",
+    "with_plan",
+    "agent_id",
+    "reviewer_id",
+    "engine",
+    "active_config_id",
+    "branch",
+    "worktree_path",
+    "base_commit",
+    "snapshot_sha",
+    "reviewed_sha",
+    "build_session_id",
+    "build_run_id",
+    "review_session_id",
+    "review_run_id",
+    "last_error",
+    "revision",
+    "created_at",
+    "updated_at"
+  ].join(", ");
+  const TODO_DETAIL_COLUMNS = [
+    "spec",
+    "plan",
+    "evidence_json",
+    "question_json",
+    "diffs_json",
+    "build_chat_json",
+    "timeline_json",
+    "fallback_history_json"
+  ].join(", ");
+  const TODO_FULL_COLUMNS = `${TODO_SCALAR_COLUMNS}, ${TODO_DETAIL_COLUMNS}`;
+  const TODO_LIGHT_BYTE_EXPRS = [
+    "OCTET_LENGTH(diffs_json) AS diffs_bytes",
+    "OCTET_LENGTH(build_chat_json) AS build_chat_bytes",
+    "OCTET_LENGTH(spec) AS spec_bytes",
+    "OCTET_LENGTH(plan) AS plan_bytes",
+    "OCTET_LENGTH(evidence_json) AS evidence_bytes",
+    "OCTET_LENGTH(timeline_json) AS timeline_bytes",
+    "OCTET_LENGTH(question_json) AS question_bytes",
+    "OCTET_LENGTH(fallback_history_json) AS fallback_history_bytes"
+  ].join(", ");
+  const TODO_LIGHT_COUNT_EXPRS = [
+    "CASE WHEN diffs_json = '[]' OR diffs_json = '' THEN 0 WHEN json_valid(diffs_json) AND json_type(diffs_json) = 'array' THEN json_array_length(diffs_json) ELSE 0 END AS diff_count",
+    "CASE WHEN build_chat_json = '[]' OR build_chat_json = '' THEN 0 WHEN json_valid(build_chat_json) AND json_type(build_chat_json) = 'array' THEN json_array_length(build_chat_json) ELSE 0 END AS build_chat_count",
+    "CASE WHEN timeline_json = '[]' OR timeline_json = '' THEN 0 WHEN json_valid(timeline_json) AND json_type(timeline_json) = 'array' THEN json_array_length(timeline_json) ELSE 0 END AS timeline_count"
+  ].join(", ");
+  function mapTodoScalars(row) {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      topicId: row.topic_id,
+      number: row.number,
+      title: row.title,
+      kind: row.kind,
+      createdBy: row.created_by || "chief",
+      tags: safeJsonParse(row.tags_json, []),
+      phase: row.phase,
+      gateOwner: row.gate_owner,
+      gateKind: row.gate_kind,
+      withPlan: Boolean(row.with_plan),
+      agentId: row.agent_id,
+      reviewerId: row.reviewer_id,
+      engine: row.engine,
+      activeConfigId: row.active_config_id || "",
+      branch: row.branch,
+      worktreePath: row.worktree_path,
+      baseCommit: row.base_commit,
+      snapshotSha: row.snapshot_sha,
+      reviewedSha: row.reviewed_sha || "",
+      buildSessionId: row.build_session_id,
+      buildRunId: row.build_run_id,
+      reviewSessionId: row.review_session_id,
+      reviewRunId: row.review_run_id,
+      lastError: row.last_error,
+      revision: row.revision,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+  function mapTodoLight(row, { includeCounts = false } = {}) {
+    if (!row) return null;
+    const diffsBytes = Number(row.diffs_bytes || 0);
+    const buildChatBytes = Number(row.build_chat_bytes || 0);
+    const specBytes = Number(row.spec_bytes || 0);
+    const planBytes = Number(row.plan_bytes || 0);
+    const evidenceBytes = Number(row.evidence_bytes || 0);
+    const timelineBytes = Number(row.timeline_bytes || 0);
+    const questionBytes = Number(row.question_bytes || 0);
+    const fallbackHistoryBytes = Number(row.fallback_history_bytes || 0);
+    const out = {
+      ...mapTodoScalars(row),
+      hasDiffs: includeCounts ? Number(row.diff_count || 0) > 0 : diffsBytes > 2,
+      hasBuildChat: includeCounts ? Number(row.build_chat_count || 0) > 0 : buildChatBytes > 2,
+      hasPlan: planBytes > 0,
+      hasSpec: specBytes > 0,
+      hasTimeline: includeCounts ? Number(row.timeline_count || 0) > 0 : timelineBytes > 2,
+      hasFallbackHistory: fallbackHistoryBytes > 2,
+      detailBytes: {
+        diffs: diffsBytes,
+        buildChat: buildChatBytes,
+        spec: specBytes,
+        plan: planBytes,
+        evidence: evidenceBytes,
+        timeline: timelineBytes,
+        question: questionBytes,
+        fallbackHistory: fallbackHistoryBytes
+      }
+    };
+    if (includeCounts) {
+      out.diffCount = Number(row.diff_count || 0);
+      out.buildChatCount = Number(row.build_chat_count || 0);
+      out.timelineCount = Number(row.timeline_count || 0);
+    }
+    return out;
   }
   function mapTodo(row) {
     if (!row) return null;
@@ -4852,6 +5683,10 @@ function createDatabase(dataDir, options = {}) {
       createdAt: row.created_at,
       updatedAt: row.updated_at
     };
+  }
+  function peekSettings(userId, profile) {
+    const row = db.prepare("SELECT * FROM settings WHERE user_id = ? AND profile = ?").get(userId, profile);
+    return row ? mapSettings(row) : null;
   }
   function getSettings(userId, profile, defaults = {}) {
     const row = db.prepare("SELECT * FROM settings WHERE user_id = ? AND profile = ?").get(userId, profile);
@@ -5619,21 +6454,111 @@ function createDatabase(dataDir, options = {}) {
       updatedAt: r2.updated_at
     };
   }
-  function listTopics(userId, profile, { includeArchived = true } = {}) {
-    const sql = includeArchived ? "SELECT * FROM topics WHERE user_id = ? AND profile = ? ORDER BY archived ASC, pinned DESC, updated_at DESC" : "SELECT * FROM topics WHERE user_id = ? AND profile = ? AND archived = 0 ORDER BY pinned DESC, updated_at DESC";
+  function listTopics(userId, profile, { includeArchived = true, includeMessages = true, maxMessages = 0 } = {}) {
+    const sql = includeArchived ? `SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? ORDER BY archived ASC, pinned DESC, updated_at DESC` : `SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? AND archived = 0 ORDER BY pinned DESC, updated_at DESC`;
     const rows = db.prepare(sql).all(userId, profile);
-    const msgStmt = db.prepare("SELECT * FROM topic_messages WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC");
     const watchStmt = db.prepare("SELECT todo_id FROM todo_watches WHERE topic_id = ? AND active = 1 ORDER BY created_at DESC");
-    return rows.map((r2) => mapTopicRow(
-      r2,
-      msgStmt.all(r2.id).map(mapMessage),
-      watchStmt.all(r2.id).map((w2) => w2.todo_id)
-    ));
+    if (!includeMessages) {
+      return rows.map((r2) => mapTopicRow(r2, [], watchStmt.all(r2.id).map((w2) => w2.todo_id)));
+    }
+    const cap = Math.max(0, Math.floor(Number(maxMessages) || 0));
+    const msgStmt = cap > 0 ? db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE topic_id = ? ORDER BY seq DESC, rowid DESC LIMIT ?`) : db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE topic_id = ? ORDER BY seq ASC, rowid ASC`);
+    return rows.map((r2) => {
+      const msgs = cap > 0 ? msgStmt.all(r2.id, cap).reverse().map(mapMessage) : msgStmt.all(r2.id).map(mapMessage);
+      return mapTopicRow(r2, msgs, watchStmt.all(r2.id).map((w2) => w2.todo_id));
+    });
+  }
+  function listTopicsForSnapshot(userId, profile, { includeArchived = true, maxMessages = 20, activeTopicIds = null, runningSessionIds = null } = {}) {
+    const sql = includeArchived ? `SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? ORDER BY archived ASC, pinned DESC, updated_at DESC` : `SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? AND archived = 0 ORDER BY pinned DESC, updated_at DESC`;
+    const rows = db.prepare(sql).all(userId, profile);
+    const cap = Math.max(0, Math.floor(Number(maxMessages) || 0));
+    const activeSet = activeTopicIds instanceof Set ? activeTopicIds : null;
+    const runningSet = runningSessionIds instanceof Set ? runningSessionIds : null;
+    const messageCounts = /* @__PURE__ */ new Map();
+    for (const c3 of db.prepare("SELECT topic_id, COUNT(*) AS n FROM topic_messages WHERE user_id = ? AND profile = ? GROUP BY topic_id").all(userId, profile)) {
+      messageCounts.set(c3.topic_id, Number(c3.n || 0));
+    }
+    const watchesByTopic = /* @__PURE__ */ new Map();
+    for (const w2 of db.prepare("SELECT topic_id, todo_id FROM todo_watches WHERE user_id = ? AND profile = ? AND active = 1 ORDER BY created_at DESC").all(userId, profile)) {
+      let list = watchesByTopic.get(w2.topic_id);
+      if (!list) {
+        list = [];
+        watchesByTopic.set(w2.topic_id, list);
+      }
+      list.push(w2.todo_id);
+    }
+    const queuesByTopic = /* @__PURE__ */ new Map();
+    for (const q3 of db.prepare("SELECT * FROM topic_queue WHERE user_id = ? AND profile = ? ORDER BY created_at ASC, rowid ASC").all(userId, profile)) {
+      let list = queuesByTopic.get(q3.topic_id);
+      if (!list) {
+        list = [];
+        queuesByTopic.set(q3.topic_id, list);
+      }
+      list.push(mapQueueRow(q3));
+    }
+    const msgStmt = db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE user_id = ? AND profile = ? AND topic_id = ? ORDER BY seq DESC LIMIT ?`);
+    const topics = rows.map((r2) => {
+      const total = messageCounts.get(r2.id) || 0;
+      const isActive = activeSet === null ? true : Boolean(r2.is_running) || activeSet.has(r2.id) || Boolean(runningSet && r2.chief_session_id && runningSet.has(r2.chief_session_id));
+      const msgs = isActive && cap > 0 && total > 0 ? msgStmt.all(userId, profile, r2.id, cap).reverse().map(mapMessage) : [];
+      return mapTopicRow(r2, msgs, watchesByTopic.get(r2.id) || []);
+    });
+    return { topics, messageCounts, queuesByTopic };
+  }
+  const coldPageStmt = db.prepare("SELECT seq, payload FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND topic_id = ? ORDER BY seq DESC LIMIT ?");
+  const coldPageBeforeStmt = db.prepare("SELECT seq, payload FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND topic_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?");
+  function listTopicMessagesPage(userId, profile, topicId, { cursor = null, before = null, limit = 40 } = {}) {
+    const owned = db.prepare("SELECT 1 AS hit FROM topics WHERE user_id = ? AND profile = ? AND id = ?").get(userId, profile, topicId);
+    if (!owned) throw new Error(`Topic not found: ${topicId}`);
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 40)));
+    const cursorSeq = cursor && typeof cursor === "object" && Number.isInteger(cursor.seq) && cursor.seq > 0 ? cursor.seq : null;
+    const beforeSeq = cursorSeq !== null ? cursorSeq : Number.isInteger(before) && before > 0 ? before : null;
+    const rows = beforeSeq !== null ? db.prepare(`
+          SELECT ${TOPIC_MESSAGE_COLUMNS}
+          FROM topic_messages
+          WHERE user_id = ? AND profile = ? AND topic_id = ? AND seq < ?
+          ORDER BY seq DESC
+          LIMIT ?
+        `).all(userId, profile, topicId, beforeSeq, safeLimit + 1) : db.prepare(`
+          SELECT ${TOPIC_MESSAGE_COLUMNS}
+          FROM topic_messages
+          WHERE user_id = ? AND profile = ? AND topic_id = ?
+          ORDER BY seq DESC
+          LIMIT ?
+        `).all(userId, profile, topicId, safeLimit + 1);
+    const cold = (beforeSeq !== null ? coldPageBeforeStmt.all(userId, profile, topicId, beforeSeq, safeLimit + 1) : coldPageStmt.all(userId, profile, topicId, safeLimit + 1)).map((r2) => {
+      try {
+        return decodeColdRow(r2);
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
+    const merged = [...rows, ...cold].sort((a, b2) => Number(b2.seq || 0) - Number(a.seq || 0)).slice(0, safeLimit + 1);
+    const hasMore = merged.length > safeLimit;
+    const pageRows = hasMore ? merged.slice(0, safeLimit) : merged;
+    const items = pageRows.reverse().map(mapMessage);
+    const nextCursor = hasMore && items.length > 0 ? { seq: items[0].seq } : null;
+    return { items, nextCursor, hasMore };
+  }
+  function getTopicMeta(userId, profile, id) {
+    const r2 = db.prepare("SELECT id, project_id, title, archived, is_user_named, chief_session_id, is_running, last_digest_at, updated_at FROM topics WHERE user_id = ? AND profile = ? AND id = ?").get(userId, profile, id);
+    if (!r2) return null;
+    return {
+      id: r2.id,
+      projectId: r2.project_id,
+      title: r2.title,
+      archived: Boolean(r2.archived),
+      isUserNamed: Boolean(r2.is_user_named),
+      chiefSessionId: r2.chief_session_id,
+      isRunning: Boolean(r2.is_running),
+      lastDigestAt: r2.last_digest_at,
+      updatedAt: r2.updated_at
+    };
   }
   function getTopic(userId, profile, id) {
-    const r2 = db.prepare("SELECT * FROM topics WHERE user_id = ? AND profile = ? AND id = ?").get(userId, profile, id);
+    const r2 = db.prepare(`SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? AND id = ?`).get(userId, profile, id);
     if (!r2) return null;
-    const messages = db.prepare("SELECT * FROM topic_messages WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC").all(r2.id).map(mapMessage);
+    const messages = db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE topic_id = ? ORDER BY seq ASC, rowid ASC`).all(r2.id).map(mapMessage);
     const watchedTodoIds = db.prepare("SELECT todo_id FROM todo_watches WHERE topic_id = ? AND active = 1 ORDER BY created_at DESC").all(r2.id).map((w2) => w2.todo_id);
     return mapTopicRow(r2, messages, watchedTodoIds);
   }
@@ -5803,37 +6728,285 @@ function createDatabase(dataDir, options = {}) {
   function clearTopicQueue(userId, profile, topicId) {
     db.prepare("DELETE FROM topic_queue WHERE topic_id = ? AND user_id = ? AND profile = ?").run(topicId, userId, profile);
   }
+  function parseNumericHostId(value) {
+    const raw = String(value || "");
+    return /^\d+$/.test(raw) ? Number(raw) : 0;
+  }
+  function canonicalizeLegacyRows(rows) {
+    const list = [...rows];
+    let swapped = true;
+    while (swapped) {
+      swapped = false;
+      for (let i = 0; i < list.length - 1; i += 1) {
+        const a = list[i];
+        const b2 = list[i + 1];
+        const aHid = parseNumericHostId(a.host_message_id);
+        const bHid = parseNumericHostId(b2.host_message_id);
+        if (aHid > 0 && bHid === 0 && Number(a.rowid) > Number(b2.rowid) && Number(a.created_at) % 1e3 === 0 && Number(b2.created_at) >= Number(a.created_at) && Number(b2.created_at) - Number(a.created_at) < 1e3) {
+          list[i] = b2;
+          list[i + 1] = a;
+          swapped = true;
+        }
+      }
+    }
+    const hostSlots = [];
+    const hostRows = [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (parseNumericHostId(list[i].host_message_id) > 0) {
+        hostSlots.push(i);
+        hostRows.push(list[i]);
+      }
+    }
+    hostRows.sort((a, b2) => parseNumericHostId(a.host_message_id) - parseNumericHostId(b2.host_message_id) || Number(a.rowid) - Number(b2.rowid));
+    for (let k2 = 0; k2 < hostSlots.length; k2 += 1) {
+      list[hostSlots[k2]] = hostRows[k2];
+    }
+    return list;
+  }
+  function backfillTopicMessageSeq() {
+    const topicRows = db.prepare("SELECT DISTINCT topic_id FROM topic_messages WHERE seq <= 0").all();
+    if (!topicRows.length) return { topicsUpdated: 0, rowsUpdated: 0 };
+    let rowsUpdated = 0;
+    const readStmt = db.prepare(`SELECT rowid, id, kind, host_message_id, created_at, seq, cold FROM (
+        SELECT rowid AS rowid, id, kind, host_message_id, created_at, seq, 0 AS cold FROM topic_messages WHERE topic_id = ?
+        UNION ALL
+        SELECT rowid + 1099511627776 AS rowid, id, kind, host_message_id, created_at, seq, 1 AS cold FROM topic_messages_cold WHERE topic_id = ?
+      ) ORDER BY created_at ASC, rowid ASC`);
+    const writeStmt = db.prepare("UPDATE topic_messages SET seq = ? WHERE id = ?");
+    const writeColdStmt = db.prepare("UPDATE topic_messages_cold SET seq = ? WHERE id = ?");
+    const sp = `sp_seq_bf_${randomUUID2().slice(0, 8)}`;
+    db.exec(`SAVEPOINT ${sp}`);
+    try {
+      for (const tr2 of topicRows) {
+        const rows = readStmt.all(tr2.topic_id, tr2.topic_id);
+        const ordered = canonicalizeLegacyRows(rows);
+        for (let i = 0; i < ordered.length; i += 1) {
+          const nextSeq = i + 1;
+          if (Number(ordered[i].seq || 0) !== nextSeq) {
+            (ordered[i].cold ? writeColdStmt : writeStmt).run(nextSeq, ordered[i].id);
+            rowsUpdated += 1;
+          }
+        }
+      }
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
+    } catch (err) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+      }
+      throw err;
+    }
+    return { topicsUpdated: topicRows.length, rowsUpdated };
+  }
+  function maxSeqForTopic(topicId) {
+    const hot = db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM topic_messages WHERE topic_id = ?").get(topicId);
+    const cold = db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM topic_messages_cold WHERE topic_id = ?").get(topicId);
+    return Math.max(Number(hot?.m || 0), Number(cold?.m || 0));
+  }
+  function shiftTopicSeqsFrom(topicId, fromSeq) {
+    db.prepare("UPDATE topic_messages SET seq = seq + 1 WHERE topic_id = ? AND seq >= ?").run(topicId, fromSeq);
+    db.prepare("UPDATE topic_messages_cold SET seq = seq + 1 WHERE topic_id = ? AND seq >= ?").run(topicId, fromSeq);
+  }
+  function lastSeqOfKind(topicId, kind, beforeSeq) {
+    const sendOk = kind === "human" ? " AND send_error = ''" : "";
+    const hot = beforeSeq > 0 ? db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM topic_messages WHERE topic_id = ? AND kind = ?${sendOk} AND seq > 0 AND seq < ?`).get(topicId, kind, beforeSeq) : db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM topic_messages WHERE topic_id = ? AND kind = ?${sendOk} AND seq > 0`).get(topicId, kind);
+    const cold = beforeSeq > 0 ? db.prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM topic_messages_cold WHERE topic_id = ? AND kind = ? AND seq > 0 AND seq < ?").get(topicId, kind, beforeSeq) : db.prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM topic_messages_cold WHERE topic_id = ? AND kind = ? AND seq > 0").get(topicId, kind);
+    return Math.max(Number(hot?.s || 0), Number(cold?.s || 0));
+  }
+  function hasUnansweredPriorTurn(topicId, beforeSeq = 0) {
+    const lastHuman = lastSeqOfKind(topicId, "human", beforeSeq);
+    const lastChief = lastSeqOfKind(topicId, "chief", beforeSeq);
+    return lastHuman > 0 && lastHuman > lastChief;
+  }
+  function allocateTopicMessageSeq(topicId, { kind = "chief", hostMessageId = "", anchorBeforeTs = 0 } = {}) {
+    const hidNum = parseNumericHostId(hostMessageId);
+    let targetSeq = 0;
+    let consumedPendingId = "";
+    if (hidNum > 0) {
+      const hostRows = db.prepare(`SELECT seq, host_message_id FROM (
+          SELECT seq, host_message_id, 0 AS c, rowid AS r FROM topic_messages WHERE topic_id = ? AND host_message_id != '' AND seq > 0
+          UNION ALL
+          SELECT seq, host_message_id, 1 AS c, rowid AS r FROM topic_messages_cold WHERE topic_id = ? AND host_message_id != '' AND seq > 0
+        ) ORDER BY seq ASC, c ASC, r ASC`).all(topicId, topicId);
+      let floorSeq = 0;
+      for (const r2 of hostRows) {
+        const existingHid = parseNumericHostId(r2.host_message_id);
+        if (existingHid > hidNum) {
+          targetSeq = Number(r2.seq || 0);
+          break;
+        }
+        if (existingHid > 0 && existingHid < hidNum) {
+          floorSeq = Math.max(floorSeq, Number(r2.seq || 0));
+        }
+      }
+      if (!targetSeq && kind === "chief") {
+        const pendingRows = db.prepare("SELECT id, seq FROM topic_messages WHERE topic_id = ? AND kind = 'human' AND host_message_id = '' AND pending_bind = 1 AND seq > ? ORDER BY seq ASC, rowid ASC").all(topicId, floorSeq);
+        for (const row of pendingRows) {
+          const rowSeq = Number(row.seq || 0);
+          if (rowSeq > floorSeq && hasUnansweredPriorTurn(topicId, rowSeq)) {
+            targetSeq = rowSeq;
+            consumedPendingId = String(row.id || "");
+            break;
+          }
+        }
+      }
+    } else if (hostMessageId) {
+      if (kind === "chief") {
+        const pendingRows = db.prepare("SELECT id, seq FROM topic_messages WHERE topic_id = ? AND kind = 'human' AND host_message_id = '' AND pending_bind = 1 AND seq > 0 ORDER BY seq ASC, rowid ASC").all(topicId);
+        for (const row of pendingRows) {
+          const rowSeq = Number(row.seq || 0);
+          if (rowSeq > 0 && hasUnansweredPriorTurn(topicId, rowSeq)) {
+            targetSeq = rowSeq;
+            consumedPendingId = String(row.id || "");
+            break;
+          }
+        }
+      }
+      if (!targetSeq) {
+        const firstSys = db.prepare("SELECT MIN(seq) AS s FROM topic_messages WHERE topic_id = ? AND kind = 'system' AND host_message_id = '' AND seq > 0").get(topicId);
+        if (firstSys && Number(firstSys.s || 0) > 0) {
+          const hasHost = db.prepare("SELECT 1 AS x FROM topic_messages WHERE topic_id = ? AND host_message_id != '' AND seq > 0").get(topicId) || db.prepare("SELECT 1 AS x FROM topic_messages_cold WHERE topic_id = ? AND host_message_id != '' AND seq > 0").get(topicId);
+          if (!hasHost) targetSeq = Number(firstSys.s);
+        }
+      }
+    } else if (anchorBeforeTs > 0) {
+      const laterRow = db.prepare(`SELECT MIN(s) AS s FROM (
+          SELECT MIN(seq) AS s FROM topic_messages WHERE topic_id = ? AND seq > 0 AND created_at > ?
+          UNION ALL
+          SELECT MIN(seq) AS s FROM topic_messages_cold WHERE topic_id = ? AND seq > 0 AND created_at > ?
+        )`).get(topicId, anchorBeforeTs, topicId, anchorBeforeTs);
+      if (laterRow && Number(laterRow.s || 0) > 0) targetSeq = Number(laterRow.s);
+    }
+    if (targetSeq > 0) {
+      shiftTopicSeqsFrom(topicId, targetSeq);
+      return { seq: targetSeq, consumedPendingId };
+    }
+    return { seq: maxSeqForTopic(topicId) + 1, consumedPendingId: "" };
+  }
+  function bindTopicMessageHostId(userId, profile, topicId, messageId, hostMessageId) {
+    const hid = String(hostMessageId || "").trim();
+    if (!topicId || !messageId || !hid) return false;
+    const sp = `sp_bind_hid_${randomUUID2().slice(0, 8)}`;
+    db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const taken = db.prepare("SELECT 1 AS x FROM topic_messages WHERE topic_id = ? AND host_message_id = ?").get(topicId, hid) || db.prepare("SELECT 1 AS x FROM topic_messages_cold WHERE topic_id = ? AND host_message_id = ? AND host_message_id != ''").get(topicId, hid);
+      if (taken) {
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return false;
+      }
+      const res = db.prepare("UPDATE topic_messages SET host_message_id = ?, pending_bind = 0 WHERE id = ? AND topic_id = ? AND user_id = ? AND profile = ? AND host_message_id = ''").run(hid, messageId, topicId, userId, profile);
+      if (!Number(res?.changes)) {
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return false;
+      }
+      const hidNum = parseNumericHostId(hid);
+      if (hidNum > 0) {
+        const rows = db.prepare(`SELECT id, host_message_id, seq, cold FROM (
+            SELECT id, host_message_id, seq, 0 AS cold, rowid AS r FROM topic_messages WHERE topic_id = ?
+            UNION ALL
+            SELECT id, host_message_id, seq, 1 AS cold, rowid AS r FROM topic_messages_cold WHERE topic_id = ?
+          ) ORDER BY seq ASC, cold ASC, r ASC`).all(topicId, topicId);
+        const curIdx = rows.findIndex((r2) => r2.id === messageId);
+        if (curIdx >= 0) {
+          let desiredIdx = curIdx;
+          for (let i = curIdx + 1; i < rows.length; i += 1) {
+            const otherHid = parseNumericHostId(rows[i].host_message_id);
+            if (otherHid > 0 && otherHid < hidNum) desiredIdx = i;
+          }
+          if (desiredIdx === curIdx) {
+            for (let i = 0; i < curIdx; i += 1) {
+              const otherHid = parseNumericHostId(rows[i].host_message_id);
+              if (otherHid > hidNum) {
+                desiredIdx = i;
+                break;
+              }
+            }
+          }
+          if (desiredIdx !== curIdx) {
+            const [moved] = rows.splice(curIdx, 1);
+            rows.splice(desiredIdx, 0, moved);
+            const upd = db.prepare("UPDATE topic_messages SET seq = ? WHERE id = ?");
+            const updCold = db.prepare("UPDATE topic_messages_cold SET seq = ? WHERE id = ?");
+            for (let i = 0; i < rows.length; i += 1) (rows[i].cold ? updCold : upd).run(i + 1, rows[i].id);
+          }
+        }
+      }
+      const boundRow = db.prepare("SELECT seq FROM topic_messages WHERE id = ? AND topic_id = ?").get(messageId, topicId);
+      if (boundRow && Number(boundRow.seq || 0) > 0) {
+        db.prepare("UPDATE topic_messages SET pending_bind = 0 WHERE topic_id = ? AND pending_bind = 1 AND seq <= ?").run(topicId, Number(boundRow.seq));
+      }
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return true;
+    } catch (err) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+      }
+      return false;
+    }
+  }
   function addTopicMessage(userId, profile, topicId, msg) {
     const ts2 = msg.createdAt || nowMs();
     const id = msg.id || `msg-${randomUUID2().slice(0, 10)}`;
+    const kind = msg.kind || "chief";
     const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
     const hostMessageId = String(msg.hostMessageId || "");
     const clientNonce = cleanClientNonce(msg.clientNonce);
+    const anchorBeforeTs = Number(msg.anchorBeforeTs || 0);
     if (hostMessageId && db.prepare("SELECT 1 AS x FROM topic_messages WHERE topic_id = ? AND host_message_id = ?").get(topicId, hostMessageId)) return "";
-    const result = db.prepare(`
-      INSERT INTO topic_messages (id, topic_id, user_id, profile, kind, text, attachments_json, duration_ms, todo_id, question_todo_id, progress_notice, tools_json, host_message_id, client_nonce, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT DO NOTHING
-    `).run(
-      id,
-      topicId,
-      userId,
-      profile,
-      msg.kind || "chief",
-      clampText(String(msg.text || ""), MAX_TOPIC_MESSAGE_CHARS),
-      JSON.stringify(attachments),
-      Number(msg.durationMs || 0),
-      String(msg.todoId || ""),
-      String(msg.questionTodoId || ""),
-      String(msg.progressNotice || ""),
-      JSON.stringify(msg.tools || []),
-      hostMessageId,
-      clientNonce,
-      ts2
-    );
-    if (!Number(result?.changes)) return "";
-    db.prepare("UPDATE topics SET updated_at = MAX(updated_at, ?) WHERE id = ?").run(ts2, topicId);
-    return id;
+    if (hostMessageId && db.prepare("SELECT 1 AS x FROM topic_messages_cold WHERE topic_id = ? AND host_message_id = ? AND host_message_id != ''").get(topicId, hostMessageId)) return "";
+    const sp = `sp_add_msg_${randomUUID2().slice(0, 8)}`;
+    db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const pendingBind = kind === "human" && !hostMessageId && Boolean(msg.pendingBind) && hasUnansweredPriorTurn(topicId) ? 1 : 0;
+      const { seq, consumedPendingId } = allocateTopicMessageSeq(topicId, { kind, hostMessageId, anchorBeforeTs });
+      const result = db.prepare(`
+        INSERT INTO topic_messages (id, topic_id, user_id, profile, kind, text, attachments_json, duration_ms, todo_id, question_todo_id, progress_notice, tools_json, host_message_id, client_nonce, created_at, seq, pending_bind)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING
+      `).run(
+        id,
+        topicId,
+        userId,
+        profile,
+        kind,
+        clampText(String(msg.text || ""), MAX_TOPIC_MESSAGE_CHARS),
+        JSON.stringify(attachments),
+        Number(msg.durationMs || 0),
+        String(msg.todoId || ""),
+        String(msg.questionTodoId || ""),
+        String(msg.progressNotice || ""),
+        JSON.stringify(msg.tools || []),
+        hostMessageId,
+        clientNonce,
+        ts2,
+        seq,
+        pendingBind
+      );
+      if (!Number(result?.changes)) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return "";
+      }
+      if (consumedPendingId) {
+        db.prepare("UPDATE topic_messages SET pending_bind = 0 WHERE id = ? AND topic_id = ?").run(consumedPendingId, topicId);
+      }
+      if (parseNumericHostId(hostMessageId) > 0) {
+        db.prepare("UPDATE topic_messages SET pending_bind = 0 WHERE topic_id = ? AND pending_bind = 1 AND seq < ?").run(topicId, seq);
+      }
+      db.prepare("UPDATE topics SET updated_at = MAX(updated_at, ?) WHERE id = ?").run(ts2, topicId);
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return id;
+    } catch (err) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+      }
+      throw err;
+    }
   }
   function hasTopicSendNonce(userId, profile, topicId, nonce) {
     const clean2 = cleanClientNonce(nonce);
@@ -5844,16 +7017,25 @@ function createDatabase(dataDir, options = {}) {
   }
   function setTopicMessageSendError(userId, profile, topicId, messageId, errorText) {
     if (!messageId) return false;
-    const res = db.prepare("UPDATE topic_messages SET send_error = ? WHERE id = ? AND topic_id = ? AND user_id = ? AND profile = ?").run(clampText(String(errorText || ""), MAX_SEND_ERROR_CHARS), messageId, topicId, userId, profile);
+    const res = db.prepare("UPDATE topic_messages SET send_error = ?, pending_bind = 0 WHERE id = ? AND topic_id = ? AND user_id = ? AND profile = ?").run(clampText(String(errorText || ""), MAX_SEND_ERROR_CHARS), messageId, topicId, userId, profile);
     return res.changes > 0;
   }
   function listTopicMessagesForTodo(userId, profile, todoId, limit) {
     const id = String(todoId || "");
     if (!id) return { total: 0, messages: [] };
-    const total = Number(db.prepare("SELECT COUNT(*) AS n FROM topic_messages WHERE user_id = ? AND profile = ? AND todo_id = ?").get(userId, profile, id)?.n || 0);
+    const hotTotal = Number(db.prepare("SELECT COUNT(*) AS n FROM topic_messages WHERE user_id = ? AND profile = ? AND todo_id = ? AND todo_id != ''").get(userId, profile, id)?.n || 0);
+    const coldTotal = Number(db.prepare("SELECT COUNT(*) AS n FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND todo_id = ? AND todo_id != ''").get(userId, profile, id)?.n || 0);
     const max = Math.max(0, Math.floor(Number(limit) || 0));
-    const rows = db.prepare("SELECT * FROM topic_messages WHERE user_id = ? AND profile = ? AND todo_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?").all(userId, profile, id, max);
-    return { total, messages: rows.reverse().map(mapMessage) };
+    const rows = db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE user_id = ? AND profile = ? AND todo_id = ? AND todo_id != '' ORDER BY created_at DESC, seq DESC, rowid DESC LIMIT ?`).all(userId, profile, id, max);
+    const cold = coldTotal && max ? db.prepare("SELECT seq, payload FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND todo_id = ? AND todo_id != '' ORDER BY created_at DESC, seq DESC LIMIT ?").all(userId, profile, id, max).map((r2) => {
+      try {
+        return decodeColdRow(r2);
+      } catch {
+        return null;
+      }
+    }).filter(Boolean) : [];
+    const merged = cold.length ? [...rows, ...cold].sort((a, b2) => Number(b2.created_at) - Number(a.created_at) || Number(b2.seq || 0) - Number(a.seq || 0)).slice(0, max) : rows;
+    return { total: hotTotal + coldTotal, messages: merged.reverse().map(mapMessage) };
   }
   function linkTopicMessageToTodo(userId, profile, topicId, messageId, todoId) {
     if (!topicId || !messageId || !todoId) return false;
@@ -5865,8 +7047,45 @@ function createDatabase(dataDir, options = {}) {
     const res = db.prepare("DELETE FROM topic_messages WHERE id = ? AND topic_id = ? AND user_id = ? AND profile = ?").run(messageId, topicId, userId, profile);
     return res.changes > 0;
   }
+  function listTodosLight(userId, profile, opts = {}) {
+    const filter = opts && typeof opts === "object" ? opts : {};
+    const includeCounts = Boolean(filter.includeCounts);
+    const selectCols = includeCounts ? `${TODO_SCALAR_COLUMNS}, ${TODO_LIGHT_BYTE_EXPRS}, ${TODO_LIGHT_COUNT_EXPRS}` : `${TODO_SCALAR_COLUMNS}, ${TODO_LIGHT_BYTE_EXPRS}`;
+    let sql = `SELECT ${selectCols} FROM todos WHERE user_id = ? AND profile = ?`;
+    const params = [userId, profile];
+    if (filter.projectId) {
+      sql += " AND project_id = ?";
+      params.push(filter.projectId);
+    }
+    if (filter.phase) {
+      sql += " AND phase = ?";
+      params.push(filter.phase);
+    }
+    if (Array.isArray(filter.phases) && filter.phases.length) {
+      sql += ` AND phase IN (${filter.phases.map(() => "?").join(",")})`;
+      params.push(...filter.phases);
+    }
+    if (Array.isArray(filter.excludePhases) && filter.excludePhases.length) {
+      sql += ` AND phase NOT IN (${filter.excludePhases.map(() => "?").join(",")})`;
+      params.push(...filter.excludePhases);
+    }
+    if (filter.topicId) {
+      sql += " AND topic_id = ?";
+      params.push(filter.topicId);
+    }
+    sql += filter.orderBy === "queued_asc" ? " ORDER BY updated_at ASC, created_at ASC" : " ORDER BY updated_at DESC, number DESC";
+    if (Number.isFinite(Number(filter.limit)) && Number(filter.limit) > 0) {
+      sql += " LIMIT ?";
+      params.push(Math.floor(Number(filter.limit)));
+      if (Number.isFinite(Number(filter.offset)) && Number(filter.offset) > 0) {
+        sql += " OFFSET ?";
+        params.push(Math.floor(Number(filter.offset)));
+      }
+    }
+    return db.prepare(sql).all(...params).map((r2) => mapTodoLight(r2, { includeCounts }));
+  }
   function listTodos(userId, profile, filter = {}) {
-    let sql = "SELECT * FROM todos WHERE user_id = ? AND profile = ?";
+    let sql = `SELECT ${TODO_FULL_COLUMNS} FROM todos WHERE user_id = ? AND profile = ?`;
     const params = [userId, profile];
     if (filter.projectId) {
       sql += " AND project_id = ?";
@@ -5884,17 +7103,169 @@ function createDatabase(dataDir, options = {}) {
     return db.prepare(sql).all(...params).map(mapTodo);
   }
   function getTodo(userId, profile, id) {
-    return mapTodo(db.prepare("SELECT * FROM todos WHERE user_id = ? AND profile = ? AND id = ?").get(userId, profile, id));
+    return mapTodo(db.prepare(`SELECT ${TODO_FULL_COLUMNS} FROM todos WHERE user_id = ? AND profile = ? AND id = ?`).get(userId, profile, id));
+  }
+  function listActiveTodosFull(userId, profile) {
+    return db.prepare(`
+      SELECT ${TODO_FULL_COLUMNS}
+      FROM todos
+      WHERE user_id = ? AND profile = ? AND phase NOT IN ('done', 'closed')
+      ORDER BY updated_at DESC, number DESC
+    `).all(userId, profile).map(mapTodo);
+  }
+  function countTerminalTodosByPhase(userId, profile) {
+    const rows = db.prepare(`
+      SELECT phase, COUNT(*) AS n
+      FROM todos
+      WHERE user_id = ? AND profile = ? AND phase IN ('done', 'closed')
+      GROUP BY phase
+    `).all(userId, profile);
+    let done = 0;
+    let closed = 0;
+    for (const r2 of rows) {
+      if (r2.phase === "done") done = Number(r2.n || 0);
+      else if (r2.phase === "closed") closed = Number(r2.n || 0);
+    }
+    return { done, closed, total: done + closed };
+  }
+  const TERMINAL_EVIDENCE_MAX_TEXT = 120;
+  function compactTerminalEvidence(row) {
+    const out = {};
+    if (row.small_evidence_json) {
+      const parsed = safeJsonParse(row.small_evidence_json, {});
+      if (parsed && typeof parsed === "object") {
+        for (const [k2, v] of Object.entries(parsed)) {
+          if (typeof v === "number" || typeof v === "boolean" || typeof v === "string" && v.length <= TERMINAL_EVIDENCE_MAX_TEXT) {
+            out[k2] = v;
+          }
+        }
+      }
+      return out;
+    }
+    if (row.big_ev_test_rc !== null && row.big_ev_test_rc !== void 0) out.testRc = Number(row.big_ev_test_rc);
+    if (row.big_ev_files_changed !== null && row.big_ev_files_changed !== void 0) out.filesChanged = Number(row.big_ev_files_changed);
+    if (typeof row.big_ev_commit_sha === "string" && row.big_ev_commit_sha.length <= TERMINAL_EVIDENCE_MAX_TEXT) out.commitSha = row.big_ev_commit_sha;
+    if (typeof row.big_ev_review_verdict === "string" && row.big_ev_review_verdict.length <= TERMINAL_EVIDENCE_MAX_TEXT) out.reviewVerdict = row.big_ev_review_verdict;
+    if (typeof row.big_ev_gate_skipped === "string" && row.big_ev_gate_skipped.length <= TERMINAL_EVIDENCE_MAX_TEXT) out.gateSkipped = row.big_ev_gate_skipped;
+    return out;
+  }
+  function listArchivedTodosPage(userId, profile, { cursor = null, limit = 40 } = {}) {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 40)));
+    const hasCursor = Boolean(
+      cursor && typeof cursor === "object" && Number.isFinite(Number(cursor.updatedAt)) && typeof cursor.id === "string" && cursor.id.length > 0
+    );
+    const selectList = `
+      ${TODO_SCALAR_COLUMNS}, ${TODO_LIGHT_BYTE_EXPRS},
+      CASE WHEN OCTET_LENGTH(evidence_json) <= 16384 THEN evidence_json ELSE '' END AS small_evidence_json,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.testRc') ELSE NULL END AS big_ev_test_rc,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.filesChanged') ELSE NULL END AS big_ev_files_changed,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.commitSha') ELSE NULL END AS big_ev_commit_sha,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.reviewVerdict') ELSE NULL END AS big_ev_review_verdict,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.gateSkipped') ELSE NULL END AS big_ev_gate_skipped
+    `;
+    const rows = hasCursor ? db.prepare(`
+          SELECT ${selectList}
+          FROM todos
+          WHERE user_id = ? AND profile = ? AND phase IN ('done', 'closed')
+            AND (updated_at, id) < (?, ?)
+          ORDER BY updated_at DESC, id DESC
+          LIMIT ?
+        `).all(userId, profile, Number(cursor.updatedAt), String(cursor.id), safeLimit + 1) : db.prepare(`
+          SELECT ${selectList}
+          FROM todos
+          WHERE user_id = ? AND profile = ? AND phase IN ('done', 'closed')
+          ORDER BY updated_at DESC, id DESC
+          LIMIT ?
+        `).all(userId, profile, safeLimit + 1);
+    const hasMore = rows.length > safeLimit;
+    const pageRows = hasMore ? rows.slice(0, safeLimit) : rows;
+    const items = pageRows.map((row) => ({
+      ...mapTodoLight(row),
+      evidence: compactTerminalEvidence(row)
+    }));
+    const last = items.length > 0 ? items[items.length - 1] : null;
+    const nextCursor = hasMore && last ? { updatedAt: last.updatedAt, id: last.id } : null;
+    return { items, nextCursor, hasMore };
+  }
+  function getTodoDetailsByIds(userId, profile, ids = []) {
+    const out = /* @__PURE__ */ new Map();
+    const cleanIds = [...new Set((ids || []).filter(Boolean))];
+    if (!cleanIds.length) return out;
+    for (let i = 0; i < cleanIds.length; i += 400) {
+      const chunk = cleanIds.slice(i, i + 400);
+      const rows = db.prepare(`
+        SELECT id, ${TODO_DETAIL_COLUMNS}
+        FROM todos
+        WHERE user_id = ? AND profile = ? AND id IN (${chunk.map(() => "?").join(",")})
+      `).all(userId, profile, ...chunk);
+      for (const row of rows) {
+        out.set(row.id, {
+          spec: row.spec,
+          plan: row.plan,
+          evidence: { ...defaultEvidence(), ...safeJsonParse(row.evidence_json, {}) },
+          question: { ...defaultQuestion(), ...safeJsonParse(row.question_json, {}) },
+          diffs: clampDiffs(safeJsonParse(row.diffs_json, [])),
+          buildChat: safeJsonParse(row.build_chat_json, []),
+          timeline: safeJsonParse(row.timeline_json, []),
+          fallbackHistory: safeJsonParse(row.fallback_history_json, [])
+        });
+      }
+    }
+    return out;
+  }
+  function getTodoStubSummariesByIds(userId, profile, ids = []) {
+    const out = /* @__PURE__ */ new Map();
+    const cleanIds = [...new Set((ids || []).filter(Boolean))];
+    if (!cleanIds.length) return out;
+    const hasJsonContentExpr = (col) => `CASE WHEN ${col} = '[]' OR ${col} = '{}' OR ${col} = '' THEN 0 WHEN json_valid(${col}) AND json_type(${col}) = 'array' AND json_array_length(${col}) > 0 THEN 1 WHEN json_valid(${col}) AND json_type(${col}) = 'object' AND (SELECT COUNT(*) FROM json_each(${col})) > 0 THEN 1 WHEN json_valid(${col}) AND json_type(${col}) NOT IN ('array', 'object', 'null') AND ${col} != '""' THEN 1 ELSE 0 END`;
+    for (let i = 0; i < cleanIds.length; i += 400) {
+      const chunk = cleanIds.slice(i, i + 400);
+      const rows = db.prepare(`
+        SELECT id,
+          CASE WHEN diffs_json = '[]' OR diffs_json = '' THEN 0
+               WHEN json_valid(diffs_json) AND json_type(diffs_json) = 'array' THEN json_array_length(diffs_json)
+               ELSE 0 END AS diff_count,
+          ${hasJsonContentExpr("build_chat_json")} AS has_build_chat,
+          ${hasJsonContentExpr("timeline_json")} AS has_timeline,
+          ${hasJsonContentExpr("fallback_history_json")} AS has_fallback_history,
+          CASE WHEN question_json = '{}' OR question_json = '' THEN '{}' ELSE question_json END AS question_json,
+          (SELECT json_group_object(
+            je.key,
+            CASE
+              WHEN je.type = 'true' THEN json('true')
+              WHEN je.type = 'false' THEN json('false')
+              WHEN je.type IN ('integer', 'real') THEN je.value
+              WHEN je.type = 'text' AND length(je.value) <= 120 THEN je.value
+              ELSE json('null')
+            END
+          )
+          FROM json_each(CASE WHEN json_valid(evidence_json) AND json_type(evidence_json) = 'object' THEN evidence_json ELSE '{}' END) je) AS stub_evidence_json
+        FROM todos
+        WHERE user_id = ? AND profile = ? AND id IN (${chunk.map(() => "?").join(",")})
+      `).all(userId, profile, ...chunk);
+      for (const row of rows) {
+        const parsedEv = safeJsonParse(row.stub_evidence_json, {});
+        out.set(row.id, {
+          diffCount: Number(row.diff_count || 0),
+          hasBuildChat: Boolean(row.has_build_chat),
+          hasTimeline: Boolean(row.has_timeline),
+          hasFallbackHistory: Boolean(row.has_fallback_history),
+          question: { ...defaultQuestion(), ...safeJsonParse(row.question_json, {}) },
+          evidence: { ...defaultEvidence(), ...parsedEv && typeof parsedEv === "object" ? parsedEv : {} }
+        });
+      }
+    }
+    return out;
   }
   function findTodoBySessionId(sessionId) {
     if (!sessionId) return null;
-    const row = db.prepare("SELECT * FROM todos WHERE build_session_id = ? OR review_session_id = ? LIMIT 1").get(sessionId, sessionId);
+    const row = db.prepare(`SELECT user_id, profile, ${TODO_FULL_COLUMNS} FROM todos WHERE build_session_id = ? OR review_session_id = ? LIMIT 1`).get(sessionId, sessionId);
     if (!row) return null;
     return { userId: row.user_id, profile: row.profile, todo: mapTodo(row) };
   }
   function findTopicBySessionId(sessionId) {
     if (!sessionId) return null;
-    const row = db.prepare("SELECT * FROM topics WHERE chief_session_id = ? LIMIT 1").get(sessionId);
+    const row = db.prepare("SELECT id, user_id, profile FROM topics WHERE chief_session_id = ? LIMIT 1").get(sessionId);
     if (!row) return null;
     return { userId: row.user_id, profile: row.profile, topicId: row.id };
   }
@@ -5935,11 +7306,18 @@ function createDatabase(dataDir, options = {}) {
     return { activeTodos, mergingTodosRows, activeTopics, recentTopics, topicsWithQueue };
   }
   function listQueuedTodos(userId, profile) {
-    return db.prepare(`
-      SELECT * FROM todos
-      WHERE user_id = ? AND profile = ? AND phase = 'queued'
-      ORDER BY updated_at ASC, created_at ASC
-    `).all(userId, profile).map(mapTodo);
+    return listTodosLight(userId, profile, { phase: "queued", orderBy: "queued_asc" });
+  }
+  function getPragmaState() {
+    const read = (name) => Object.values(db.prepare(`PRAGMA ${name}`).get() || {})[0];
+    return {
+      journalMode: String(read("journal_mode") || ""),
+      synchronous: Number(read("synchronous")),
+      cacheSize: Number(read("cache_size")),
+      mmapSize: Number(read("mmap_size")),
+      tempStore: Number(read("temp_store")),
+      autoVacuum: Number(read("auto_vacuum"))
+    };
   }
   function createTodo(userId, profile, input) {
     for (const key of ["agentId", "reviewerId", "topicId"]) assertMaxLength(key, String(input[key] || ""), MAX_AGENT_REF_CHARS);
@@ -6154,9 +7532,15 @@ function createDatabase(dataDir, options = {}) {
     }
   }
   function hasWakeKey(wakeKey) {
+    if (isTopicAdoptKey(wakeKey) && db.prepare("SELECT 1 AS hit FROM topic_adopt_keys WHERE wake_key = ?").get(wakeKey)) return true;
     return Boolean(db.prepare("SELECT 1 AS hit FROM wake_log WHERE wake_key = ?").get(wakeKey));
   }
   function claimWakeKey(wakeKey, todoId, topicId) {
+    if (isTopicAdoptKey(wakeKey)) {
+      if (db.prepare("SELECT 1 AS hit FROM wake_log WHERE wake_key = ?").get(wakeKey)) return false;
+      const res2 = db.prepare("INSERT OR IGNORE INTO topic_adopt_keys (wake_key, topic_id, fired_at) VALUES (?, ?, ?)").run(wakeKey, topicId, nowMs());
+      return Number(res2.changes || 0) > 0;
+    }
     const res = db.prepare("INSERT OR IGNORE INTO wake_log (wake_key, todo_id, topic_id, fired_at) VALUES (?, ?, ?, ?)").run(wakeKey, todoId, topicId, nowMs());
     return Number(res.changes || 0) > 0;
   }
@@ -6491,10 +7875,111 @@ function createDatabase(dataDir, options = {}) {
   function searchWorkspace(userId, profile, input = {}) {
     return searchEngine.search(userId, profile, input);
   }
+  const snapshotFingerprintStmt = db.prepare(`
+    SELECT
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(SUM(revision), 0) || ':' || COALESCE(MAX(rowid), 0)
+       FROM todos WHERE user_id = :u AND profile = :p AND revision >= 0) AS todos_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(MAX(rowid), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || project_id || '|' || title || '|' || is_user_named || '|' || pinned || '|' || archived || '|' ||
+         autopilot || '|' || active_config_id || '|' || chief_session_id || '|' || active_run_id || '|' ||
+         is_running || '|' || last_digest_at || '|' || brief_json || '|' || last_error || '|' ||
+         chief_idle_json || '|' || updated_at, ';'
+       ), '')
+       FROM topics WHERE user_id = :u AND profile = :p) AS topics_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(seq), 0) || ':' || COALESCE(SUM(seq), 0) || ':' || COALESCE(MAX(rowid), 0) || ':' ||
+         COALESCE(SUM(CASE WHEN host_message_id != '' THEN 1 ELSE 0 END), 0)
+       FROM topic_messages WHERE user_id = :u AND profile = :p) AS topic_msgs_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(GROUP_CONCAT(id || '|' || OCTET_LENGTH(send_error), ';'), '')
+       FROM topic_messages WHERE user_id = :u AND profile = :p AND send_error != '') AS topic_msgs_err_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(GROUP_CONCAT(id || '|' || question_todo_id, ';'), '')
+       FROM topic_messages WHERE user_id = :u AND profile = :p AND question_todo_id != '') AS topic_msgs_q_sig,
+      (SELECT COUNT(*)
+       FROM topic_messages WHERE user_id = :u AND profile = :p AND todo_id != '') AS topic_msgs_todo_n,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(created_at), 0) || ':' || COALESCE(MAX(rowid), 0) || ':' ||
+         COALESCE(GROUP_CONCAT(id || '|' || topic_id || '|' || kind || '|' || OCTET_LENGTH(text), ';'), '')
+       FROM topic_queue WHERE user_id = :u AND profile = :p) AS topic_queue_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(GROUP_CONCAT(topic_id || '|' || todo_id, ';'), '')
+       FROM todo_watches WHERE user_id = :u AND profile = :p AND active = 1) AS todo_watches_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || name || '|' || role || '|' || role_label || '|' || engine || '|' || mode || '|' ||
+         provider || '|' || model || '|' || api_mode || '|' || base_url || '|' || custom_model || '|' ||
+         reasoning_effort || '|' || model_configs_json || '|' || auto_fallback || '|' || approval_policy || '|' ||
+         sandbox_mode || '|' || memory_enabled || '|' || max_turns || '|' || read_only || '|' ||
+         OCTET_LENGTH(description) || '|' || substr(description, 1, 64) || '|' ||
+         OCTET_LENGTH(system_prompt) || '|' || substr(system_prompt, 1, 64) || '|' ||
+         OCTET_LENGTH(avatar) || '|' || substr(avatar, 1, 64) || '|' || updated_at, ';'
+       ), '')
+       FROM agents WHERE user_id = :u AND profile = :p) AS agents_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(c.failed_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         c.agent_id || '|' || c.config_id || '|' || c.failed_at || '|' || c.category || '|' || OCTET_LENGTH(c.error_text), ';'
+       ), '')
+       FROM config_cooldowns c JOIN agents a ON a.id = c.agent_id WHERE a.user_id = :u AND a.profile = :p) AS cooldowns_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || name || '|' || display_name || '|' || monogram || '|' || repo_path || '|' || github_repo || '|' ||
+         remote_url || '|' || source_type || '|' || is_private || '|' || default_branch || '|' || test_command || '|' ||
+         accent || '|' || owner_agent_id || '|' || reviewer_agent_id || '|' || auto_dispatch || '|' ||
+         auto_answer_routine || '|' || auto_merge_after_review || '|' || require_human_for_deploy || '|' ||
+         OCTET_LENGTH(description) || '|' || substr(description, 1, 64) || '|' ||
+         OCTET_LENGTH(avatar) || '|' || substr(avatar, 1, 64) || '|' || updated_at, ';'
+       ), '')
+       FROM projects WHERE user_id = :u AND profile = :p) AS projects_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || scope || '|' || scope_id || '|' || category || '|' || pinned || '|' || enabled || '|' ||
+         source || '|' || title || '|' || OCTET_LENGTH(content) || '|' || substr(content, 1, 128) || '|' || updated_at, ';'
+       ), '')
+       FROM memories WHERE user_id = :u AND profile = :p) AS memories_sig,
+      (SELECT COALESCE(
+         max_concurrent_builds || '|' || chief_agent_id || '|' || chief_authority_json || '|' || default_clone_root || '|' ||
+         OCTET_LENGTH(charter) || '|' || substr(charter, 1, 128) || '|' || onboarding_completed || '|' || team_preset || '|' ||
+         (CASE WHEN github_pat != '' THEN 1 ELSE 0 END) || '|' || github_token_user || '|' ||
+         session_isolation_mode || '|' || session_category_name || '|' || chief_strict_orchestration || '|' ||
+         chief_effort_cap || '|' || chief_investigation_limit || '|' || notify_popup || '|' || notify_sound || '|' ||
+         notify_browser || '|' || quota_auto_refresh_min || '|' || build_stall_watchdog || '|' ||
+         build_stall_warn_ms || '|' || build_stall_heal_ms || '|' || build_stall_cooldown_ms || '|' ||
+         chief_gate_stale_ms || '|' || confirm_unreviewed_merge || '|' || updated_at,
+         ''
+       )
+       FROM settings WHERE user_id = :u AND profile = :p) AS settings_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || project_id || '|' || todo_id || '|' || frequency || '|' || hour || '|' || minute || '|' ||
+         weekday || '|' || run_at_iso || '|' || timezone || '|' || agent_id || '|' || note || '|' || enabled || '|' ||
+         next_run_at || '|' || last_run_at || '|' || last_status || '|' || last_message || '|' || updated_at, ';'
+       ), '')
+       FROM schedules WHERE user_id = :u AND profile = :p) AS schedules_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(MAX(last_checked_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || provider_type || '|' || name || '|' || subtitle || '|' || kind || '|' || accent || '|' ||
+         enabled || '|' || pinned || '|' || sort_order || '|' || source_mode || '|' || endpoint || '|' ||
+         (CASE WHEN secret_value != '' THEN 1 ELSE 0 END) || '|' || OCTET_LENGTH(secret_value) || '|' ||
+         last_checked_at || '|' || OCTET_LENGTH(last_snapshot_json) || '|' || updated_at, ';'
+       ), '')
+       FROM quota_providers WHERE user_id = :u AND profile = :p) AS quota_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(fired_at), 0) || ':' || COALESCE(GROUP_CONCAT(wake_key, ';'), '')
+       FROM wake_log
+       WHERE wake_key >= 'topic-adopt:' AND wake_key < 'topic-adopt;'
+         AND topic_id IN (SELECT id FROM topics WHERE user_id = :u AND profile = :p)) AS wake_adopt_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(fired_at), 0) || ':' || COALESCE(GROUP_CONCAT(wake_key, ';'), '')
+       FROM topic_adopt_keys
+       WHERE topic_id IN (SELECT id FROM topics WHERE user_id = :u AND profile = :p)) AS topic_adopt_sig
+  `);
+  function getSnapshotFingerprint(userId, profile) {
+    return snapshotFingerprintStmt.get({ ":u": userId, ":p": profile }) || {};
+  }
+  backfillTopicMessageSeq();
+  function runRetention2(opts = {}) {
+    return runRetention(db, { dbPath, backupDir: join3(dataDir, "backups"), ...opts });
+  }
+  function getRetentionStatus() {
+    return { lastRun: readLastRetentionRun(db), adoptMigration, adoptKeys: Number(db.prepare("SELECT COUNT(*) AS n FROM topic_adopt_keys").get()?.n || 0) };
+  }
   return {
     dbPath,
     close: () => db.close(),
+    runRetention: runRetention2,
+    getRetentionStatus,
+    countHumanChiefMessages: () => countHumanChief(db),
     searchWorkspace,
+    getSnapshotFingerprint,
+    peekSettings,
     getSettings,
     updateSettings,
     getGithubToken,
@@ -6520,11 +8005,16 @@ function createDatabase(dataDir, options = {}) {
     deleteProjectCascade,
     deleteTodoCascade,
     listTopics,
+    listTopicsForSnapshot,
+    listTopicMessagesPage,
     getTopic,
+    getTopicMeta,
     createTopic,
     updateTopic,
     deleteTopic,
     addTopicMessage,
+    bindTopicMessageHostId,
+    backfillTopicMessageSeq,
     hasTopicSendNonce,
     setTopicMessageSendError,
     removeTopicMessage,
@@ -6539,6 +8029,13 @@ function createDatabase(dataDir, options = {}) {
     removeTodoQueueItem,
     listTodosWithQueue,
     listTodos,
+    listTodosLight,
+    listActiveTodosFull,
+    countTerminalTodosByPhase,
+    listArchivedTodosPage,
+    getTodoDetailsByIds,
+    getTodoStubSummariesByIds,
+    getPragmaState,
     listQueuedTodos,
     getTodo,
     findTodoBySessionId,
@@ -6581,8 +8078,8 @@ function createDatabase(dataDir, options = {}) {
 }
 
 // src/server/orchestrator.mjs
-import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync5, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { basename as basename2, extname, join as join6, resolve as resolve3 } from "node:path";
+import { existsSync as existsSync8, mkdirSync as mkdirSync4, readFileSync as readFileSync5, statSync as statSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { basename as basename2, extname, join as join7, resolve as resolve3 } from "node:path";
 import { homedir as homedir5 } from "node:os";
 import { createHash, randomBytes as randomBytes2, randomUUID as randomUUID4 } from "node:crypto";
 
@@ -9583,6 +11080,8 @@ var todoMachine = createMachine({
         ENQUEUE: "queued",
         CONFIRM_PLAN: "building",
         ANSWER_QUESTION: "building",
+        // #134: the answer to a question asked at the merge gate puts the card back there (no build).
+        ANSWER_AT_GATE: "review",
         START_BUILD: "building",
         REQUEST_CHANGES: "building",
         CANCEL: "todo",
@@ -13490,10 +14989,10 @@ var No = (t2, e) => {
 };
 
 // src/server/git-engine.mjs
-import { copyFileSync, existsSync as existsSync3, lstatSync, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync3, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync as existsSync4, lstatSync, mkdirSync as mkdirSync3, readdirSync as readdirSync2, readFileSync as readFileSync3, rmSync, statSync as statSync2, symlinkSync, unlinkSync as unlinkSync2, writeFileSync } from "node:fs";
 import { execFile as execFile2, spawn } from "node:child_process";
 import { promisify as promisify2 } from "node:util";
-import { basename, dirname, join as join3, resolve, posix as posixPath, win32 as winPath } from "node:path";
+import { basename, dirname, join as join4, resolve, posix as posixPath, win32 as winPath } from "node:path";
 import { homedir as homedir2 } from "node:os";
 import { randomUUID as randomUUID3 } from "node:crypto";
 var execFileAsync2 = promisify2(execFile2);
@@ -13526,12 +15025,12 @@ function buildAugmentedEnv(extraEnv = {}, { platform = process.platform, env = p
   }
   return { ...env, [pathKey]: parts.join(delimiter2), ...extraEnv };
 }
-function resolveBinary(name, { platform = process.platform, env = process.env, home, exists = existsSync3 } = {}) {
+function resolveBinary(name, { platform = process.platform, env = process.env, home, exists = existsSync4 } = {}) {
   const exts = platform === "win32" ? [".exe", ".cmd", ""] : [""];
-  const join8 = platform === "win32" ? winPath.join : posixPath.join;
+  const join9 = platform === "win32" ? winPath.join : posixPath.join;
   for (const dir of extraBinDirs({ platform, env, home: home || homedir2() })) {
     for (const ext of exts) {
-      const candidate = join8(dir, name + ext);
+      const candidate = join9(dir, name + ext);
       if (exists(candidate)) return candidate;
     }
   }
@@ -13623,7 +15122,7 @@ async function detectGithubRemote(repoPath) {
 }
 async function inspectRepo(repoPath) {
   const abs = resolve(String(repoPath || "").trim());
-  if (!existsSync3(abs) || !statSync(abs).isDirectory()) {
+  if (!existsSync4(abs) || !statSync2(abs).isDirectory()) {
     throw new Error(`Directory does not exist: ${abs}`);
   }
   const git = No({ baseDir: abs });
@@ -13981,8 +15480,8 @@ async function cloneGithubRepo({ githubRepo, cloneUrl = "", targetPath, branch =
   if (!absTarget) {
     throw new Error("\u8BF7\u63D0\u4F9B\u76EE\u6807\u672C\u5730\u76EE\u5F55\u8DEF\u5F84");
   }
-  if (existsSync3(absTarget)) {
-    const st = statSync(absTarget);
+  if (existsSync4(absTarget)) {
+    const st = statSync2(absTarget);
     if (!st.isDirectory()) {
       throw new Error(`\u76EE\u6807\u8DEF\u5F84\u5DF2\u5B58\u5728\u4E14\u4E0D\u662F\u76EE\u5F55: ${absTarget}`);
     }
@@ -13998,7 +15497,7 @@ async function cloneGithubRepo({ githubRepo, cloneUrl = "", targetPath, branch =
       };
     }
   }
-  mkdirSync2(dirname(absTarget), { recursive: true });
+  mkdirSync3(dirname(absTarget), { recursive: true });
   const cleanPat = String(pat || "").trim();
   const effectiveUrl = rawCloneUrl || parsed.httpsUrl;
   if (cleanPat && !rawCloneUrl.startsWith("file://") && /^https?:\/\/github\.com\//i.test(effectiveUrl)) {
@@ -14078,7 +15577,7 @@ function discoverNestedDependencyDirs(repoPath) {
         visited += 1;
         let entries;
         try {
-          entries = readdirSync(dir.abs, { withFileTypes: true });
+          entries = readdirSync2(dir.abs, { withFileTypes: true });
         } catch {
           continue;
         }
@@ -14092,7 +15591,7 @@ function discoverNestedDependencyDirs(repoPath) {
             found.push(rel);
             continue;
           }
-          if (depth < WORKTREE_BOOTSTRAP_MAX_DEPTH) next.push({ abs: join3(dir.abs, entry.name), rel, depth });
+          if (depth < WORKTREE_BOOTSTRAP_MAX_DEPTH) next.push({ abs: join4(dir.abs, entry.name), rel, depth });
         }
       }
       queue = next;
@@ -14120,12 +15619,12 @@ async function hasTrackedFiles(absRepo, rel) {
   }
 }
 function symlinkManifestPath(worktreePath) {
-  return join3(dirname(resolve(worktreePath)), `.wt-links-${basename(resolve(worktreePath))}.json`);
+  return join4(dirname(resolve(worktreePath)), `.wt-links-${basename(resolve(worktreePath))}.json`);
 }
 function readRecordedSymlinks(worktreePath) {
   const absWt = resolve(worktreePath);
   const manifestPath = symlinkManifestPath(absWt);
-  if (!existsSync3(manifestPath)) return [];
+  if (!existsSync4(manifestPath)) return [];
   try {
     const parsed = JSON.parse(readFileSync3(manifestPath, "utf8"));
     return Array.isArray(parsed) ? parsed : [];
@@ -14139,8 +15638,8 @@ async function ensureGitInfoExcludes(repoPath, relPaths = []) {
     const absRepo = resolve(repoPath);
     const excludeRel = (await runGitRaw(absRepo, ["rev-parse", "--git-path", "info/exclude"])).trim();
     const excludeFile = resolve(absRepo, excludeRel);
-    mkdirSync2(dirname(excludeFile), { recursive: true });
-    const existing = existsSync3(excludeFile) ? readFileSync3(excludeFile, "utf8") : "";
+    mkdirSync3(dirname(excludeFile), { recursive: true });
+    const existing = existsSync4(excludeFile) ? readFileSync3(excludeFile, "utf8") : "";
     const existingLines = new Set(existing.split("\n").map((l2) => l2.trim()));
     const additions = [];
     for (const rel of relPaths) {
@@ -14165,11 +15664,11 @@ async function bootstrapWorktreeDependencies(repoPath, worktreePath) {
   const linked = [];
   const seen = /* @__PURE__ */ new Set();
   const linkOne = (rel) => {
-    const src = join3(absRepo, rel);
-    const dst = join3(absWt, rel);
+    const src = join4(absRepo, rel);
+    const dst = join4(absWt, rel);
     try {
-      mkdirSync2(dirname(dst), { recursive: true });
-      const st = statSync(src);
+      mkdirSync3(dirname(dst), { recursive: true });
+      const st = statSync2(src);
       symlinkSync(src, dst, st.isDirectory() ? "dir" : "file");
       linked.push(rel);
     } catch {
@@ -14177,9 +15676,9 @@ async function bootstrapWorktreeDependencies(repoPath, worktreePath) {
   };
   for (const rel of WORKTREE_BOOTSTRAP_CANDIDATES) {
     seen.add(rel);
-    const src = join3(absRepo, rel);
-    const dst = join3(absWt, rel);
-    if (!existsSync3(src) || existsSync3(dst)) continue;
+    const src = join4(absRepo, rel);
+    const dst = join4(absWt, rel);
+    if (!existsSync4(src) || existsSync4(dst)) continue;
     const isIgnored = await runGitRaw(absRepo, ["check-ignore", "-q", rel]).then(() => true).catch(() => false);
     if (!isIgnored) continue;
     linkOne(rel);
@@ -14188,7 +15687,7 @@ async function bootstrapWorktreeDependencies(repoPath, worktreePath) {
     const pending = discoverNestedDependencyDirs(absRepo).filter((rel) => {
       if (seen.has(rel)) return false;
       seen.add(rel);
-      return existsSync3(dirname(join3(absWt, rel))) && !existsSync3(join3(absWt, rel)) && !isSymlinkPath(join3(absWt, rel));
+      return existsSync4(dirname(join4(absWt, rel))) && !existsSync4(join4(absWt, rel)) && !isSymlinkPath(join4(absWt, rel));
     });
     const ignored = await listIgnoredPaths(absRepo, pending);
     let discovered = 0;
@@ -14223,7 +15722,7 @@ function cleanupBootstrapSymlinks(worktreePath) {
   const absWt = resolve(worktreePath);
   const manifestPath = symlinkManifestPath(absWt);
   let rels = [];
-  if (existsSync3(manifestPath)) {
+  if (existsSync4(manifestPath)) {
     try {
       const parsed = JSON.parse(readFileSync3(manifestPath, "utf8"));
       if (Array.isArray(parsed)) rels = parsed;
@@ -14232,10 +15731,10 @@ function cleanupBootstrapSymlinks(worktreePath) {
   }
   const toCheck = rels.length ? rels : WORKTREE_BOOTSTRAP_CANDIDATES;
   for (const rel of toCheck) {
-    const p2 = join3(absWt, rel);
+    const p2 = join4(absWt, rel);
     try {
       const st = lstatSync(p2);
-      if (st.isSymbolicLink()) unlinkSync(p2);
+      if (st.isSymbolicLink()) unlinkSync2(p2);
     } catch {
     }
   }
@@ -14249,20 +15748,20 @@ async function removeStaleIndexLock(worktreePath) {
     const absWt = resolve(worktreePath);
     const idxRel = (await runGitRaw(absWt, ["rev-parse", "--git-path", "index.lock"])).trim();
     const lockPath = resolve(absWt, idxRel);
-    if (existsSync3(lockPath)) {
-      const ageMs = Date.now() - statSync(lockPath).mtimeMs;
-      if (ageMs > 6e4) unlinkSync(lockPath);
+    if (existsSync4(lockPath)) {
+      const ageMs = Date.now() - statSync2(lockPath).mtimeMs;
+      if (ageMs > 6e4) unlinkSync2(lockPath);
     }
   } catch {
   }
 }
 async function ensureWorktree({ repoPath, worktreesDir, worktreeName, branchName, baseBranch }) {
   const absRepo = resolve(repoPath);
-  mkdirSync2(worktreesDir, { recursive: true });
-  const worktreePath = join3(worktreesDir, worktreeName);
+  mkdirSync3(worktreesDir, { recursive: true });
+  const worktreePath = join4(worktreesDir, worktreeName);
   const git = No({ baseDir: absRepo });
   const baseCommit = (await git.revparse([baseBranch || "HEAD"])).trim();
-  if (existsSync3(worktreePath)) {
+  if (existsSync4(worktreePath)) {
     const wtGit = No({ baseDir: worktreePath });
     const valid = await wtGit.checkIsRepo().catch(() => false);
     if (valid) {
@@ -14296,9 +15795,9 @@ async function writeWorktreeTree(absWt, shadowIndexPath) {
 }
 async function readWorktreeState({ worktreePath }) {
   const absWt = resolve(worktreePath);
-  if (!existsSync3(absWt)) throw new Error(`Worktree path does not exist: ${absWt}`);
+  if (!existsSync4(absWt)) throw new Error(`Worktree path does not exist: ${absWt}`);
   const headSha = (await runGitRaw(absWt, ["rev-parse", "HEAD"])).trim();
-  const shadowIndexPath = join3(absWt, "..", `.shadow-index-${randomUUID3().slice(0, 8)}`);
+  const shadowIndexPath = join4(absWt, "..", `.shadow-index-${randomUUID3().slice(0, 8)}`);
   try {
     return { headSha, treeSha: await writeWorktreeTree(absWt, shadowIndexPath) };
   } finally {
@@ -14308,13 +15807,13 @@ async function readWorktreeState({ worktreePath }) {
 async function captureWorktreeSnapshot({ repoPath, worktreePath, baseCommit, baseBranch, snapshotRefName }) {
   const absRepo = resolve(repoPath);
   const absWt = resolve(worktreePath);
-  if (!existsSync3(absWt)) {
+  if (!existsSync4(absWt)) {
     throw new Error(`Worktree path does not exist: ${absWt}`);
   }
   const headFull = (await runGitRaw(absWt, ["rev-parse", "HEAD"])).trim();
   const gitIndexRel = (await runGitRaw(absWt, ["rev-parse", "--git-path", "index"])).trim();
   const realIndexPath = resolve(absWt, gitIndexRel);
-  const shadowIndexPath = join3(absWt, "..", `.shadow-index-${randomUUID3().slice(0, 8)}`);
+  const shadowIndexPath = join4(absWt, "..", `.shadow-index-${randomUUID3().slice(0, 8)}`);
   let snapshotCommit = headFull;
   let treeSha = "";
   try {
@@ -14478,7 +15977,7 @@ async function mergeWorktreeBranch({ repoPath, worktreePath, branchName, baseBra
   if (!branchTip) refuse(`\u5206\u652F\u4E0D\u5B58\u5728\uFF1A${branchName}`);
   let wtIsDir = false;
   try {
-    wtIsDir = Boolean(absWt) && statSync(absWt).isDirectory();
+    wtIsDir = Boolean(absWt) && statSync2(absWt).isDirectory();
   } catch {
     wtIsDir = false;
   }
@@ -14616,7 +16115,7 @@ async function readDirtyPaths(absWt) {
 async function removeWorktree({ repoPath, worktreePath, branchName, deleteBranch = false }) {
   const absRepo = resolve(repoPath);
   const repoGit = No({ baseDir: absRepo });
-  if (worktreePath && existsSync3(worktreePath)) {
+  if (worktreePath && existsSync4(worktreePath)) {
     cleanupBootstrapSymlinks(worktreePath);
     await repoGit.raw(["worktree", "remove", "--force", worktreePath]).catch(() => {
     });
@@ -14631,7 +16130,7 @@ async function removeWorktree({ repoPath, worktreePath, branchName, deleteBranch
 async function isWorktreeClean(worktreePath) {
   try {
     const absWt = resolve(worktreePath);
-    if (!existsSync3(absWt)) return false;
+    if (!existsSync4(absWt)) return false;
     return (await runGitRaw(absWt, ["status", "--porcelain"])).trim() === "";
   } catch {
     return false;
@@ -14639,7 +16138,7 @@ async function isWorktreeClean(worktreePath) {
 }
 async function readReviewBinding({ repoPath, worktreePath, branchName }) {
   const absWt = worktreePath ? resolve(worktreePath) : "";
-  const hasWorktree = Boolean(absWt && existsSync3(absWt));
+  const hasWorktree = Boolean(absWt && existsSync4(absWt));
   let headSha = "";
   let dirty = [];
   if (hasWorktree) {
@@ -14651,7 +16150,7 @@ async function readReviewBinding({ repoPath, worktreePath, branchName }) {
 }
 async function commitWorktreeChanges({ worktreePath, message }) {
   const absWt = worktreePath ? resolve(worktreePath) : "";
-  if (!absWt || !existsSync3(absWt)) return { committed: false, count: 0, headSha: "" };
+  if (!absWt || !existsSync4(absWt)) return { committed: false, count: 0, headSha: "" };
   const wtGit = No({ baseDir: absWt });
   const status = await wtGit.status();
   if (status.isClean()) return { committed: false, count: 0, headSha: (await runGitRaw(absWt, ["rev-parse", "HEAD"])).trim() };
@@ -14699,7 +16198,7 @@ async function deleteMergedBranch(repoPath, branchName) {
 async function captureRepoFingerprint(repoPath) {
   try {
     const absRepo = resolve(repoPath);
-    if (!existsSync3(absRepo)) return null;
+    if (!existsSync4(absRepo)) return null;
     const [head, status] = await Promise.all([
       runGitRaw(absRepo, ["rev-parse", "HEAD"]).then((s) => s.trim()).catch(() => ""),
       runGitRaw(absRepo, ["status", "--porcelain"]).then((s) => s.trim()).catch(() => "")
@@ -14711,7 +16210,7 @@ async function captureRepoFingerprint(repoPath) {
 }
 async function inspectProjectRepoReadOnly(repoPath, defaultBranch = "main") {
   const absRepo = resolve(repoPath);
-  if (!existsSync3(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
+  if (!existsSync4(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
   const [currentBranch, headSha, statusRaw, logRaw, branchesRaw, unmergedRaw] = await Promise.all([
     runGitRaw(absRepo, ["rev-parse", "--abbrev-ref", "HEAD"]).then((s) => s.trim()).catch(() => ""),
     runGitRaw(absRepo, ["rev-parse", "--short", "HEAD"]).then((s) => s.trim()).catch(() => ""),
@@ -14770,7 +16269,7 @@ async function runGitBuffer(cwd, args) {
 }
 async function listProjectBranches(repoPath, defaultBranch = "main", todos = []) {
   const absRepo = resolve(repoPath);
-  if (!existsSync3(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
+  if (!existsSync4(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
   const currentBranch = await runGitRaw(absRepo, ["rev-parse", "--abbrev-ref", "HEAD"]).then((s) => s.trim()).catch(() => defaultBranch || "main");
   const raw = await runGitRaw(absRepo, [
     "for-each-ref",
@@ -14812,7 +16311,7 @@ async function listProjectBranches(repoPath, defaultBranch = "main", todos = [])
 }
 async function listProjectTree(repoPath, ref = "", subPath = "") {
   const absRepo = resolve(repoPath);
-  if (!existsSync3(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
+  if (!existsSync4(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
   const safeRef = sanitizeGitRef(ref, "HEAD");
   const cleanSub = sanitizeRepoRelativePath(subPath);
   const treeSpec = cleanSub ? `${safeRef}:${cleanSub}` : safeRef;
@@ -14853,7 +16352,7 @@ var IMAGE_EXT_MIME = {
 };
 async function readProjectFile(repoPath, ref = "", filePath = "") {
   const absRepo = resolve(repoPath);
-  if (!existsSync3(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
+  if (!existsSync4(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
   const safeRef = sanitizeGitRef(ref, "HEAD");
   const cleanPath = sanitizeRepoRelativePath(filePath);
   if (!cleanPath) throw new Error("filePath is required");
@@ -14946,7 +16445,7 @@ async function readProjectFile(repoPath, ref = "", filePath = "") {
 }
 async function listProjectCommits(repoPath, ref = "", limit = 30) {
   const absRepo = resolve(repoPath);
-  if (!existsSync3(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
+  if (!existsSync4(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
   const safeRef = sanitizeGitRef(ref, "HEAD");
   const maxN = Math.max(1, Math.min(80, Number(limit) || 30));
   const out = await runGitRaw(absRepo, [
@@ -14970,7 +16469,7 @@ async function listProjectCommits(repoPath, ref = "", limit = 30) {
 }
 async function readProjectCommitDiff(repoPath, sha) {
   const absRepo = resolve(repoPath);
-  if (!existsSync3(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
+  if (!existsSync4(absRepo)) throw new Error(`Repository path does not exist: ${absRepo}`);
   const safeSha = sanitizeGitRef(sha);
   const [headerRaw, numstatRaw, patchRaw] = await Promise.all([
     runGitRaw(absRepo, ["show", "-s", "--pretty=format:%H	%h	%an	%at	%s\n%b", safeSha]).catch(() => ""),
@@ -15009,17 +16508,17 @@ async function readProjectCommitDiff(repoPath, sha) {
 }
 
 // src/server/session-usage.mjs
-import { existsSync as existsSync4 } from "node:fs";
-import { join as join4 } from "node:path";
+import { existsSync as existsSync5 } from "node:fs";
+import { join as join5 } from "node:path";
 import { homedir as homedir3 } from "node:os";
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 function hermesStateDbPath(profile = "default", home = homedir3()) {
   const p2 = String(profile || "default");
   if (p2 !== "default" && /^[A-Za-z0-9._-]+$/.test(p2)) {
-    const scoped = join4(home, ".hermes", "profiles", p2, "state.db");
-    if (existsSync4(scoped)) return scoped;
+    const scoped = join5(home, ".hermes", "profiles", p2, "state.db");
+    if (existsSync5(scoped)) return scoped;
   }
-  return join4(home, ".hermes", "state.db");
+  return join5(home, ".hermes", "state.db");
 }
 var toMs = (v) => {
   const n = Number(v);
@@ -15031,10 +16530,10 @@ function readHermesSessionUsage(sessionIds = [], { profile = "default", dbPath =
   const out = /* @__PURE__ */ new Map();
   if (!ids.length) return out;
   const file = dbPath || hermesStateDbPath(profile);
-  if (!existsSync4(file)) return out;
+  if (!existsSync5(file)) return out;
   let db;
   try {
-    db = new DatabaseSync2(file, { readOnly: true });
+    db = new DatabaseSync3(file, { readOnly: true });
     db.exec("PRAGMA busy_timeout = 2000");
     const cols = new Set(db.prepare("PRAGMA table_info(sessions)").all().map((c3) => c3.name));
     if (!cols.has("id") || !cols.has("input_tokens")) return out;
@@ -15124,6 +16623,548 @@ function sessionUsageToRecords(sessions, usageMap) {
     });
   }
   return records;
+}
+
+// src/server/host-compat.mjs
+import { existsSync as existsSync6 } from "node:fs";
+var SESSION_METHOD_LABEL = Object.freeze({
+  create: "\u521B\u5EFA\u4F1A\u8BDD",
+  run: "\u542F\u52A8\u8FD0\u884C",
+  get: "\u8BFB\u53D6\u4F1A\u8BDD\u8BE6\u60C5",
+  messages: "\u8BFB\u53D6\u4F1A\u8BDD\u6D88\u606F",
+  stop: "\u505C\u6B62\u8FD0\u884C",
+  setModel: "\u5207\u6362\u4F1A\u8BDD\u6A21\u578B",
+  setWorkspace: "\u7ED1\u5B9A\u5DE5\u4F5C\u533A",
+  connect: "\u8BA2\u9605\u5B9E\u65F6\u6D41",
+  archive: "\u5F52\u6863\u4F1A\u8BDD"
+});
+function hasHostMethod(host, pathParts) {
+  let cur = host;
+  for (const part of pathParts || []) {
+    if (cur == null || typeof cur !== "object" && typeof cur !== "function") return false;
+    cur = cur[part];
+  }
+  return typeof cur === "function";
+}
+async function invokeHostSession(host, method, args = [], { required = false, fallback = null } = {}) {
+  const fn2 = host?.sessions?.[method];
+  if (typeof fn2 !== "function") {
+    const label = SESSION_METHOD_LABEL[method] || method;
+    if (required) {
+      const err = new Error(`\u5F53\u524D\u5BBF\u4E3B\u4E0D\u63D0\u4F9B sessions.${method}\uFF0C\u65E0\u6CD5${label}`);
+      err.code = "HOST_CAPABILITY_MISSING";
+      err.capability = `sessions.${method}`;
+      throw err;
+    }
+    return { supported: false, ok: false, value: fallback, error: null };
+  }
+  try {
+    const value = await Promise.resolve().then(() => fn2.apply(host.sessions, args));
+    return { supported: true, ok: true, value, error: null };
+  } catch (error) {
+    if (required) throw error;
+    return { supported: true, ok: false, value: fallback, error };
+  }
+}
+async function safeHostSessionCall(host, method, args = [], fallback = null) {
+  const res = await invokeHostSession(host, method, args, { required: false, fallback });
+  return res.ok ? res.value : fallback;
+}
+function extractHostList(res, keys = ["data"]) {
+  if (Array.isArray(res)) return res;
+  if (!res || typeof res !== "object") return [];
+  for (const key of keys) {
+    if (Array.isArray(res[key])) return res[key];
+  }
+  return [];
+}
+function runHostStartupCheck(ctx, {
+  hookRegistered = false,
+  hookError = "",
+  mcpToolCount: mcpToolCount2 = 0,
+  deferRunEnd = false
+} = {}) {
+  const pluginVersion = String(ctx?.plugin?.version || "");
+  const caps = [
+    { key: "sessions.create", ok: hasHostMethod(ctx?.host, ["sessions", "create"]) },
+    { key: "sessions.run", ok: hasHostMethod(ctx?.host, ["sessions", "run"]) },
+    { key: "sessions.messages", ok: hasHostMethod(ctx?.host, ["sessions", "messages"]) },
+    { key: "sessions.get", ok: hasHostMethod(ctx?.host, ["sessions", "get"]) },
+    { key: "sessions.stop", ok: hasHostMethod(ctx?.host, ["sessions", "stop"]) },
+    { key: "sessions.setModel", ok: hasHostMethod(ctx?.host, ["sessions", "setModel"]) },
+    { key: "sessions.setWorkspace", ok: hasHostMethod(ctx?.host, ["sessions", "setWorkspace"]) },
+    { key: "sessions.connect", ok: hasHostMethod(ctx?.host, ["sessions", "connect"]) },
+    { key: "host.request", ok: hasHostMethod(ctx?.host, ["request"]) },
+    { key: "events.on", ok: typeof ctx?.events?.on === "function" },
+    { key: "scheduler.every", ok: typeof ctx?.scheduler?.every === "function" },
+    { key: "extensions.actions", ok: typeof ctx?.extensions?.actions?.register === "function" },
+    { key: "extensions.tools", ok: typeof ctx?.extensions?.tools?.register === "function" },
+    { key: "extensions.hooks", ok: typeof ctx?.extensions?.hooks?.register === "function" }
+  ];
+  const requiredKeys = /* @__PURE__ */ new Set(["sessions.create", "sessions.run"]);
+  const missingRequired = caps.filter((c3) => requiredKeys.has(c3.key) && !c3.ok).map((c3) => c3.key);
+  const missingOptional = caps.filter((c3) => !requiredKeys.has(c3.key) && !c3.ok).map((c3) => c3.key);
+  const snapshot = {
+    checkedAt: Date.now(),
+    pluginVersion,
+    eventsOn: typeof ctx?.events?.on === "function",
+    schedulerEvery: typeof ctx?.scheduler?.every === "function",
+    actionsRegister: typeof ctx?.extensions?.actions?.register === "function",
+    toolsRegister: typeof ctx?.extensions?.tools?.register === "function",
+    hooksRegister: typeof ctx?.extensions?.hooks?.register === "function",
+    hookRegistered: Boolean(hookRegistered),
+    hookError: String(hookError || "").slice(0, 160),
+    mcpToolCount: Math.max(0, Number(mcpToolCount2) || 0),
+    deferRunEnd: Boolean(deferRunEnd),
+    missingRequired,
+    missingOptional
+  };
+  try {
+    if (missingRequired.length > 0 || missingOptional.length > 0) {
+      const parts = [];
+      if (missingRequired.length) parts.push(`\u7F3A\u5931\u5FC5\u9700\u80FD\u529B: ${missingRequired.join(", ")}`);
+      if (missingOptional.length) parts.push(`\u964D\u7EA7\u80FD\u529B: ${missingOptional.join(", ")}`);
+      ctx?.log?.warn?.(`[host-compat] \u542F\u52A8\u81EA\u68C0\uFF1A${parts.join("\uFF1B")}`, {
+        pluginVersion,
+        missingRequired,
+        missingOptional
+      });
+    } else {
+      ctx?.log?.info?.(`[host-compat] \u542F\u52A8\u81EA\u68C0\u901A\u8FC7 (v${pluginVersion || "?"}, tools=${snapshot.mcpToolCount})`);
+    }
+  } catch {
+  }
+  return snapshot;
+}
+function makeItem(id, name, category, status, note) {
+  return { id, name, category, status, note };
+}
+function buildHostCapabilitiesReport(run, {
+  startupCheck = null,
+  chiefEngine = "hermes",
+  liveEngines = [],
+  pluginVersion = "",
+  mcpToolCount: mcpToolCount2 = void 0,
+  sqliteBuiltin = true,
+  githubCli = null
+} = {}) {
+  const host = run?.host || null;
+  const profile = String(run?.identity?.profile || "");
+  const engine = String(chiefEngine || "hermes").trim() || "hermes";
+  const sc = startupCheck || {};
+  const ver = String(pluginVersion || sc.pluginVersion || "");
+  const hasCreate = hasHostMethod(host, ["sessions", "create"]);
+  const hasRun = hasHostMethod(host, ["sessions", "run"]);
+  const hasGet = hasHostMethod(host, ["sessions", "get"]);
+  const hasMessages = hasHostMethod(host, ["sessions", "messages"]);
+  const hasStop = hasHostMethod(host, ["sessions", "stop"]);
+  const hasSetModel = hasHostMethod(host, ["sessions", "setModel"]);
+  const hasSetWorkspace = hasHostMethod(host, ["sessions", "setWorkspace"]);
+  const hasConnect = hasHostMethod(host, ["sessions", "connect"]);
+  const hasArchive = hasHostMethod(host, ["sessions", "archive"]);
+  const hasRequest = hasHostMethod(host, ["request"]);
+  const hasModelsList = hasHostMethod(host, ["models", "list"]);
+  const hasModelsRespond = hasHostMethod(host, ["models", "respond"]);
+  const hasAgentsList = hasHostMethod(host, ["agents", "list"]);
+  const hasAgentsModels = hasHostMethod(host, ["agents", "models"]);
+  const hasEvents = sc.eventsOn !== void 0 ? Boolean(sc.eventsOn) : true;
+  const hasScheduler = sc.schedulerEvery !== void 0 ? Boolean(sc.schedulerEvery) && Boolean(sc.actionsRegister) : true;
+  const hookRegistered = Boolean(sc.hookRegistered);
+  const rawTools = mcpToolCount2 !== void 0 ? mcpToolCount2 : sc.mcpToolCount;
+  const toolsCount = Math.max(0, Number(rawTools) || 0);
+  const isEkkoAgent = engine === "ekko-agent";
+  const isHermes = engine === "hermes";
+  const items = [];
+  if (hasCreate && hasRun) {
+    items.push(makeItem("sessions_lifecycle", "\u4F1A\u8BDD\u521B\u5EFA\u4E0E\u8FD0\u884C", "core", "available", "\u53EF\u6B63\u5E38\u521B\u5EFA\u5E76\u542F\u52A8\u4F1A\u8BDD"));
+  } else {
+    items.push(makeItem("sessions_lifecycle", "\u4F1A\u8BDD\u521B\u5EFA\u4E0E\u8FD0\u884C", "core", "unavailable", "\u5BBF\u4E3B\u7F3A\u5C11\u4F1A\u8BDD\u521B\u5EFA\u6216\u8FD0\u884C\u63A5\u53E3"));
+  }
+  if (hasGet && hasMessages) {
+    items.push(makeItem("sessions_read", "\u4F1A\u8BDD\u8BB0\u5F55\u8BFB\u53D6", "core", "available", "\u8BE6\u60C5\u4E0E\u5206\u9875\u6D88\u606F\u63A5\u53E3\u9F50\u5907"));
+  } else if (hasGet || hasMessages) {
+    items.push(makeItem("sessions_read", "\u4F1A\u8BDD\u8BB0\u5F55\u8BFB\u53D6", "core", "degraded", hasMessages ? "\u7F3A\u5C11\u8BE6\u60C5\u63A5\u53E3\uFF0C\u4EC5\u8BFB\u6D88\u606F" : "\u7F3A\u5C11\u5206\u9875\u6D88\u606F\uFF0C\u9000\u56DE\u8BE6\u60C5"));
+  } else {
+    items.push(makeItem("sessions_read", "\u4F1A\u8BDD\u8BB0\u5F55\u8BFB\u53D6", "core", "unavailable", "\u5BBF\u4E3B\u4E0D\u63D0\u4F9B\u4F1A\u8BDD\u8BB0\u5F55\u8BFB\u53D6"));
+  }
+  if (hasStop && hasSetModel && hasSetWorkspace) {
+    items.push(makeItem("sessions_control", "\u505C\u6B62\u4E0E\u6A21\u578B\u5DE5\u4F5C\u533A\u914D\u7F6E", "core", "available", "\u652F\u6301\u505C\u6B62\u3001\u5207\u6A21\u578B\u4E0E\u7ED1\u5DE5\u4F5C\u533A"));
+  } else if (hasStop || hasSetModel || hasSetWorkspace) {
+    const missing = [];
+    if (!hasStop) missing.push("\u505C\u6B62");
+    if (!hasSetModel) missing.push("\u5207\u6A21\u578B");
+    if (!hasSetWorkspace) missing.push("\u5DE5\u4F5C\u533A");
+    items.push(makeItem("sessions_control", "\u505C\u6B62\u4E0E\u6A21\u578B\u5DE5\u4F5C\u533A\u914D\u7F6E", "core", "degraded", `\u7F3A\u5C11${missing.join("\u3001")}\u63A5\u53E3`));
+  } else {
+    items.push(makeItem("sessions_control", "\u505C\u6B62\u4E0E\u6A21\u578B\u5DE5\u4F5C\u533A\u914D\u7F6E", "core", "unavailable", "\u5BBF\u4E3B\u4E0D\u63D0\u4F9B\u4F1A\u8BDD\u63A7\u5236\u63A5\u53E3"));
+  }
+  if (hasConnect) {
+    if (isHermes || isEkkoAgent) {
+      items.push(makeItem("sessions_stream", "\u5B9E\u65F6\u6D41\u4E0E\u659C\u6760\u547D\u4EE4", "host", "available", "\u652F\u6301\u5B9E\u65F6\u6D41"));
+    } else {
+      items.push(makeItem("sessions_stream", "\u5B9E\u65F6\u6D41\u4E0E\u659C\u6760\u547D\u4EE4", "engine", "degraded", "\u652F\u6301\u5B9E\u65F6\u6D41\uFF0C\u659C\u6760\u547D\u4EE4\u4E0D\u53EF\u7528"));
+    }
+  } else {
+    items.push(makeItem("sessions_stream", "\u5B9E\u65F6\u6D41\u4E0E\u659C\u6760\u547D\u4EE4", "host", "degraded", "\u65E0\u5B9E\u65F6\u6D41\uFF0C\u9000\u56DE\u8F6E\u8BE2\u540C\u6B65"));
+  }
+  if (hookRegistered && isEkkoAgent) {
+    items.push(makeItem("hooks_tool_before", "\u4E8B\u524D\u94A9\u5B50\u62E6\u622A", "engine", "available", "Ekko Agent \u4E0B\u53EF\u4E8B\u524D\u62E6\u622A\u8D8A\u754C"));
+  } else if (hookRegistered && !isEkkoAgent) {
+    items.push(makeItem("hooks_tool_before", "\u4E8B\u524D\u94A9\u5B50\u62E6\u622A", "engine", "degraded", "\u5F53\u524D\u5F15\u64CE\u4E0D\u89E6\u53D1\u94A9\u5B50\uFF0C\u4E8B\u540E\u63D0\u9192"));
+  } else {
+    items.push(makeItem("hooks_tool_before", "\u4E8B\u524D\u94A9\u5B50\u62E6\u622A", "engine", "degraded", "\u5BBF\u4E3B\u672A\u5F00\u653E\u94A9\u5B50\uFF0C\u4EC5\u4E8B\u540E\u63D0\u9192"));
+  }
+  if (hasRequest) {
+    items.push(makeItem("host_request", "\u5BBF\u4E3B\u901A\u7528\u63A5\u53E3", "host", "available", "\u4E0A\u4E0B\u6587\u3001\u914D\u7F6E\u4E0E\u8BB0\u5FC6\u53EF\u8BFB"));
+  } else {
+    items.push(makeItem("host_request", "\u5BBF\u4E3B\u901A\u7528\u63A5\u53E3", "host", "degraded", "\u7F3A\u901A\u7528\u63A5\u53E3\uFF0C\u90E8\u5206\u8BBE\u7F6E\u7528\u9ED8\u8BA4\u503C"));
+  }
+  if (hasRequest && hasArchive) {
+    items.push(makeItem("session_isolation", "\u4F1A\u8BDD\u5206\u7C7B\u9694\u79BB", "host", "available", "\u652F\u6301\u72EC\u7ACB\u5206\u7C7B\u4E0E\u4E3B\u5217\u8868\u9690\u85CF"));
+  } else if (hasRequest || hasArchive) {
+    items.push(makeItem("session_isolation", "\u4F1A\u8BDD\u5206\u7C7B\u9694\u79BB", "host", "degraded", hasRequest ? "\u652F\u6301\u5206\u7C7B\uFF0C\u9690\u85CF\u5F52\u6863\u4E0D\u53EF\u7528" : "\u652F\u6301\u9690\u85CF\uFF0C\u72EC\u7ACB\u5206\u7C7B\u4E0D\u53EF\u7528"));
+  } else {
+    items.push(makeItem("session_isolation", "\u4F1A\u8BDD\u5206\u7C7B\u9694\u79BB", "host", "unavailable", "\u5BBF\u4E3B\u4E0D\u652F\u6301\u5206\u7C7B\u4E0E\u5F52\u6863\u63A5\u53E3"));
+  }
+  if (hasModelsList && hasAgentsList && hasAgentsModels) {
+    items.push(makeItem("model_catalog", "\u6A21\u578B\u4E0E\u5F15\u64CE\u76EE\u5F55", "host", "available", hasModelsRespond ? "\u76EE\u5F55\u4E0E\u81EA\u52A8\u8D77\u540D\u63A5\u53E3\u9F50\u5907" : "\u76EE\u5F55\u53EF\u7528\uFF0C\u6807\u9898\u6539\u672C\u5730\u622A\u53D6"));
+  } else if (hasRequest || hasModelsList || hasAgentsList || hasAgentsModels) {
+    items.push(makeItem("model_catalog", "\u6A21\u578B\u4E0E\u5F15\u64CE\u76EE\u5F55", "host", "degraded", "\u90E8\u5206\u76EE\u5F55\u63A5\u53E3\u7F3A\u5931\uFF0C\u6309\u53EF\u7528\u9879\u8BFB"));
+  } else {
+    items.push(makeItem("model_catalog", "\u6A21\u578B\u4E0E\u5F15\u64CE\u76EE\u5F55", "host", "unavailable", "\u5BBF\u4E3B\u672A\u63D0\u4F9B\u6A21\u578B\u4E0E\u5F15\u64CE\u76EE\u5F55"));
+  }
+  if (hasEvents && hasScheduler) {
+    items.push(makeItem("events_scheduler", "\u4E8B\u4EF6\u603B\u7EBF\u4E0E\u540E\u53F0\u8C03\u5EA6", "core", "available", "\u4E8B\u4EF6\u6536\u53E3\u4E0E\u5B9A\u65F6\u5DE1\u68C0\u5747\u5DF2\u542F\u7528"));
+  } else if (hasEvents || hasScheduler) {
+    items.push(makeItem("events_scheduler", "\u4E8B\u4EF6\u603B\u7EBF\u4E0E\u540E\u53F0\u8C03\u5EA6", "core", "degraded", hasEvents ? "\u65E0\u540E\u53F0\u8C03\u5EA6\uFF0C\u4EC5\u9760\u4E8B\u4EF6\u6536\u53E3" : "\u65E0\u5B9E\u65F6\u4E8B\u4EF6\uFF0C\u4EC5\u9760\u8F6E\u8BE2\u5DE1\u68C0"));
+  } else {
+    items.push(makeItem("events_scheduler", "\u4E8B\u4EF6\u603B\u7EBF\u4E0E\u540E\u53F0\u8C03\u5EA6", "core", "unavailable", "\u7F3A\u5C11\u4E8B\u4EF6\u4E0E\u8C03\u5EA6\uFF0C\u65E0\u6CD5\u81EA\u52A8\u6536\u53E3"));
+  }
+  if (toolsCount > 0) {
+    items.push(makeItem("mcp_bridge", "MCP \u5DE5\u5177\u6865", "core", "available", `\u5DF2\u5411\u5BBF\u4E3B\u6CE8\u518C ${toolsCount} \u4E2A\u5DE5\u5177`));
+  } else if (sc.toolsRegister === false) {
+    items.push(makeItem("mcp_bridge", "MCP \u5DE5\u5177\u6865", "core", "unavailable", "\u5BBF\u4E3B\u672A\u5F00\u653E\u5DE5\u5177\u6CE8\u518C\u901A\u9053"));
+  } else {
+    items.push(makeItem("mcp_bridge", "MCP \u5DE5\u5177\u6865", "core", "degraded", "\u672A\u68C0\u6D4B\u5230\u5DF2\u6CE8\u518C\u5DE5\u5177"));
+  }
+  if (profile) {
+    items.push(makeItem("profile_scope", "Profile \u6570\u636E\u9694\u79BB", "core", "available", `\u5DF2\u7ED1\u5B9A Profile\uFF1A${profile.slice(0, 14)}`));
+  } else {
+    items.push(makeItem("profile_scope", "Profile \u6570\u636E\u9694\u79BB", "core", "degraded", "\u672A\u62FF\u5230 Profile\uFF0C\u6309\u9ED8\u8BA4\u9694\u79BB"));
+  }
+  const stateDbExists = existsSync6(hermesStateDbPath(profile || "default"));
+  if (isHermes && stateDbExists) {
+    items.push(makeItem("token_ledger", "Token \u8D26\u672C\u7EDF\u8BA1", "engine", "available", "\u53EF\u8BFB Hermes \u672C\u5730\u4F1A\u8BDD\u8D26\u672C"));
+  } else if (isHermes) {
+    items.push(makeItem("token_ledger", "Token \u8D26\u672C\u7EDF\u8BA1", "engine", "degraded", "\u672A\u627E\u5230\u72B6\u6001\u5E93\uFF0C\u4EC5\u8BA1\u63D2\u4EF6\u8BB0\u5F55"));
+  } else {
+    items.push(makeItem("token_ledger", "Token \u8D26\u672C\u7EDF\u8BA1", "engine", "degraded", "\u975E Hermes \u5F15\u64CE\u4EC5\u8BA1\u63D2\u4EF6\u8BB0\u5F55"));
+  }
+  if (sqliteBuiltin) {
+    items.push(makeItem("local_storage", "\u672C\u5730\u6570\u636E\u5E93\u4E0E\u641C\u7D22", "local", "available", "\u5185\u7F6E SQLite WAL \u6B63\u5E38"));
+  } else {
+    items.push(makeItem("local_storage", "\u672C\u5730\u6570\u636E\u5E93\u4E0E\u641C\u7D22", "local", "unavailable", "\u5185\u7F6E SQLite \u4E0D\u53EF\u7528"));
+  }
+  if (githubCli?.authenticated) {
+    items.push(makeItem("git_github", "GitHub \u96C6\u6210", "local", "available", `\u5DF2\u8FDE\u63A5 @${String(githubCli.username || "").slice(0, 16)}`));
+  } else if (githubCli?.ghAvailable) {
+    items.push(makeItem("git_github", "GitHub \u96C6\u6210", "local", "degraded", "\u5DF2\u88C5 gh\uFF0C\u5C1A\u672A\u767B\u5F55\u8D26\u53F7"));
+  } else {
+    items.push(makeItem("git_github", "GitHub \u96C6\u6210", "local", "degraded", "\u672A\u88C5 gh\uFF0C\u53EF\u7528\u4EE4\u724C\u6216\u672C\u5730\u4ED3\u5E93"));
+  }
+  const engineNotes = [
+    {
+      id: "engine_hook",
+      label: "\u4E8B\u524D\u94A9\u5B50\u62E6\u622A",
+      status: isEkkoAgent && hookRegistered ? "available" : "degraded",
+      note: isEkkoAgent && hookRegistered ? "\u5F53\u524D\u5F15\u64CE\u652F\u6301\u4E8B\u524D\u62E6\u622A\u8D8A\u754C" : isHermes ? "Hermes \u4E0D\u89E6\u53D1\u94A9\u5B50\uFF0C\u6539\u4E8B\u540E\u63D0\u9192" : "\u5916\u90E8\u5F15\u64CE\u4E0D\u89E6\u53D1\u94A9\u5B50\uFF0C\u6539\u4E8B\u540E\u63D0\u9192"
+    },
+    {
+      id: "engine_slash",
+      label: "\u5BF9\u8BDD\u659C\u6760\u547D\u4EE4",
+      status: hasConnect && (isHermes || isEkkoAgent) ? "available" : "degraded",
+      note: !hasConnect ? "\u65E0\u5B9E\u65F6\u6D41\uFF0C\u659C\u6760\u547D\u4EE4\u4E0D\u53EF\u7528" : isHermes || isEkkoAgent ? "\u6309\u4F1A\u8BDD\u901A\u9053\u652F\u6301\u659C\u6760\u547D\u4EE4" : "\u5916\u90E8\u5F15\u64CE\u4F1A\u8BDD\u4E0D\u89E3\u6790\u659C\u6760\u547D\u4EE4"
+    },
+    {
+      id: "engine_usage",
+      label: "\u4F1A\u8BDD\u7528\u91CF\u6C47\u603B",
+      status: isHermes && stateDbExists ? "available" : "degraded",
+      note: isHermes && stateDbExists ? "\u81EA\u52A8\u6C47\u603B Hermes \u4F1A\u8BDD Token" : "\u4EC5\u7EDF\u8BA1\u63D2\u4EF6\u81EA\u8EAB\u8BB0\u5F55\u7684\u7528\u91CF"
+    }
+  ];
+  const summary = {
+    available: items.filter((i) => i.status === "available").length,
+    degraded: items.filter((i) => i.status === "degraded").length,
+    unavailable: items.filter((i) => i.status === "unavailable").length,
+    total: items.length
+  };
+  const installedEngineCount = Array.isArray(liveEngines) ? liveEngines.filter((e) => e && e.installed).length : 0;
+  return {
+    checkedAt: Date.now(),
+    pluginVersion: ver,
+    profile: profile || "default",
+    chiefEngine: engine,
+    installedEngineCount,
+    summary,
+    engineNotes,
+    items
+  };
+}
+
+// src/server/session-trace.mjs
+var TRACE_INITIAL_PAGE_ROWS = 60;
+var TRACE_MAX_PAGE_REQUESTS = 24;
+var TRACE_MAX_OMITTED_OVERSIZED = 8;
+var TRACE_RPC_BUDGET_BYTES = 15e5;
+var TRACE_MAX_SESSIONS = 1e3;
+var NOT_FOUND_RE = /\b404\b|(?:session|conversation)\s+not\s+found/i;
+var SIZE_LIMIT_RE = /2[_,]?000[_,]?000|size\s+limit|too\s+large|exceeds?.*(?:limit|bytes?|size)|payload.*large|max.*bytes?|body.*limit|response.*large/i;
+function isHostNotFoundError(err) {
+  if (!err) return false;
+  const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status ?? 0);
+  if (status === 404) return true;
+  return NOT_FOUND_RE.test(String(err?.message || err));
+}
+function isHostSizeLimitError(err) {
+  if (!err) return false;
+  const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status ?? 0);
+  if (status === 413) return true;
+  const msg = String(err?.message || err);
+  if (SIZE_LIMIT_RE.test(msg)) return true;
+  if (!status && /limit|bytes?|size/i.test(msg) && !/timeout|abort|network|connect/i.test(msg)) return true;
+  return false;
+}
+function mergeSessionMeta(primary, secondary) {
+  const out = {};
+  for (const src of [secondary, primary]) {
+    if (!src || typeof src !== "object") continue;
+    for (const [k2, v] of Object.entries(src)) {
+      if (k2 === "messages") continue;
+      if (v === void 0 || v === null || v === "") continue;
+      if (typeof v === "number" && v === 0 && out[k2]) continue;
+      out[k2] = v;
+    }
+  }
+  return out;
+}
+async function fetchHostSessionTracePages(hostSessions, sessionId, {
+  limit = 400,
+  initialPageSize = TRACE_INITIAL_PAGE_ROWS,
+  maxRequests = TRACE_MAX_PAGE_REQUESTS,
+  maxOmittedOversized = TRACE_MAX_OMITTED_OVERSIZED
+} = {}) {
+  const target = Math.max(20, Math.min(1e3, Number(limit) || 400));
+  const startPage = Math.max(1, Math.min(target, Number(initialPageSize) || TRACE_INITIAL_PAGE_ROWS));
+  let pageSize = startPage;
+  let offset = 0;
+  let collected = 0;
+  let requests = 0;
+  let total = 0;
+  let omittedOversizedCount = 0;
+  let sessionMeta = null;
+  let gotAnySuccess = false;
+  let sawNotFound = false;
+  let lastError = "";
+  const pages = [];
+  const hasMessages = typeof hostSessions?.messages === "function";
+  const hasGet = typeof hostSessions?.get === "function";
+  if (!hasMessages && !hasGet) {
+    return {
+      hostStatus: "unsupported",
+      sessionMeta: {},
+      messages: [],
+      total: 0,
+      omittedOversizedCount: 0,
+      requests: 0,
+      errorMessage: "\u5F53\u524D\u5BBF\u4E3B\u4E0D\u63D0\u4F9B\u4F1A\u8BDD\u8BB0\u5F55\u8BFB\u53D6\u63A5\u53E3"
+    };
+  }
+  if (hasMessages) {
+    while (collected < target && requests < maxRequests) {
+      const reqLimit = Math.max(1, Math.min(pageSize, target - collected));
+      const query = offset > 0 ? { limit: reqLimit, offset } : { limit: reqLimit };
+      requests += 1;
+      let res;
+      try {
+        res = await hostSessions.messages(sessionId, query);
+      } catch (err) {
+        lastError = String(err?.message || err || "");
+        if (isHostNotFoundError(err)) {
+          sawNotFound = true;
+          break;
+        }
+        if (isHostSizeLimitError(err)) {
+          if (reqLimit > 1) {
+            pageSize = Math.max(1, Math.floor(reqLimit / 2));
+            continue;
+          }
+          omittedOversizedCount += 1;
+          offset += 1;
+          pageSize = Math.min(startPage, 16);
+          if (omittedOversizedCount >= maxOmittedOversized) break;
+          if (total > 0 && offset >= total) break;
+          continue;
+        }
+        break;
+      }
+      if (res == null) {
+        if (!gotAnySuccess) sawNotFound = true;
+        break;
+      }
+      gotAnySuccess = true;
+      if (res?.session && typeof res.session === "object") {
+        sessionMeta = mergeSessionMeta(res.session, sessionMeta);
+      }
+      const page = extractHostList(res, ["messages", "items", "data"]);
+      const reportedTotal = Number(res?.total || res?.session?.message_count || 0);
+      if (reportedTotal > total) total = reportedTotal;
+      if (page.length > 0) {
+        pages.unshift(page);
+        collected += page.length;
+        offset += page.length;
+      }
+      if (!page.length || res?.hasMore !== true) break;
+      pageSize = Math.min(startPage, Math.max(reqLimit * 2, 10));
+    }
+  }
+  let detailMeta = null;
+  let detailMessages = [];
+  let detailSucceeded = false;
+  const needDetail = !sawNotFound && (!gotAnySuccess || (!sessionMeta?.model || !sessionMeta?.provider) && (total <= 120 || collected <= 120));
+  if (needDetail && typeof hostSessions?.get === "function") {
+    try {
+      const detail = await hostSessions.get(sessionId);
+      if (detail && typeof detail === "object") {
+        detailSucceeded = true;
+        const inner = detail.session && typeof detail.session === "object" ? detail.session : detail;
+        detailMeta = inner;
+        if (Array.isArray(detail.messages)) detailMessages = detail.messages;
+        else if (Array.isArray(inner.messages)) detailMessages = inner.messages;
+      } else if (!gotAnySuccess) {
+        sawNotFound = true;
+      }
+    } catch (err) {
+      lastError = lastError || String(err?.message || err || "");
+      if (!gotAnySuccess && isHostNotFoundError(err)) sawNotFound = true;
+    }
+  }
+  const rawList = pages.length ? pages.flat() : detailMessages;
+  const seenIds = /* @__PURE__ */ new Set();
+  const messages = [];
+  for (const m3 of rawList) {
+    if (!m3 || typeof m3 !== "object") continue;
+    if (m3.id !== void 0 && m3.id !== null && m3.id !== "") {
+      const key = String(m3.id);
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+    }
+    messages.push(m3);
+  }
+  const mergedMeta = mergeSessionMeta(detailMeta, sessionMeta);
+  let hostStatus = "ok";
+  if (!gotAnySuccess && !detailSucceeded) {
+    if (sawNotFound) hostStatus = "not_found";
+    else if (omittedOversizedCount > 0) hostStatus = "ok";
+    else hostStatus = "error";
+  }
+  return {
+    hostStatus,
+    sessionMeta: mergedMeta,
+    messages,
+    total: Math.max(total, Number(mergedMeta.message_count || 0), messages.length),
+    omittedOversizedCount,
+    requests,
+    errorMessage: hostStatus === "ok" ? "" : lastError
+  };
+}
+function pickFallbackTraceSession(sessions, owned, currentTopicChiefSessionId = "") {
+  if (!Array.isArray(sessions) || !owned) return "";
+  const others = sessions.filter((s) => s && s.sessionId && s.sessionId !== owned.sessionId);
+  if (!others.length) return "";
+  if (currentTopicChiefSessionId && currentTopicChiefSessionId !== owned.sessionId) {
+    if (others.some((s) => s.sessionId === currentTopicChiefSessionId)) return currentTopicChiefSessionId;
+  }
+  if (owned.topicId) {
+    const sameTopic = others.find((s) => s.topicId === owned.topicId);
+    if (sameTopic) return sameTopic.sessionId;
+  }
+  if (owned.projectId) {
+    const sameProjectChief = others.find((s) => s.projectId === owned.projectId && s.kind === "chief");
+    if (sameProjectChief) return sameProjectChief.sessionId;
+    const sameProject = others.find((s) => s.projectId === owned.projectId);
+    if (sameProject) return sameProject.sessionId;
+  }
+  const sameKind = others.find((s) => s.kind === owned.kind);
+  if (sameKind) return sameKind.sessionId;
+  return others[0].sessionId;
+}
+function aggregateMessageRunUsage(messages) {
+  const byRun = /* @__PURE__ */ new Map();
+  for (const m3 of messages || []) {
+    const u3 = m3?.run_usage;
+    if (!u3 || typeof u3 !== "object") continue;
+    const key = String(u3.runId || u3.run_id || m3.run_marker || m3.id || "");
+    if (!key) continue;
+    const prev = byRun.get(key);
+    const inTok = Number(u3.inputTokens ?? u3.input_tokens ?? 0) || 0;
+    const outTok = Number(u3.outputTokens ?? u3.output_tokens ?? 0) || 0;
+    const cacheTok = Number(u3.cacheReadTokens ?? u3.cache_read_tokens ?? 0) || 0;
+    const cost = Number(u3.costUsd ?? u3.cost_usd ?? 0) || 0;
+    if (!prev || inTok + outTok >= prev.inTok + prev.outTok) {
+      byRun.set(key, { inTok, outTok, cacheTok, cost });
+    }
+  }
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let costUsd = 0;
+  for (const v of byRun.values()) {
+    inputTokens += v.inTok;
+    outputTokens += v.outTok;
+    cacheReadTokens += v.cacheTok;
+    costUsd += v.cost;
+  }
+  return { inputTokens, outputTokens, cacheReadTokens, costUsd };
+}
+function shrinkClip(clip, maxChars) {
+  if (!clip || typeof clip !== "object" || typeof clip.text !== "string") return clip;
+  if (clip.text.length <= maxChars) return clip;
+  return { text: clip.text.slice(0, maxChars), truncated: true, length: Number(clip.length || clip.text.length) };
+}
+function fitSessionTraceBudget(payload, maxBytes = TRACE_RPC_BUDGET_BYTES) {
+  const measure = (obj) => Buffer.byteLength(JSON.stringify(obj), "utf8");
+  if (measure(payload) <= maxBytes) return payload;
+  const trace = payload?.trace;
+  if (!trace || !Array.isArray(trace.steps) || !trace.steps.length) return payload;
+  const keepFull = 40;
+  const steps = trace.steps.map((st, idx) => {
+    if (idx >= trace.steps.length - keepFull) return st;
+    const next = { ...st };
+    if (next.text) next.text = shrinkClip(next.text, 1500);
+    if (next.args) next.args = shrinkClip(next.args, 1e3);
+    if (next.result) next.result = shrinkClip(next.result, 1500);
+    return next;
+  });
+  let candidate = { ...payload, trace: { ...trace, steps, truncated: true } };
+  if (measure(candidate) <= maxBytes) return candidate;
+  const tightSteps = steps.map((st) => {
+    const next = { ...st };
+    if (next.text) next.text = shrinkClip(next.text, 2e3);
+    if (next.args) next.args = shrinkClip(next.args, 1e3);
+    if (next.result) next.result = shrinkClip(next.result, 1500);
+    return next;
+  });
+  candidate = { ...payload, trace: { ...trace, steps: tightSteps, truncated: true } };
+  if (measure(candidate) <= maxBytes) return candidate;
+  let lo2 = 0;
+  let hi = tightSteps.length - 1;
+  while (lo2 < hi) {
+    const mid = Math.floor((lo2 + hi) / 2);
+    const testPayload = { ...payload, trace: { ...trace, steps: tightSteps.slice(mid), truncated: true } };
+    if (measure(testPayload) <= maxBytes) hi = mid;
+    else lo2 = mid + 1;
+  }
+  return { ...payload, trace: { ...trace, steps: tightSteps.slice(lo2), truncated: true } };
 }
 
 // src/server/team-presets.mjs
@@ -15257,9 +17298,9 @@ function getTeamPreset(id) {
 
 // src/server/gate-runner.mjs
 import { execFile as execFile3, spawn as spawn2 } from "node:child_process";
-import { existsSync as existsSync5, lstatSync as lstatSync2, mkdtempSync, readdirSync as readdirSync2, readFileSync as readFileSync4, realpathSync, rmSync as rmSync2, symlinkSync as symlinkSync2 } from "node:fs";
+import { existsSync as existsSync7, lstatSync as lstatSync2, mkdtempSync, readdirSync as readdirSync3, readFileSync as readFileSync4, realpathSync, rmSync as rmSync2, symlinkSync as symlinkSync2 } from "node:fs";
 import { homedir as homedir4, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join as join5, resolve as resolve2 } from "node:path";
+import { delimiter, isAbsolute, join as join6, resolve as resolve2 } from "node:path";
 var MAX_CAPTURE_BYTES = 24 * 1024;
 var MAX_TEST_FAILURES = 8;
 var MAX_TRACKED_FAILURES = 1e3;
@@ -15286,7 +17327,7 @@ function killTree(child, signal) {
   }
 }
 function readNodeDeclaration(cwd) {
-  const file = join5(String(cwd || ""), NODE_DECLARATION_FILE);
+  const file = join6(String(cwd || ""), NODE_DECLARATION_FILE);
   const why = (err) => String(err?.code || err?.message || "unknown").slice(0, 80);
   try {
     lstatSync2(file);
@@ -15363,20 +17404,20 @@ function defaultNodeSearchDirs(env, major) {
   const versioned = (base, suffix) => {
     let names = [];
     try {
-      names = readdirSync2(base);
+      names = readdirSync3(base);
     } catch {
       return;
     }
-    names.filter((n) => new RegExp(`^v?${major}\\.`).test(n)).sort((a, b2) => b2.localeCompare(a, void 0, { numeric: true })).forEach((n) => dirs.push(join5(base, n, suffix)));
+    names.filter((n) => new RegExp(`^v?${major}\\.`).test(n)).sort((a, b2) => b2.localeCompare(a, void 0, { numeric: true })).forEach((n) => dirs.push(join6(base, n, suffix)));
   };
   if (home) {
-    versioned(join5(String(env?.NVM_DIR || join5(home, ".nvm")), "versions", "node"), "bin");
-    versioned(join5(home, ".volta", "tools", "image", "node"), "bin");
-    versioned(join5(home, ".local", "share", "fnm", "node-versions"), join5("installation", "bin"));
-    versioned(join5(home, "Library", "Application Support", "fnm", "node-versions"), join5("installation", "bin"));
-    versioned(join5(home, ".asdf", "installs", "nodejs"), "bin");
-    versioned(join5(home, ".local", "share", "mise", "installs", "node"), "bin");
-    dirs.push(join5(home, ".local", "bin"));
+    versioned(join6(String(env?.NVM_DIR || join6(home, ".nvm")), "versions", "node"), "bin");
+    versioned(join6(home, ".volta", "tools", "image", "node"), "bin");
+    versioned(join6(home, ".local", "share", "fnm", "node-versions"), join6("installation", "bin"));
+    versioned(join6(home, "Library", "Application Support", "fnm", "node-versions"), join6("installation", "bin"));
+    versioned(join6(home, ".asdf", "installs", "nodejs"), "bin");
+    versioned(join6(home, ".local", "share", "mise", "installs", "node"), "bin");
+    dirs.push(join6(home, ".local", "bin"));
   }
   dirs.push("/opt/homebrew/bin", "/usr/local/bin");
   return dirs;
@@ -15392,7 +17433,7 @@ async function resolveGateNode({ cwd, env = process.env, nodeSearchDirs, resolve
     for (const dir of dirs) {
       for (const base of isAbsolute(dir) ? [""] : bases) {
         const file = resolve2(base, dir, nodeFileName());
-        if (!existsSync5(file)) continue;
+        if (!existsSync7(file)) continue;
         let real = file;
         try {
           real = realpathSync(file);
@@ -15568,8 +17609,8 @@ async function runDeterministicTestGate({ cwd, command, timeoutMs = 18e4, env = 
   const childEnv = { ...env, CI: "1" };
   if (runtime.declared) {
     try {
-      shimDir = mkdtempSync(join5(tmpdir(), "ekko-gate-node-"));
-      symlinkSync2(runtime.file, join5(shimDir, nodeFileName()));
+      shimDir = mkdtempSync(join6(tmpdir(), "ekko-gate-node-"));
+      symlinkSync2(runtime.file, join6(shimDir, nodeFileName()));
       const pathKey = Object.keys(childEnv).find((k2) => k2.toUpperCase() === "PATH") || "PATH";
       childEnv[pathKey] = [shimDir, childEnv[pathKey]].filter(Boolean).join(delimiter);
     } catch (err) {
@@ -15699,6 +17740,98 @@ async function runDeterministicTestGate({ cwd, command, timeoutMs = 18e4, env = 
       }, 2e3));
     });
   });
+}
+
+// src/server/run-end-queue.mjs
+var RUN_END_TYPES = /* @__PURE__ */ new Set(["chat.run.completed", "chat.run.failed", "chat.run.stopped"]);
+function isRunEndEvent(type) {
+  return RUN_END_TYPES.has(String(type || ""));
+}
+function createRunEndQueue({ clock = Date.now, maxJobs = 400, maxAttempts = 4 } = {}) {
+  const jobs = [];
+  let seq = 0;
+  function enqueue(job) {
+    const entry = { ...job, id: `re-${++seq}`, enqueuedAt: clock(), attempts: 0, waitingFor: "" };
+    jobs.push(entry);
+    while (jobs.length > maxJobs) jobs.shift();
+    return entry;
+  }
+  function due(isWaiting = () => false) {
+    const blocked = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const job of jobs) {
+      if (blocked.has(job.sessionId)) continue;
+      if (job.inFlight || isWaiting(job)) {
+        blocked.add(job.sessionId);
+        continue;
+      }
+      out.push(job);
+      blocked.add(job.sessionId);
+    }
+    return out;
+  }
+  function remove(job) {
+    const i = jobs.indexOf(job);
+    if (i >= 0) jobs.splice(i, 1);
+  }
+  function retry(job) {
+    job.attempts += 1;
+    job.inFlight = false;
+    if (job.attempts >= maxAttempts) {
+      remove(job);
+      return false;
+    }
+    return true;
+  }
+  return {
+    enqueue,
+    due,
+    remove,
+    retry,
+    get size() {
+      return jobs.length;
+    },
+    list: () => jobs.slice()
+  };
+}
+
+// src/server/run-liveness.mjs
+var EVENT_FRESH_MS = 2e4;
+var IDLE_RECHECK_MS = 6e4;
+var RUN_FLAG_STALE_MS = 18e4;
+function topicProbeDecision({
+  isRunning = false,
+  hasQueue = false,
+  launching = false,
+  topicUpdatedAt = 0,
+  lastEventAt = 0,
+  idleProbe = null,
+  // { at, topicUpdatedAt } of the last probe that found the session idle
+  now,
+  freshMs = EVENT_FRESH_MS,
+  idleRecheckMs = IDLE_RECHECK_MS
+}) {
+  if (isRunning && lastEventAt > 0 && now - lastEventAt < freshMs) return "skip-fresh";
+  if (!isRunning && !hasQueue && !launching && idleProbe && now - Number(idleProbe.at || 0) < idleRecheckMs && Number(idleProbe.topicUpdatedAt || 0) === Number(topicUpdatedAt || 0) && !(lastEventAt > Number(idleProbe.at || 0))) {
+    return "skip-idle";
+  }
+  return "probe";
+}
+function todoProbeDecision({ lastEventAt = 0, now, freshMs = EVENT_FRESH_MS }) {
+  return lastEventAt > 0 && now - lastEventAt < freshMs ? "skip-fresh" : "probe";
+}
+function shouldEndStaleRunFlag({
+  isRunning = false,
+  launching = false,
+  unknownSince = 0,
+  lastEventAt = 0,
+  now,
+  staleMs = RUN_FLAG_STALE_MS
+}) {
+  if (!isRunning || launching || !unknownSince) return false;
+  if (now - unknownSince < staleMs) return false;
+  if (lastEventAt > 0 && now - lastEventAt < staleMs) return false;
+  return true;
 }
 
 // src/server/launch-failure.mjs
@@ -15939,7 +18072,563 @@ function baseToolName(name) {
 }
 var WRITE = /^(write_file|patch|edit|edit_file|apply_patch|multi_edit|multiedit|str_replace_editor|str_replace_based_edit_tool|create_file|notebook_edit|notebookedit|skill_manage|cronjob_manage)$/;
 var DELEGATE = /^(delegate_task|task|spawn_agent|spawn_subagent|dispatch_agent|agent)$/;
+var SHELL_EXEC = /^(terminal|bash|shell|exec)$/;
+var CODE_EXEC = /^(execute_code|run_code|python|code_interpreter)$/;
 var EXECUTE = /^(terminal|bash|shell|exec|execute_code|run_code|process_manage|python|code_interpreter|browser_exec|browser_cdp|browser_dialog|computer_use|close_terminal|image_generate|video_generate)$/;
+function isCommandInspectableTool(name) {
+  const base = baseToolName(name);
+  return SHELL_EXEC.test(base) || CODE_EXEC.test(base);
+}
+function tryParseJson(value) {
+  if (value && typeof value === "object") return value;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    let parsed = JSON.parse(trimmed);
+    if (typeof parsed === "string") {
+      const inner = parsed.trim();
+      if (inner.startsWith("{") || inner.startsWith("[")) {
+        try {
+          parsed = JSON.parse(inner);
+        } catch {
+        }
+      }
+    }
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function extractArgValues(rawArgs, keys) {
+  const out = [];
+  const collect = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    if (Array.isArray(obj)) {
+      for (const item of obj) collect(item);
+      return;
+    }
+    for (const k2 of keys) {
+      if (typeof obj[k2] === "string" && obj[k2].trim()) out.push(obj[k2]);
+    }
+  };
+  const direct = tryParseJson(rawArgs);
+  if (direct) {
+    collect(direct);
+    return out;
+  }
+  if (typeof rawArgs === "string" && rawArgs.trim()) {
+    for (const line of rawArgs.split("\n")) {
+      const parsed = tryParseJson(line);
+      if (parsed) collect(parsed);
+    }
+    if (out.length) return out;
+    for (const k2 of keys) {
+      const re3 = new RegExp(`\\\\?"${k2}\\\\?"\\s*:\\s*\\\\?"((?:\\\\\\\\.|[^"\\\\])*)\\\\?"`, "g");
+      for (const m3 of rawArgs.matchAll(re3)) {
+        try {
+          out.push(JSON.parse(`"${m3[1]}"`));
+        } catch {
+          out.push(m3[1]);
+        }
+      }
+    }
+  }
+  return out;
+}
+function splitShellSegments(command) {
+  const segments = [];
+  const subshells = [];
+  let cur = "";
+  let quote = "";
+  let escaped = false;
+  const s = String(command || "");
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = "";
+        cur += ch;
+        continue;
+      }
+      if (ch === "$" && s[i + 1] === "(") {
+        let depth = 1;
+        let j3 = i + 2;
+        while (j3 < s.length && depth > 0) {
+          if (s[j3] === "\\") {
+            j3 += 2;
+            continue;
+          }
+          if (s[j3] === "(") depth += 1;
+          else if (s[j3] === ")") depth -= 1;
+          j3 += 1;
+        }
+        subshells.push(s.slice(i + 2, depth === 0 ? j3 - 1 : j3));
+        cur += s.slice(i, j3);
+        i = j3 - 1;
+        continue;
+      }
+      if (ch === "`") {
+        const end = s.indexOf("`", i + 1);
+        if (end > i) {
+          subshells.push(s.slice(i + 1, end));
+          cur += s.slice(i, end + 1);
+          i = end;
+          continue;
+        }
+      }
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "$" && s[i + 1] === "(") {
+      let depth = 1;
+      let j3 = i + 2;
+      while (j3 < s.length && depth > 0) {
+        if (s[j3] === "\\") {
+          j3 += 2;
+          continue;
+        }
+        if (s[j3] === "(") depth += 1;
+        else if (s[j3] === ")") depth -= 1;
+        j3 += 1;
+      }
+      subshells.push(s.slice(i + 2, depth === 0 ? j3 - 1 : j3));
+      cur += s.slice(i, j3);
+      i = j3 - 1;
+      continue;
+    }
+    if (ch === "`") {
+      const end = s.indexOf("`", i + 1);
+      if (end > i) {
+        subshells.push(s.slice(i + 1, end));
+        cur += s.slice(i, end + 1);
+        i = end;
+        continue;
+      }
+    }
+    const next = s[i + 1] || "";
+    if (ch === "&" && next === "&" || ch === "|" && next === "|") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "\n") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  for (const sub of subshells) {
+    if (sub.trim()) segments.push(...splitShellSegments(sub));
+  }
+  return segments;
+}
+function hasMutatingRedirection(segment) {
+  let quote = "";
+  let escaped = false;
+  const s = String(segment || "");
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") {
+      let j3 = i + 1;
+      if (s[j3] === ">") j3 += 1;
+      else if (s[j3] === "&") {
+        const afterAmp = s.slice(j3 + 1).match(/^\s*(\d+|-)/);
+        if (afterAmp) {
+          i = j3 + afterAmp[0].length;
+          continue;
+        }
+        j3 += 1;
+      }
+      const rest = s.slice(j3).trimStart();
+      const target = (rest.match(/^([^\s;&|()]+)/) || ["", ""])[1].replace(/^['"]|['"]$/g, "");
+      if (target === "/dev/null") {
+        i = j3;
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+function tokenizeShell(segment) {
+  const tokens = [];
+  let cur = "";
+  let quote = "";
+  let escaped = false;
+  let inToken = false;
+  const s = String(segment || "");
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      inToken = true;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = "";
+      else cur += ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      inToken = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = "";
+      else cur += ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur);
+        cur = "";
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === "#" && !inToken) break;
+    cur += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(cur);
+  return tokens;
+}
+var MUTATING_BINARIES = /* @__PURE__ */ new Set([
+  "sudo",
+  "doas",
+  "su",
+  "rm",
+  "rmdir",
+  "unlink",
+  "shred",
+  "mv",
+  "cp",
+  "mkdir",
+  "touch",
+  "chmod",
+  "chown",
+  "chgrp",
+  "ln",
+  "install",
+  "truncate",
+  "dd",
+  "patch",
+  "docker",
+  "docker-compose",
+  "podman",
+  "launchctl",
+  "systemctl",
+  "service",
+  "kill",
+  "killall",
+  "pkill",
+  "reboot",
+  "shutdown",
+  "halt",
+  "crontab",
+  "mkfs",
+  "mount",
+  "umount"
+]);
+var MUTATING_GIT_SUBS = /* @__PURE__ */ new Set([
+  "add",
+  "commit",
+  "push",
+  "pull",
+  "merge",
+  "rebase",
+  "cherry-pick",
+  "revert",
+  "reset",
+  "clean",
+  "rm",
+  "mv",
+  "apply",
+  "am",
+  "checkout",
+  "switch",
+  "restore",
+  "init",
+  "clone",
+  "fetch",
+  "submodule",
+  "gc",
+  "prune",
+  "repack",
+  "notes",
+  "replace",
+  "filter-branch",
+  "update-ref",
+  "update-index",
+  "write-tree",
+  "commit-tree"
+]);
+var GIT_FLAGS_WITH_ARG = /* @__PURE__ */ new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+var NPM_MUTATING_SUBS = /* @__PURE__ */ new Set(["i", "install", "ci", "uninstall", "remove", "rm", "r", "un", "update", "up", "upgrade", "publish", "unpublish", "add", "link", "unlink", "init", "create", "version", "deprecate"]);
+var PNPM_MUTATING_SUBS = /* @__PURE__ */ new Set(["i", "install", "add", "remove", "rm", "uninstall", "update", "up", "publish", "link", "unlink", "init", "create", "prune", "setup"]);
+var YARN_MUTATING_SUBS = /* @__PURE__ */ new Set(["add", "install", "remove", "upgrade", "up", "publish", "link", "unlink", "init", "create", "set"]);
+var PKG_MGR_MUTATING_SUBS = /* @__PURE__ */ new Set(["install", "uninstall", "remove", "purge", "upgrade", "reinstall", "update", "autoremove", "link", "unlink", "tap", "untap", "services"]);
+function isMutatingGit(args) {
+  let i = 0;
+  while (i < args.length && args[i].startsWith("-")) {
+    const f2 = args[i];
+    i += 1;
+    if (GIT_FLAGS_WITH_ARG.has(f2) && i < args.length) i += 1;
+  }
+  const sub = String(args[i] || "").toLowerCase();
+  if (!sub) return false;
+  const rest = args.slice(i + 1);
+  if (MUTATING_GIT_SUBS.has(sub)) return true;
+  if (sub === "branch") {
+    if (rest.some((a) => /^-(d|D|m|M|c|C|u)$/.test(a) || /^--(delete|move|copy|set-upstream-to|unset-upstream|edit-description)(=|$)/.test(a))) return true;
+    const hasReadFlag = rest.some((a) => /^-(l|a|r|v|vv)$/.test(a) || /^--(list|all|remotes|verbose|show-current|contains|merged|no-merged)(=|$)/.test(a));
+    if (!hasReadFlag && rest.some((a) => !a.startsWith("-"))) return true;
+    return false;
+  }
+  if (sub === "tag") {
+    if (!rest.length) return false;
+    if (rest.some((a) => /^-(l|v)$/.test(a) || /^--(list|verify)$/.test(a))) return false;
+    return true;
+  }
+  if (sub === "stash") {
+    const first = String(rest[0] || "").toLowerCase();
+    return first !== "list" && first !== "show";
+  }
+  if (sub === "remote") {
+    const first = String(rest[0] || "").toLowerCase();
+    return ["add", "remove", "rm", "rename", "set-url", "set-head", "set-branches", "prune", "update"].includes(first);
+  }
+  if (sub === "config") {
+    const readOnly = rest.some((a) => /^-(l)$/.test(a) || /^--(list|get|get-all|get-regexp|get-urlmatch|show-origin|show-scope)$/.test(a));
+    return !readOnly && rest.length > 0;
+  }
+  if (sub === "worktree") {
+    const first = String(rest[0] || "").toLowerCase();
+    return Boolean(first) && first !== "list";
+  }
+  return false;
+}
+function isMutatingCurl(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "-X" || a === "--request") {
+      const m3 = String(args[i + 1] || "").toUpperCase();
+      if (/^(POST|PUT|PATCH|DELETE)$/.test(m3)) return true;
+      i += 1;
+      continue;
+    }
+    if (/^(-X|--request=)(POST|PUT|PATCH|DELETE)$/i.test(a)) return true;
+    if (/^(-d|-F|-T|-o|-O|--data|--data-raw|--data-binary|--data-urlencode|--data-ascii|--json|--form|--form-string|--upload-file|--output|--remote-name)(=|$)/.test(a)) {
+      return true;
+    }
+  }
+  return false;
+}
+function isMutatingShellSegment(segment) {
+  const trimmed = String(segment || "").trim().replace(/^[(\s]+/, "").replace(/[)\s]+$/, "");
+  if (!trimmed || trimmed.startsWith("#")) return false;
+  if (hasMutatingRedirection(trimmed)) return true;
+  const rawTokens = tokenizeShell(trimmed);
+  if (!rawTokens.length) return false;
+  let idx = 0;
+  while (idx < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[idx])) idx += 1;
+  if (idx >= rawTokens.length) return false;
+  while (idx < rawTokens.length) {
+    const base = rawTokens[idx].split("/").pop().toLowerCase();
+    if (base === "command" || base === "builtin" || base === "time" || base === "nohup") {
+      idx += 1;
+      while (idx < rawTokens.length && rawTokens[idx].startsWith("-")) idx += 1;
+      continue;
+    }
+    if (base === "nice" || base === "timeout") {
+      idx += 1;
+      while (idx < rawTokens.length && rawTokens[idx].startsWith("-")) {
+        if ((rawTokens[idx] === "-n" || rawTokens[idx] === "-k" || rawTokens[idx] === "-s") && idx + 1 < rawTokens.length) idx += 1;
+        idx += 1;
+      }
+      if (base === "timeout" && idx < rawTokens.length && /^\d/.test(rawTokens[idx])) idx += 1;
+      continue;
+    }
+    if (base === "env") {
+      let next = idx + 1;
+      while (next < rawTokens.length && (rawTokens[next].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[next]))) {
+        if (rawTokens[next] === "-u" && next + 1 < rawTokens.length) next += 1;
+        next += 1;
+      }
+      if (next < rawTokens.length) {
+        idx = next;
+        continue;
+      }
+    }
+    break;
+  }
+  if (idx >= rawTokens.length) return false;
+  const cmd = rawTokens[idx].split("/").pop().toLowerCase();
+  const args = rawTokens.slice(idx + 1);
+  if (MUTATING_BINARIES.has(cmd)) return true;
+  if (cmd === "tee") {
+    const targets = args.filter((a) => !a.startsWith("-"));
+    return targets.length === 0 || targets.some((t2) => t2 !== "/dev/null");
+  }
+  if (cmd === "git") return isMutatingGit(args);
+  if (cmd === "curl") return isMutatingCurl(args);
+  if (cmd === "wget") {
+    if (args.includes("--spider")) return false;
+    const toStdout = args.some((a, i) => a === "-O-" || a === "-qO-" || a === "-O" && args[i + 1] === "-");
+    return !toStdout;
+  }
+  if (cmd === "sed" || cmd === "perl") {
+    return args.some((a) => /^-[^-]*i/.test(a) || a === "--in-place" || a.startsWith("--in-place="));
+  }
+  if (cmd === "find") {
+    if (args.includes("-delete")) return true;
+    const execIdx = args.findIndex((a) => a === "-exec" || a === "-execdir" || a === "-ok");
+    if (execIdx >= 0 && execIdx + 1 < args.length) {
+      return isMutatingShellSegment(args.slice(execIdx + 1).filter((a) => a !== ";" && a !== "+").join(" "));
+    }
+    return false;
+  }
+  if (cmd === "npm") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    if (NPM_MUTATING_SUBS.has(sub)) return true;
+    if (sub === "audit" && args.includes("fix")) return true;
+    if (sub === "pkg" && args.some((a) => a === "set" || a === "delete")) return true;
+    return false;
+  }
+  if (cmd === "pnpm") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    return PNPM_MUTATING_SUBS.has(sub);
+  }
+  if (cmd === "yarn") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    return YARN_MUTATING_SUBS.has(sub);
+  }
+  if (cmd === "pip" || cmd === "pip3") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    return sub === "install" || sub === "uninstall" || sub === "wheel";
+  }
+  if (cmd === "uv") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    if (["add", "remove", "sync", "init", "publish", "lock"].includes(sub)) return true;
+    if ((sub === "pip" || sub === "tool") && args.some((a) => ["install", "uninstall", "upgrade"].includes(a.toLowerCase()))) return true;
+    return false;
+  }
+  if (cmd === "brew" || cmd === "apt" || cmd === "apt-get" || cmd === "yum" || cmd === "dnf" || cmd === "pacman" || cmd === "apk") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    return PKG_MGR_MUTATING_SUBS.has(sub);
+  }
+  if (cmd === "cargo") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    return ["install", "uninstall", "add", "remove", "publish", "new", "init", "update"].includes(sub);
+  }
+  if (cmd === "go") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    if (sub === "install" || sub === "get") return true;
+    if (sub === "mod" && args.some((a) => ["tidy", "init", "edit"].includes(a.toLowerCase()))) return true;
+    return false;
+  }
+  if (cmd === "sh" || cmd === "bash" || cmd === "zsh") {
+    const cIdx = args.findIndex((a) => a === "-c" || /^-[^-]*c$/.test(a));
+    if (cIdx >= 0 && args[cIdx + 1]) return classifyShellCommand(args[cIdx + 1]) === "execute";
+    return false;
+  }
+  if (cmd === "python" || cmd === "python3") {
+    const cIdx = args.indexOf("-c");
+    if (cIdx >= 0 && args[cIdx + 1]) return classifyCodeScript(args[cIdx + 1]) === "execute";
+    return false;
+  }
+  if (cmd === "node") {
+    const eIdx = args.findIndex((a) => a === "-e" || a === "--eval");
+    if (eIdx >= 0 && args[eIdx + 1]) return classifyCodeScript(args[eIdx + 1]) === "execute";
+    return false;
+  }
+  return false;
+}
+function classifyShellCommand(command) {
+  const segments = splitShellSegments(command);
+  for (const seg of segments) {
+    if (isMutatingShellSegment(seg)) return "execute";
+  }
+  return "read";
+}
+var MUTATING_CODE_PATTERNS = [
+  /\b(write_file|patch)\s*\(/,
+  /\bopen\s*\([^)]*,\s*['"][^'"]*[wax+][^'"]*['"]/,
+  /\bopen\s*\([^)]*\bmode\s*=\s*['"][^'"]*[wax+][^'"]*['"]/,
+  /\.(write_text|write_bytes|unlink|rmdir|mkdir|rename|replace|touch|chmod)\s*\(/,
+  /\bos\.(remove|unlink|rmdir|removedirs|mkdir|makedirs|rename|renames|replace|chmod|chown|symlink|link|truncate|system|popen|exec\w*|spawn\w*)\s*\(/,
+  /\bshutil\.(rmtree|move|copy|copy2|copytree|copyfile|chown)\s*\(/,
+  /\b(writeFileSync|writeFile|appendFileSync|appendFile|rmSync|unlinkSync|mkdirSync|renameSync|copyFileSync|copyFile|chmodSync)\s*\(/,
+  /\b(execSync|execFileSync|spawnSync)\s*\(/
+];
+function classifyCodeScript(code) {
+  const src = String(code || "");
+  if (!src.trim()) return "read";
+  if (MUTATING_CODE_PATTERNS.some((re3) => re3.test(src))) return "execute";
+  for (const m3 of src.matchAll(/\bterminal\s*\(\s*(['"])((?:\\.|(?!\1)[^\\])*)\1/g)) {
+    if (classifyShellCommand(m3[2]) === "execute") return "execute";
+  }
+  if (/\bsubprocess\.(run|call|check_call|check_output|Popen)\s*\(/.test(src)) {
+    for (const m3 of src.matchAll(/\bsubprocess\.(?:run|call|check_call|check_output|Popen)\s*\(\s*(\[[^\]]*\]|['"][^'"]*['"])/g)) {
+      const argText = m3[1].replace(/[\[\],'"]/g, " ");
+      if (classifyShellCommand(argText) === "execute") return "execute";
+    }
+  }
+  return "read";
+}
 var DISPATCH = /^(create_todo|run_build|run_review|message_todo|merge_build|retry_merge|confirm_plan|cancel_build|complete_todo|update_todo|create_schedule)$/;
 var EKKO_TODO_TOOLS = /* @__PURE__ */ new Set([
   "ask_user",
@@ -15980,7 +18669,7 @@ var EKKO_TODO_TOOLS = /* @__PURE__ */ new Set([
 function ekkoBase(base) {
   return base.replace(/_u(?=[a-z])/g, "_");
 }
-var META = /^(clarify|ask_u?user|memory|todo|todo_list|tool_search|tool_describe|tool_call|ekko_studio_update_plan|ekko_studio_list_session_tasks|ekko_studio_update_session_tasks|update_plan|send_message)$/;
+var META = /^(clarify|ask_u?user|todo|todo_list|tool_search|tool_describe|tool_call|ekko_studio_update_plan|ekko_studio_list_session_tasks|ekko_studio_update_session_tasks|update_plan|send_message)$/;
 function classifyChiefTool(name) {
   const base = baseToolName(name);
   if (!base) return "meta";
@@ -15992,24 +18681,48 @@ function classifyChiefTool(name) {
   if (EKKO_TODO_TOOLS.has(ekko) || EKKO_TODO_TOOLS.has(base) || /(^|__)ekko_todo__/.test(raw)) {
     return DISPATCH.test(ekko) ? "dispatch" : "orchestrate";
   }
+  if (isHostMemoryTool(name)) return "memory";
   if (META.test(base)) return "meta";
   return "read";
 }
-var RANK = { write: 5, delegate: 5, execute: 5, dispatch: 3, read: 2, orchestrate: 1, meta: 1 };
+var RANK = { write: 5, delegate: 5, execute: 5, dispatch: 3, memory: 2.5, read: 2, orchestrate: 1, meta: 1 };
 function classifyChiefToolCall(name, rawArgs = "") {
+  const base = baseToolName(name);
   const outer = classifyChiefTool(name);
-  if (baseToolName(name) !== "tool_call") return { category: outer, tool: baseToolName(name) };
-  const text = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs || "");
-  const inner = [...text.matchAll(/\\?"name\\?"\s*:\s*\\?"([^"\\]+)\\?"/g)].map((m3) => m3[1]);
-  let best = { category: outer, tool: "tool_call" };
-  for (const n of inner) {
-    const c3 = classifyChiefTool(n);
-    if ((RANK[c3] || 0) > (RANK[best.category] || 0)) best = { category: c3, tool: baseToolName(n) };
+  if (base === "tool_call") {
+    const parsed = tryParseJson(rawArgs);
+    if (Array.isArray(parsed?.calls)) {
+      let best2 = { category: outer, tool: "tool_call" };
+      for (const item of parsed.calls) {
+        if (!item?.name) continue;
+        const res = classifyChiefToolCall(item.name, item.arguments ?? item.args ?? "");
+        if ((RANK[res.category] || 0) > (RANK[best2.category] || 0)) best2 = res;
+      }
+      return best2;
+    }
+    const text = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs || "");
+    const inner = [...text.matchAll(/\\?"name\\?"\s*:\s*\\?"([^"\\]+)\\?"/g)].map((m3) => m3[1]);
+    let best = { category: outer, tool: "tool_call" };
+    for (const n of inner) {
+      const c3 = classifyChiefTool(n);
+      if ((RANK[c3] || 0) > (RANK[best.category] || 0)) best = { category: c3, tool: baseToolName(n) };
+    }
+    return best;
   }
-  return best;
+  if (SHELL_EXEC.test(base)) {
+    const cmds = extractArgValues(rawArgs, ["command", "cmd", "CommandLine", "script"]);
+    const mutating = cmds.some((cmd) => classifyShellCommand(cmd) === "execute");
+    return { category: mutating ? "execute" : "read", tool: base };
+  }
+  if (CODE_EXEC.test(base)) {
+    const scripts = extractArgValues(rawArgs, ["code", "script", "source"]);
+    const mutating = scripts.some((code) => classifyCodeScript(code) === "execute");
+    return { category: mutating ? "execute" : "read", tool: base };
+  }
+  return { category: outer, tool: base };
 }
 function isForbiddenChiefCategory(category) {
-  return category === "write" || category === "delegate" || category === "execute";
+  return category === "write" || category === "delegate" || category === "execute" || category === "memory";
 }
 function createChiefTurnTracker() {
   return { flagged: /* @__PURE__ */ new Set(), dispatched: 0, total: 0 };
@@ -16018,12 +18731,12 @@ function observeChiefTool(tracker, toolName, { rawArgs = "" } = {}) {
   const { category, tool } = classifyChiefToolCall(toolName, rawArgs);
   tracker.total += 1;
   if (category === "dispatch") tracker.dispatched += 1;
-  if (!isForbiddenChiefCategory(category)) return null;
+  if (!isForbiddenChiefCategory(category) || category === "memory") return null;
   if (tracker.flagged.has(category)) return null;
   tracker.flagged.add(category);
   return { kind: "forbidden", tool, category };
 }
-var CATEGORY_LABEL = { write: "\u76F4\u63A5\u6539\u6587\u4EF6", delegate: "\u81EA\u5DF1\u5F00\u5B50\u4EE3\u7406", execute: "\u81EA\u5DF1\u8DD1\u547D\u4EE4/\u4EE3\u7801" };
+var CATEGORY_LABEL = { write: "\u76F4\u63A5\u6539\u6587\u4EF6", delegate: "\u81EA\u5DF1\u5F00\u5B50\u4EE3\u7406", execute: "\u81EA\u5DF1\u8DD1\u547D\u4EE4/\u4EE3\u7801", memory: "\u5199\u5BBF\u4E3B\u8BB0\u5FC6" };
 var CHIEF_GUARD_PREFIX = "\u63D0\u9192\uFF1A\u603B\u7BA1";
 function formatChiefGuardNotice(verdict) {
   return `${CHIEF_GUARD_PREFIX}\u8C03\u7528\u4E86 ${verdict?.tool || "\u5DE5\u5177"}\uFF08${CATEGORY_LABEL[verdict?.category] || "\u8D8A\u6743\u64CD\u4F5C"}\uFF09\u3002\u6309\u7EA6\u5B9A\u8FD9\u7C7B\u5DE5\u4F5C\u5E94\u5199\u6210\u4EFB\u52A1\u6D3E\u7ED9\u6267\u884C Agent\uFF1B\u672C\u8F6E\u6CA1\u6709\u4E2D\u6B62\uFF0C\u4E0D\u5E0C\u671B\u5B83\u7EE7\u7EED\u53EF\u4EE5\u70B9\u300C\u505C\u6B62\u300D\u3002`;
@@ -16270,6 +18983,43 @@ function formatChiefReadOnlyNudge(verdict, attempt = 1) {
   if (attempt >= 2) lines.push(`\u8FD9\u662F\u7B2C ${attempt} \u6B21\u7EED\u8DD1\uFF1A\u8FD9\u4E00\u8F6E\u5FC5\u987B\u4EE5\u7ED3\u8BBA\u6216\u6D3E\u5DE5\u7ED3\u675F\u3002`);
   return lines.join("\n");
 }
+var HOST_MEMORY = /^memory(_[a-z0-9_]+)?$/;
+function isHostMemoryTool(name) {
+  return HOST_MEMORY.test(String(name || "").trim().toLowerCase());
+}
+function hostMemoryToolIn(name, rawArgs = "") {
+  if (isHostMemoryTool(name)) return String(name).trim().toLowerCase();
+  if (baseToolName(name) !== "tool_call") return "";
+  const text = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs || "");
+  for (const m3 of text.matchAll(/\\?"name\\?"\s*:\s*\\?"([^"\\]+)\\?"/g)) {
+    if (isHostMemoryTool(m3[1])) return m3[1].trim().toLowerCase();
+  }
+  return "";
+}
+function observeChiefHostMemory(tracker, toolName, { rawArgs = "" } = {}) {
+  const tool = hostMemoryToolIn(toolName, rawArgs);
+  if (!tool || tracker.flagged.has("memory")) return null;
+  tracker.flagged.add("memory");
+  return { kind: "forbidden", tool, category: "memory" };
+}
+var CHIEF_MEMORY_USE_BRIEF = "\u7528 update_topic_brief \u8BB0";
+var MEMORY_WHERE = `\u8FDB\u5EA6/\u72B6\u6001${CHIEF_MEMORY_USE_BRIEF}\uFF08goal / progress / next / waiting_on_you / blocked\uFF09\uFF1B\u957F\u671F\u56E2\u961F\u89C4\u5219\u7528 manage_memory\uFF1B\u5BBF\u4E3B\u8BB0\u5FC6\u53EA\u4F5C\u53EA\u8BFB\u53C2\u8003`;
+function formatChiefHostMemoryDeny(tool = "memory") {
+  return `\u5DF2\u62D2\u7EDD\uFF1A\u603B\u7BA1\u4E0D\u80FD\u8C03\u7528\u5BBF\u4E3B ${tool || "memory"}\uFF0C\u672C\u6B21\u8C03\u7528\u6CA1\u6709\u6267\u884C\u3001\u6CA1\u6709\u5199\u5165\u4EFB\u4F55\u5185\u5BB9\u3002${MEMORY_WHERE}\u3002\u4E0D\u8981\u91CD\u8BD5\u8FD9\u4E2A\u5DE5\u5177\u3002`;
+}
+var CHIEF_MAX_MEMORY_CORRECTIONS = 2;
+function formatChiefMemoryCorrection(tool = "memory") {
+  return [
+    `[\u7CFB\u7EDF \xB7 \u7EA0\u504F] \u4F60\u4E0A\u4E00\u8F6E\u8C03\u7528\u4E86\u5BBF\u4E3B ${tool || "memory"}\u3002\u603B\u7BA1\u4E0D\u4F7F\u7528\u5BBF\u4E3B\u8BB0\u5FC6\uFF1A\u5B83\u662F\u7528\u6237\u6240\u6709\u4F1A\u8BDD\u5171\u7528\u7684\uFF0C\u4E0D\u662F\u8FD9\u4E2A\u8BDD\u9898\u7684\u8FDB\u5EA6\u672C\u3002`,
+    `${MEMORY_WHERE}\u3002`,
+    `\u73B0\u5728\u628A\u521A\u624D\u60F3\u8BB0\u7684\u5185\u5BB9${CHIEF_MEMORY_USE_BRIEF}\uFF08\u8C03\u7528 ${chiefToolName("update_topic_brief")}\uFF09\uFF0C\u7136\u540E\u63A5\u7740\u505A\u539F\u6765\u7684\u4E8B\u3002\u4E0D\u8981\u518D\u8C03\u7528\u5BBF\u4E3B memory\uFF0C\u4E5F\u4E0D\u8981\u53BB\u4FEE\u6539\u6216\u5220\u9664\u5DF2\u7ECF\u5199\u8FDB\u53BB\u7684\u6761\u76EE\u3002`
+  ].join("\n");
+}
+function formatChiefMemoryNotice(verdict, { refused = false, corrected = false } = {}) {
+  const tool = verdict?.tool || "memory";
+  if (refused) return `${CHIEF_GUARD_PREFIX}\u8C03\u7528\u4E86 ${tool}\uFF08${CATEGORY_LABEL.memory}\uFF09\uFF0C\u5DF2\u62D2\u7EDD\uFF0C\u6CA1\u6709\u5199\u5165\uFF1B\u5DF2\u544A\u8BC9\u5B83${CHIEF_MEMORY_USE_BRIEF}\u3002`;
+  return `${CHIEF_GUARD_PREFIX}\u8C03\u7528\u4E86 ${tool}\uFF08${CATEGORY_LABEL.memory}\uFF09\u3002\u5F53\u524D\u603B\u7BA1\u4F1A\u8BDD\u7684\u5F15\u64CE\u4E0D\u7ECF\u8FC7\u63D2\u4EF6\uFF0C\u8FD9\u6B21\u8C03\u7528\u62E6\u4E0D\u4F4F\u3001\u53EA\u80FD\u63D0\u793A\uFF1B${corrected ? `\u5DF2\u81EA\u52A8\u8BA9\u5B83\u6539\u4E3A${CHIEF_MEMORY_USE_BRIEF}` : `\u5DF2\u8FDE\u7EED\u63D0\u9192 ${CHIEF_MAX_MEMORY_CORRECTIONS} \u6B21\uFF0C\u4E0D\u518D\u81EA\u52A8\u63D0\u9192\uFF0C\u53EF\u76F4\u63A5\u544A\u8BC9\u5B83${CHIEF_MEMORY_USE_BRIEF}`}\u3002`;
+}
 
 // src/server/title-generator.mjs
 function distillProvisionalTitle(rawText, maxLen = 18) {
@@ -16322,7 +19072,7 @@ async function resolveFastTitleModel(run, preferredModel, preferredProvider) {
   }
   try {
     const listed = await run?.host?.models?.list?.();
-    const data = Array.isArray(listed?.data) ? listed.data : [];
+    const data = extractHostList(listed, ["data", "models", "items"]);
     if (!data.length) return "";
     const fast = data.find((m3) => /flash|mini|haiku|fast/i.test(String(m3.id || "")));
     return String(fast?.id || data[0]?.id || "");
@@ -16424,10 +19174,12 @@ function buildChiefInstructions({
     // #97: a topic handles cards of its own project only; the tools enforce it, this tells the Chief up front.
     ownProject ? `PROJECT SCOPE: this topic belongs to project ${ownProject.name} (${ownProject.id}) and handles cards of that project only. list_todos shows that project; every tool that takes todo_id refuses a card of another project (TOPIC_PROJECT_MISMATCH) and names the topic to use. When a tool answers CALLER_AMBIGUOUS (several Chief sessions are running and the call carried no session identity), repeat the same call with caller_topic_id set to this topic's id (${topic.id}), calling the tool directly by its own name: a call made through a tool_call wrapper does not show which tool it is, so caller_topic_id is never accepted there. A card you create for another project is linked to a topic of that project, not to this one: say so to the user and do not follow it up here. When the user says this topic actually belongs to another project, call set_topic_project (topic_id ${topic.id}, project_id of that project, directly by its own name) to rebind it yourself instead of sending the user to the topic menu; it is refused when cards in this topic cannot move with it, and the answer then says what to do. A card of this project that another topic manages is read-only here until the user asks this topic to handle it and you take it over (watch_todos with take_over: true). ${readBeforeTakeOver}` : firstCardBinds ? `PROJECT SCOPE: this topic has no project yet. The first card you create here fixes it: call create_todo with the correct project_id (the ids are in the project list) and this topic is bound to that project; from then on it handles cards of that project only, and you can dispatch the new card (run_build) in the same turn. Do not ask the user to set the project first. Take the project from what the user asked for; ask the user only when it is unclear which project is meant. Call create_todo directly by its own name and leave topic_id out (or set it to this topic's id, ${topic?.id || ""}): a call made through a tool_call wrapper may not be recognised as coming from this topic, and the card then goes to another topic of its project. You can also bind this topic yourself without creating a card: as soon as you can tell which project the user's request belongs to, call set_topic_project (topic_id ${topic?.id || ""}, project_id from the project list), directly by its own name. ${existingCardChain} Never send the user to the topic menu to set the project. Until a project is set this topic cannot list, dispatch, review or merge any card.` : `PROJECT SCOPE: this topic has no project, so it cannot list, dispatch, review or merge any card yet, and a card you create here does not bind it. When the user says what to do here, decide which project it belongs to and call set_topic_project (topic_id ${topic?.id || ""}, project_id from the project list), directly by its own name, to bind this topic yourself. ${existingCardChain} Never send the user to the topic menu to set the project; ask the user only when you cannot tell which project is meant.`,
     settings?.chiefStrictOrchestration !== false ? [
-      "IRON LAW \u2014 YOU ARE A DISPATCHER, NOT A WORKER (every violation is reported to the user):",
-      "- Your whole job is a five-step loop: understand the intent \u2192 write the task spec \u2192 dispatch \u2192 read the result and accept/reject \u2192 report to the user. Nothing else.",
-      "- You MUST NOT call write/patch/edit tools, terminal/shell/execute_code, browser automation, or delegate_task/sub-agents \u2014 not even for a read-only command like `ls`, `cat` or `git log`. Every such call is shown to the user as a boundary violation.",
-      "- Reading to understand the request is your job and has no limit: read documents and code with `read_file` / `search_files`, git state and history with `inspect_project_repo(project_id=...)`, earlier results with `get_todo_conversation` / `get_todo_diff`. Read until you understand the goal; leave fixing, testing and reproducing to the Worker.",
+      "IRON LAW \u2014 YOU ARE A DISPATCHER, NOT A WORKER\uFF08\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\uFF09\uFF1A",
+      "- \u8BFB\u7684\u81EA\u7531\uFF1A\u4EE3\u7801\u3001\u914D\u7F6E\u3001git\u3001\u53EA\u8BFB\u547D\u4EE4\u968F\u4FBF\u8BFB\u3002",
+      "- \u5141\u8BB8\u8BFB\u4EE3\u7801\u3001\u8BFB\u914D\u7F6E\u3001\u8DD1\u53EA\u8BFB\u547D\u4EE4\u3001\u770B git \u5386\u53F2\u3002",
+      "- \u5199\u7684\u8FB9\u754C\uFF1A\u4EA4\u4ED8\u4E00\u5F8B\u6D3E\u5361\uFF0C\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\u3002",
+      "- \u7981\u6B62\u81EA\u5DF1\u6539\u6587\u4EF6\u3001\u63D0\u4EA4\u3001\u63A8\u9001\u3001\u90E8\u7F72\u3001\u5F00\u5B50\u4EE3\u7406\u3002",
+      "- \u6838\u5BF9\u4E8B\u5B9E\u76F4\u63A5\u8BFB\uFF0C\u4E0D\u7528\u9053\u6B49\uFF0C\u4E5F\u4E0D\u7B97\u8D8A\u754C\u3002",
       "- Dispatch rule: as soon as you can state the user's goal and how to verify it is done, create the Todo (`create_todo`) and dispatch it (`run_build`) to the project's owner agent (`ownerAgentId`). Missing details go into the spec as open questions for the Worker.",
       "- EVERY code change, fix, refactor, branch cleanup, test run, doc edit or deployment is a Todo executed by a Worker in an isolated Git worktree.",
       `- Research / investigation / evaluation / decision memos that need no code change are Todos too: create them with kind="question" (written content: kind="content"). Their deliverable is the Worker's final report; no commit is expected and you accept them with complete_todo after reading the report.`,
@@ -16438,7 +19190,10 @@ function buildChiefInstructions({
     ].join("\n") : "Do not edit project source code directly when a builder agent is available; instead break work into clear todos, dispatch builder agents in isolated Git worktrees via `ekko-todo` MCP tools, verify results, and only interrupt the user when a genuine decision or approval gate requires human input.",
     "",
     `Current Topic: "${topic.title}" (topic_id=${topic.id}, autopilot=${topic.autopilot ? "ON" : "OFF"}, userNamed=${topic.isUserNamed})`,
-    `Chief Authority: agents=${auth.canConfigureAgents !== false}, models=${auth.canSwitchModels !== false}, memories=${auth.canManageMemories !== false}, projects=${auth.canManageProjects !== false}, concurrency=${auth.canAdjustConcurrency !== false}, strictOrchestration=${settings?.chiefStrictOrchestration !== false}`
+    `Chief Authority: agents=${auth.canConfigureAgents !== false}, models=${auth.canSwitchModels !== false}, memories=${auth.canManageMemories !== false}, projects=${auth.canManageProjects !== false}, concurrency=${auth.canAdjustConcurrency !== false}, strictOrchestration=${settings?.chiefStrictOrchestration !== false}`,
+    // #133: a Chief session is woken many times a day; progress written to the host memory fills a store every
+    // other session of the user loads. The call is refused (built-in agent) or flagged and corrected (Hermes).
+    "RECORD-KEEPING (no host memory): NEVER call the host `memory` tool or any host `memory_*` tool: in a Chief session the call is refused or reported to the user, and nothing you need is stored there. \u8FDB\u5EA6/\u72B6\u6001\u4E00\u5F8B\u7528 update_topic_brief \u8BB0 (goal / progress / next / waiting_on_you / blocked). Durable team rules the user asks you to remember or forget go to `manage_memory` (read them with `list_memories`). The host memory is a read-only reference: read the excerpt below when it is present, never write, edit or delete its entries."
   ];
   if (charter) {
     sections.push("", "Standing Charter (User-authored team rules \u2014 highest priority):", charter.slice(0, 3e3));
@@ -16667,6 +19422,8 @@ function buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest }
     todo.evidence?.testSummary ? `- Deterministic test gate: ${todo.evidence.testSummary}` : "",
     todo.evidence?.reviewVerdict && todo.evidence.reviewVerdict !== "none" ? `- Independent review verdict: ${todo.evidence.reviewVerdict}` : "",
     todo.lastError ? `- Last error: ${todo.lastError}` : "",
+    // #134: the answer to a question asked at the merge gate goes to the Chief, not to the worker.
+    reason === "question_answered" && String(todo.question?.answeredText || "").trim() ? `- The user answered the question asked at this gate: "${String(todo.question.answeredText).trim().slice(0, 2e3)}". It is recorded on the card; no build was started, the review verdict and the test result are unchanged.` : "",
     // 0.9.58: hand the sub-agent's own last words back with the notice, so the Chief does not open the
     // whole conversation just to learn what happened (supervisor hand-back).
     todo.gateKind !== "deliverable" && String(todo.evidence?.workerReport || "").trim() ? `- Worker's final report (this round${todo.evidence.workerReport.length >= 3e3 ? ", cut at 3000 chars" : ""}):
@@ -16709,8 +19466,8 @@ async function probeSqlite() {
 function readRepoGuidelines(worktreePath, maxChars = 2400) {
   if (!worktreePath) return "";
   for (const fname of ["AGENTS.md", "CLAUDE.md"]) {
-    const p2 = join6(worktreePath, fname);
-    if (existsSync6(p2)) {
+    const p2 = join7(worktreePath, fname);
+    if (existsSync8(p2)) {
       try {
         const raw = readFileSync5(p2, "utf8").trim();
         if (raw) return `[${fname}]
@@ -16753,7 +19510,7 @@ function isHostFailedTurnRow(m3) {
   return Boolean(text) && HOST_FAILED_TURN_TEXTS.some((t2) => text.startsWith(t2));
 }
 function normalizeHostMessages(res) {
-  const list = Array.isArray(res?.messages) ? res.messages : [];
+  const list = extractHostList(res, ["messages", "items", "data"]);
   return list.map((m3) => {
     const failedTurn = isHostFailedTurnRow(m3);
     return {
@@ -16899,13 +19656,13 @@ var REVIEW_VERDICT_NUDGE = [
   "\u672C\u6761\u56DE\u590D\u91CC\u53EA\u5199\u8FD9\u4E00\u884C\u7ED3\u8BBA\uFF0C\u4E0D\u8981\u518D\u5F15\u7528\u6216\u590D\u8FF0\u53E6\u4E00\u79CD\u7ED3\u8BBA\u884C\uFF1A\u4E24\u79CD\u7ED3\u8BBA\u884C\u540C\u65F6\u51FA\u73B0\u65F6\u5E73\u53F0\u4E0D\u4F1A\u8BB0\u4E3A\u901A\u8FC7\u3002"
 ].join("\n");
 function readHostHermesMaxTurns(profile = "default") {
-  const base = String(process.env.HERMES_HOME || "").trim() || join6(homedir5(), ".hermes");
+  const base = String(process.env.HERMES_HOME || "").trim() || join7(homedir5(), ".hermes");
   const candidates = [
-    join6(base, "profiles", String(profile || "default"), "config.yaml"),
-    join6(base, "config.yaml")
+    join7(base, "profiles", String(profile || "default"), "config.yaml"),
+    join7(base, "config.yaml")
   ];
   for (const p2 of candidates) {
-    if (!existsSync6(p2)) continue;
+    if (!existsSync8(p2)) continue;
     try {
       const raw = readFileSync5(p2, "utf8");
       const block = raw.match(/(?:^|\n)agent:\s*\n([\s\S]*?)(?:\n[a-zA-Z0-9_-]+:|\s*$)/);
@@ -16932,8 +19689,8 @@ function isPathInside(targetPath, parentDir) {
 function sanitizeChatAttachments(rawList, dataDir) {
   if (!Array.isArray(rawList) || !rawList.length) return [];
   const allowedRoots = [
-    resolve3(join6(dataDir, "uploads")),
-    resolve3(join6(homedir5(), ".hermes-web-ui", "upload"))
+    resolve3(join7(dataDir, "uploads")),
+    resolve3(join7(homedir5(), ".hermes-web-ui", "upload"))
   ];
   if (process.env.UPLOAD_DIR) allowedRoots.push(resolve3(process.env.UPLOAD_DIR));
   const clean2 = [];
@@ -16943,10 +19700,10 @@ function sanitizeChatAttachments(rawList, dataDir) {
     if (!rawPath) continue;
     const absPath = resolve3(rawPath);
     const allowed = allowedRoots.some((root) => isPathInside(absPath, root));
-    if (!allowed || !existsSync6(absPath)) continue;
+    if (!allowed || !existsSync8(absPath)) continue;
     let size = Number(item.size || 0);
     try {
-      const st = statSync2(absPath);
+      const st = statSync3(absPath);
       if (!st.isFile()) continue;
       if (!size) size = st.size;
     } catch {
@@ -17006,14 +19763,18 @@ function guardDisposedDb(db, isDisposed) {
     }
   });
 }
-function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3e3, instructionDedupeMs = 6e4, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5e3, mergeWorktreeBranchImpl = mergeWorktreeBranch }) {
+function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, pluginVersion = "", settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3e3, instructionDedupeMs = 6e4, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5e3, mergeWorktreeBranchImpl = mergeWorktreeBranch }) {
+  let hostStartupCheck = null;
+  const setStartupCheck = (snapshot) => {
+    hostStartupCheck = snapshot || null;
+  };
   let disposed = false;
   const disposeController = new AbortController();
   const inflightMerges = /* @__PURE__ */ new Set();
   const db = guardDisposedDb(hostDb, () => disposed);
-  const worktreesDir = join6(dataDir, "worktrees");
-  const uploadsDir = join6(dataDir, "uploads");
-  const chiefWorkspaceDir = join6(dataDir, "chief-workspace");
+  const worktreesDir = join7(dataDir, "worktrees");
+  const uploadsDir = join7(dataDir, "uploads");
+  const chiefWorkspaceDir = join7(dataDir, "chief-workspace");
   const testGateTimeoutMs = Number(config.testGateTimeoutMs) || 18e4;
   const settlingTodos = /* @__PURE__ */ new Set();
   const repeatReviewSettles = /* @__PURE__ */ new Map();
@@ -17025,6 +19786,90 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
   const reviewLaunches = /* @__PURE__ */ new Map();
   const buildSlotReservations = /* @__PURE__ */ new Map();
   const launchingTopics = /* @__PURE__ */ new Set();
+  const runEnds = createRunEndQueue({ clock });
+  const RUN_END_BATCH_MS = Math.max(1e3, Number(config.runEndBatchMs) || 6e4);
+  const gateRuns = /* @__PURE__ */ new Map();
+  const GATE_INLINE_WAIT_MS = Math.max(0, Number(config.gateInlineWaitMs ?? 2e4));
+  const hostEventAt = /* @__PURE__ */ new Map();
+  const topicIdleProbes = /* @__PURE__ */ new Map();
+  const runFlagUnknownSince = /* @__PURE__ */ new Map();
+  const runFlagStaleMs = Math.max(1e3, Number(config.runFlagStaleMs) || RUN_FLAG_STALE_MS);
+  const lastRunIdBySession = /* @__PURE__ */ new Map();
+  const recentAborts = [];
+  const MAX_RECENT_ABORTS = 30;
+  const detachedLaunches = /* @__PURE__ */ new Map();
+  const DETACHED_LAUNCH_GRACE_MS = Math.max(0, Number(config.detachedLaunchGraceMs ?? 3e4));
+  function classifyAbortCause(run, err) {
+    const reason = run?.signal?.aborted ? run.signal.reason : null;
+    if (reason && (reason?.name === "TimeoutError" || /timed?\s*out|timeout/i.test(String(reason?.message || "")))) return "host-timeout";
+    if (run?.signal?.aborted) return "client-abort";
+    const msg = String(err?.message || err || "");
+    if (err?.name === "TimeoutError" || /timed?\s*out|timeout/i.test(msg)) return "host-timeout";
+    return "host-cancel";
+  }
+  function isAbortLikeError(err) {
+    return err?.name === "AbortError" || err?.name === "TimeoutError" || /abort|timed?\s*out|timeout/i.test(String(err?.message || err || ""));
+  }
+  function recordRunAbort(run, { stage, cause, elapsedMs = 0, sessionId = "", runId = "", topicId = "", todoId = "", rpc = "", detail = "" }) {
+    const userId = Number(run?.identity?.userId ?? 0);
+    const profile = String(run?.identity?.profile || "default");
+    const sid = String(sessionId || "");
+    const rid = String(runId || (sid ? lastRunIdBySession.get(sid) : "") || "");
+    let tid = String(topicId || "");
+    if (!tid && sid) {
+      try {
+        tid = String(db.findTopicBySessionId(sid)?.topicId || "");
+      } catch {
+      }
+    }
+    const entry = {
+      at: Date.now(),
+      stage: String(stage || "launch"),
+      cause: String(cause || "host-cancel"),
+      elapsedMs: Math.max(0, Math.round(Number(elapsedMs) || 0)),
+      sessionId: sid,
+      runId: rid,
+      topicId: tid,
+      ...todoId ? { todoId: String(todoId) } : {},
+      ...rpc ? { rpc: String(rpc).slice(0, 80) } : {},
+      ...detail ? { detail: String(detail).slice(0, 200) } : {}
+    };
+    recentAborts.push({ ...entry, userId, profile });
+    if (recentAborts.length > MAX_RECENT_ABORTS) recentAborts.splice(0, recentAborts.length - MAX_RECENT_ABORTS);
+    try {
+      log?.warn?.(
+        `run aborted: stage=${entry.stage} cause=${entry.cause} elapsedMs=${entry.elapsedMs} topicId=${tid || "-"} sessionId=${sid || "-"} runId=${rid || "-"}${rpc ? ` rpc=${rpc}` : ""}${todoId ? ` todoId=${todoId}` : ""}`,
+        { stage: entry.stage, cause: entry.cause, elapsedMs: entry.elapsedMs, sessionId: sid, runId: rid, topicId: tid, ...todoId ? { todoId } : {}, ...rpc ? { rpc } : {} }
+      );
+    } catch {
+    }
+    return entry;
+  }
+  function recordRpcAbort(run, rpcName, input, err, elapsedMs = 0) {
+    if (!run?.signal?.aborted && !isAbortLikeError(err)) return null;
+    const src = input && typeof input === "object" ? input : {};
+    const todoId = String(src.todoId || "");
+    let topicId = String(src.topicId || "");
+    let sessionId = "";
+    try {
+      if (topicId) sessionId = String(db.getTopic(run.identity.userId, run.identity.profile, topicId)?.chiefSessionId || "");
+      else if (todoId) {
+        const todo = db.getTodo(run.identity.userId, run.identity.profile, todoId);
+        topicId = String(todo?.topicId || "");
+        sessionId = String(todo?.buildSessionId || todo?.reviewSessionId || "");
+      }
+    } catch {
+    }
+    return recordRunAbort(run, { stage: "rpc", cause: classifyAbortCause(run, err), elapsedMs, sessionId, topicId, todoId, rpc: rpcName, detail: String(err?.message || err || "") });
+  }
+  function listRecentAborts(run, limit = 10) {
+    const userId = Number(run?.identity?.userId ?? 0);
+    const profile = String(run?.identity?.profile || "default");
+    return recentAborts.filter((e) => e.userId === userId && e.profile === profile).slice(-limit).reverse().map(({ userId: _u, profile: _p, ...rest }) => rest);
+  }
+  const RECONCILE_PROBE_MS = Math.max(300, Number(config.reconcileProbeMs) || 2500);
+  const liveChatSyncedAt = /* @__PURE__ */ new Map();
+  const LIVE_CHAT_SYNC_MS = 15e3;
   void sendBudgetMs;
   const MESSAGE_TODO_BUDGET_MS = Math.max(0, Number(messageTodoBudgetMs) || 0);
   const SLOW_LAUNCH_WARN_MS = Math.max(0, Number(slowLaunchWarnMs) || 0);
@@ -17063,9 +19908,9 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
   const COMPRESS_LOCK_MS = 135e3;
   function ensureChiefWorkspace() {
     try {
-      mkdirSync3(chiefWorkspaceDir, { recursive: true });
-      const readmePath = join6(chiefWorkspaceDir, "CHIEF-GOVERNANCE-HUB.md");
-      if (!existsSync6(readmePath)) {
+      mkdirSync4(chiefWorkspaceDir, { recursive: true });
+      const readmePath = join7(chiefWorkspaceDir, "CHIEF-GOVERNANCE-HUB.md");
+      if (!existsSync8(readmePath)) {
         writeFileSync2(
           readmePath,
           "# Ekko ToDo Chief Governance Hub\n\nThis directory is the isolated orchestration workspace for Chief.\nChief does NOT hold direct write access to project repositories.\nUse `ekko-todo` MCP tools (`inspect_project_repo`, `create_todo`, `run_build`, `run_review`, `merge_build`) to inspect repositories and dispatch work to dedicated Worker Agents in isolated Git worktrees.\n",
@@ -17122,7 +19967,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     if (categoryIdCache.has(cacheKey)) return categoryIdCache.get(cacheKey);
     try {
       const listed = await req("/api/studio/session-categories", { method: "GET" }).catch(() => null);
-      const cats = Array.isArray(listed?.categories) ? listed.categories : [];
+      const cats = extractHostList(listed, ["categories", "items", "data"]);
       const existing = cats.find((c3) => String(c3?.name || "").trim().toLowerCase() === cleanName.toLowerCase());
       if (existing?.id) {
         categoryIdCache.set(cacheKey, Number(existing.id));
@@ -17184,8 +20029,8 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
   }
   function scheduleBackgroundSessionIsolation(run, { userId, profile, settings, wait = false } = {}) {
     const stateKey = `${userId}:${profile}`;
-    const topics = db.listTopics(userId, profile, { includeArchived: true });
-    const todos = db.listTodos(userId, profile);
+    const topics = db.listTopics(userId, profile, { includeArchived: true, includeMessages: false });
+    const todos = db.listTodosLight(userId, profile);
     const sessionIds = /* @__PURE__ */ new Set();
     for (const tp of topics) {
       if (tp.chiefSessionId) sessionIds.add(tp.chiefSessionId);
@@ -17298,16 +20143,54 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       state: await getSnapshot(run)
     };
   }
-  async function launchSessionRun(run, sessionId, input, options) {
-    const startedAt = Date.now();
+  const DETACHED_LAUNCH_NOTICE = "\u26A0\uFE0F \u542F\u52A8\u8BF7\u6C42\u5DF2\u65AD\u5F00\uFF08\u53D1\u8D77\u5B83\u7684\u63D2\u4EF6\u8C03\u7528\u63D0\u524D\u7ED3\u675F\uFF09\uFF0C\u603B\u7BA1\u4F1A\u8BDD\u53EF\u80FD\u4ECD\u5728\u8FD0\u884C\uFF1B\u63D2\u4EF6\u4F1A\u5728\u540E\u53F0\u6838\u5B9E\uFF0C\u4E0D\u5FC5\u91CD\u53D1\u3002";
+  function noteDetachedLaunch(run, userId, profile, topicId, sessionId, { bubbleId = "", wakeText = "" } = {}) {
+    detachedLaunches.set(topicId, { userId, profile, sessionId, at: clock(), bubbleId, wakeText });
+    if (detachedLaunches.size > 200) detachedLaunches.delete(detachedLaunches.keys().next().value);
     try {
-      return await run.host.sessions.run(sessionId, input, options);
+      db.addTopicMessage(userId, profile, topicId, { kind: "system", text: DETACHED_LAUNCH_NOTICE, progressNotice: DETACHED_LAUNCH_NOTICE });
+    } catch {
+    }
+    emitUpdated(run, `chief.launch.detached:${topicId}`);
+  }
+  function confirmDetachedLaunch(sessionId) {
+    for (const [topicId, entry] of detachedLaunches) {
+      if (entry.sessionId === sessionId) detachedLaunches.delete(topicId);
+    }
+  }
+  function resolveDetachedLaunch(run, userId, profile, topicId) {
+    const entry = detachedLaunches.get(topicId);
+    if (!entry || entry.userId !== userId || entry.profile !== profile) return false;
+    if (clock() - entry.at < DETACHED_LAUNCH_GRACE_MS) return false;
+    detachedLaunches.delete(topicId);
+    if (entry.wakeText) db.enqueueTopicItem(userId, profile, topicId, { kind: "wake", text: entry.wakeText });
+    if (entry.bubbleId) db.setTopicMessageSendError(userId, profile, topicId, entry.bubbleId, "\u542F\u52A8\u8BF7\u6C42\u65AD\u5F00\u540E\uFF0C\u5BBF\u4E3B\u6CA1\u6709\u786E\u8BA4\u6536\u5230\u8FD9\u6761\u6D88\u606F\uFF0C\u8BF7\u91CD\u53D1");
+    try {
+      log?.warn?.(`Detached Chief launch was not confirmed by the host: topicId=${topicId} sessionId=${entry.sessionId}`, { topicId, sessionId: entry.sessionId, runId: lastRunIdBySession.get(entry.sessionId) || "", requeuedWake: Boolean(entry.wakeText) });
+    } catch {
+    }
+    emitUpdated(run, `chief.launch.unconfirmed:${topicId}`);
+    return true;
+  }
+  async function launchSessionRun(run, sessionId, input, options, launchCtx = {}) {
+    const startedAt = Date.now();
+    const topicId = String(launchCtx?.topicId || "");
+    const todoId = String(launchCtx?.todoId || "");
+    const preAborted = Boolean(run?.signal?.aborted);
+    try {
+      const res = await invokeHostSession(run?.host, "run", [sessionId, input, options], { required: true });
+      return res.value;
     } catch (err) {
       const msg = String(err?.message || err || "");
       const callEnded = Boolean(run?.signal?.aborted);
-      log?.warn?.(`sessions.run rejected: ${msg.slice(0, 300)}${callEnded ? "\uFF08\u53D1\u8D77\u8FD9\u6B21\u542F\u52A8\u7684\u63D2\u4EF6\u8C03\u7528\u5DF2\u7ED3\u675F\uFF09" : ""}`, { sessionId, ms: Date.now() - startedAt, error: msg.slice(0, 300), callEnded });
+      const ids = `${topicId ? ` topicId=${topicId}` : ""}${todoId ? ` todoId=${todoId}` : ""} sessionId=${sessionId || "-"}`;
+      log?.warn?.(`sessions.run rejected: ${msg.slice(0, 300)}${callEnded ? "\uFF08\u53D1\u8D77\u8FD9\u6B21\u542F\u52A8\u7684\u63D2\u4EF6\u8C03\u7528\u5DF2\u7ED3\u675F\uFF09" : ""}${ids}`, { sessionId, runId: lastRunIdBySession.get(sessionId) || "", topicId, ...todoId ? { todoId } : {}, ms: Date.now() - startedAt, error: msg.slice(0, 300), callEnded });
       if (/already running/i.test(msg)) return { run_id: "", recoveredFromTimeout: true, alreadyRunning: true };
       if (!/abort|timed?\s*out|timeout/i.test(msg)) throw err;
+      recordRunAbort(run, { stage: "launch", cause: classifyAbortCause(run, err), elapsedMs: Date.now() - startedAt, sessionId, topicId, todoId, detail: msg });
+      if (callEnded && !preAborted && launchCtx?.detachOnAbort) {
+        return { run_id: lastRunIdBySession.get(sessionId) || "", detached: true, launchState: "detached" };
+      }
       if (callEnded) {
         const ended = new Error(`${msg || "aborted"}\uFF08\u53D1\u8D77\u8FD9\u6B21\u542F\u52A8\u7684\u63D2\u4EF6\u8C03\u7528\u5DF2\u7ED3\u675F\uFF0C\u672C\u6B21\u6CA1\u6709\u542F\u52A8\uFF09`);
         ended.code = "HOST_CALL_ENDED";
@@ -17322,9 +20205,24 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       throw err;
     }
   }
+  function endedHandleProbe(run, sessionId) {
+    const act = sessionActivity.get(sessionId);
+    const lastEvent = hostEventAt.get(sessionId) || 0;
+    const evidence = Boolean(act?.running && lastEvent && clock() - lastEvent < runFlagStaleMs);
+    recordProbeAbort(run, sessionId);
+    return evidence ? { known: false, isWorking: true, runStartedAt: Number(act?.startedAt || 0), handleEnded: true, evidence: "host-events" } : { known: false, isWorking: false, runStartedAt: 0, handleEnded: true };
+  }
+  const probeAbortNotedAt = /* @__PURE__ */ new Map();
+  function recordProbeAbort(run, sessionId) {
+    const now = Date.now();
+    if (now - (probeAbortNotedAt.get(sessionId) || 0) < 6e4) return;
+    probeAbortNotedAt.set(sessionId, now);
+    if (probeAbortNotedAt.size > 200) probeAbortNotedAt.delete(probeAbortNotedAt.keys().next().value);
+    recordRunAbort(run, { stage: "probe", cause: classifyAbortCause(run, null), sessionId });
+  }
   async function probeSessionWorking(run, sessionId, { timeoutMs = 1800 } = {}) {
     if (!sessionId) return { known: false, isWorking: false, runStartedAt: 0 };
-    if (run?.signal?.aborted) return { known: false, isWorking: false, runStartedAt: 0, handleEnded: true };
+    if (run?.signal?.aborted) return endedHandleProbe(run, sessionId);
     if (typeof run?.host?.sessions?.connect === "function") {
       const socketProbe = await new Promise((resolveProbe) => {
         let settled2 = false;
@@ -17364,7 +20262,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       if (socketProbe && socketProbe.known) return socketProbe;
     }
     const detail = await run?.host?.sessions?.get?.(sessionId).catch(() => null);
-    if (run?.signal?.aborted) return { known: false, isWorking: false, runStartedAt: 0, handleEnded: true };
+    if (run?.signal?.aborted) return endedHandleProbe(run, sessionId);
     if (!detail || typeof detail !== "object") {
       return { known: false, isWorking: true, runStartedAt: 0 };
     }
@@ -17385,7 +20283,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     }
     try {
       const res = await run?.host?.agents?.list?.();
-      const agents = Array.isArray(res?.agents) ? res.agents : [];
+      const agents = extractHostList(res, ["agents", "items", "data"]);
       const mapped = agents.map((a) => ({
         id: String(a.id || ""),
         name: String(a.name || a.id || ""),
@@ -17471,10 +20369,10 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     }
     const ext = extname(rawName);
     const safeExt = /^\.[A-Za-z0-9]{1,20}$/.test(ext) ? ext : "";
-    const dir = join6(uploadsDir, profile);
-    mkdirSync3(dir, { recursive: true });
+    const dir = join7(uploadsDir, profile);
+    mkdirSync4(dir, { recursive: true });
     const storedName = `${randomBytes2(8).toString("hex")}${safeExt}`;
-    const fullPath = join6(dir, storedName);
+    const fullPath = join7(dir, storedName);
     writeFileSync2(fullPath, buf);
     const type = isImageAttachment(rawName, mediaType) ? "image" : "file";
     return {
@@ -17537,7 +20435,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
         }
         if (!models.length && run?.host?.models?.list) {
           const listed = await run.host.models.list().catch(() => null);
-          const data = Array.isArray(listed?.data) ? listed.data : [];
+          const data = extractHostList(listed, ["data", "models", "items"]);
           for (const item of data) {
             const rawId = String(item.id || "");
             const ownedBy = String(item.owned_by || "");
@@ -17570,7 +20468,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
         };
       } else if (run?.host?.agents?.models) {
         const res = await run.host.agents.models(cleanEngine, Boolean(refresh));
-        const rawModels = Array.isArray(res?.models) ? res.models : [];
+        const rawModels = extractHostList(res, ["models", "data", "items"]);
         const models = rawModels.filter((m3) => !m3.hidden).map((m3) => ({
           id: String(m3.id || ""),
           name: String(m3.name || m3.id || ""),
@@ -17613,8 +20511,119 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       return { available: false, memory: "", user: "", soul: "", entryCount: 0 };
     }
   }
-  async function getSnapshot(run) {
-    return fitSnapshotBudget(await buildSnapshot(run));
+  async function getSnapshot(run, opts = null) {
+    return fitSnapshotBudget(await buildSnapshot(run, opts));
+  }
+  function computeStateEtag(run) {
+    const { userId, profile } = run.identity;
+    const dbFp = db.getSnapshotFingerprint(userId, profile);
+    const engCached = liveEnginesCache.get(profile)?.value;
+    const ghCached = ghProbeCache.get(`${userId}:${profile}`)?.value;
+    const ghDevice = getGithubDeviceLoginStatus();
+    const isoSync = isolationSyncState.get(`${userId}:${profile}`);
+    const activeSessions = [];
+    for (const [sid, act] of sessionActivity.entries()) {
+      if (!act) continue;
+      activeSessions.push(`${sid}:${act.running ? 1 : 0}:${act.stage || ""}:${act.activeTool || ""}:${act.toolCount || 0}:${act.startedAt || 0}:${act.updatedAt || 0}`);
+    }
+    activeSessions.sort();
+    const activeMerges = [];
+    for (const [tid, act] of todoMergeActivity.entries()) {
+      if (!act) continue;
+      activeMerges.push(`${tid}:${act.running ? 1 : 0}:${act.stage || ""}:${act.activeTool || ""}:${act.toolCount || 0}:${act.startedAt || 0}`);
+    }
+    activeMerges.sort();
+    const launching = [...launchingTopics].sort();
+    const launchingMsgs = [...launchingMessages.entries()].sort((a, b2) => a[0].localeCompare(b2[0])).map(([k2, v]) => `${k2}=${v}`);
+    const locks = [];
+    for (const tid of compressLocks.keys()) {
+      const lock = compressLockOf(tid);
+      if (lock) locks.push(`${tid}=${lock.since}`);
+    }
+    locks.sort();
+    const stalls = [];
+    for (const [tid, entry] of buildActivity.entries()) {
+      if (!entry) continue;
+      stalls.push(`${tid}:${entry.suspicious ? 1 : 0}:${entry.lastActivityAt || 0}`);
+    }
+    stalls.sort();
+    const payload = JSON.stringify([
+      dbFp.todos_sig || "",
+      dbFp.topics_sig || "",
+      dbFp.topic_msgs_sig || "",
+      dbFp.topic_msgs_err_sig || "",
+      dbFp.topic_msgs_q_sig || "",
+      dbFp.topic_msgs_todo_n || 0,
+      dbFp.topic_queue_sig || "",
+      dbFp.todo_watches_sig || "",
+      dbFp.agents_sig || "",
+      dbFp.cooldowns_sig || "",
+      dbFp.projects_sig || "",
+      dbFp.memories_sig || "",
+      dbFp.settings_sig || "",
+      dbFp.schedules_sig || "",
+      dbFp.quota_sig || "",
+      dbFp.wake_adopt_sig || "",
+      // C3 (#157): topic-adopt sentinels moved to topic_adopt_keys.
+      dbFp.topic_adopt_sig || "",
+      engCached !== void 0 ? engCached.map((e) => `${e.id}:${e.installed ? 1 : 0}:${e.version || ""}`).join(",") : "cold",
+      ghCached !== void 0 ? `${ghCached.ghAvailable ? 1 : 0}:${ghCached.authenticated ? 1 : 0}:${ghCached.username || ""}:${ghCached.authSource || ""}` : "cold",
+      `${ghDevice.active ? 1 : 0}:${ghDevice.status || ""}:${ghDevice.userCode || ""}:${ghDevice.error || ""}`,
+      isoSync ? `${isoSync.running ? 1 : 0}:${isoSync.mode || ""}:${isoSync.categoryName || ""}:${isoSync.total || 0}:${isoSync.done || 0}:${isoSync.generation || 0}:${isoSync.lastFinishedAt || 0}` : "",
+      activeSessions,
+      activeMerges,
+      launching,
+      launchingMsgs,
+      locks,
+      stalls,
+      hostStartupCheck ? hostStartupCheck.mcpToolCount : 0,
+      String(process.env.HERMES_BRIDGE_MAX_TURNS || "")
+    ]);
+    return createHash("sha256").update(payload).digest("hex");
+  }
+  async function getState(run, input = {}) {
+    const openTopicId = input && typeof input === "object" && typeof input.activeTopicId === "string" ? input.activeTopicId.trim() : "";
+    const snapOpts = openTopicId ? { extraActiveTopicIds: [openTopicId] } : null;
+    const hasCondition = Boolean(input && typeof input === "object" && typeof input.ifNoneMatch === "string");
+    if (!hasCondition) {
+      return getSnapshot(run, snapOpts);
+    }
+    const requested = input.ifNoneMatch;
+    if (requested) {
+      const currentEtag = stateEtagFor(run, openTopicId);
+      if (requested === currentEtag) {
+        return { notModified: true, etag: currentEtag, checkedAt: Date.now() };
+      }
+    }
+    const snapshot = await getSnapshot(run, snapOpts);
+    const etag = stateEtagFor(run, openTopicId);
+    return { ...snapshot, etag };
+  }
+  function stateEtagFor(run, openTopicId = "") {
+    const base = computeStateEtag(run);
+    if (!openTopicId) return base;
+    return createHash("sha256").update(`${base}\0topic:${openTopicId}`).digest("hex");
+  }
+  async function getHostCapabilities(run) {
+    const { userId, profile } = run.identity;
+    const sqliteBuiltin = await probeSqlite();
+    const engCached = liveEnginesCache.get(profile);
+    const ghCached = ghProbeCache.get(`${userId}:${profile}`);
+    const liveEngines = engCached?.value || [];
+    const githubCli = ghCached?.value || null;
+    const agents = db.listAgents(userId, profile);
+    const settings = db.peekSettings(userId, profile);
+    const chief = settings?.chiefAgentId && agents.find((a) => a.id === settings.chiefAgentId) || agents.find((a) => a.role === "chief") || agents[0] || null;
+    const report = buildHostCapabilitiesReport(run, {
+      startupCheck: hostStartupCheck,
+      chiefEngine: chief?.engine || "hermes",
+      liveEngines,
+      pluginVersion,
+      mcpToolCount: hostStartupCheck ? hostStartupCheck.mcpToolCount : 0,
+      sqliteBuiltin,
+      githubCli
+    });
+    return { ...report, recentAborts: listRecentAborts(run, 10) };
   }
   function getTodoDiffs(run, { todoId }) {
     const { userId, profile } = run.identity;
@@ -17626,32 +20635,93 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     const { userId, profile } = run.identity;
     return db.searchWorkspace(userId, profile, input);
   }
+  const SNAPSHOT_RECENT_TERMINAL_TODOS = 50;
+  const SNAPSHOT_ACTIVE_TOPIC_MESSAGES = 20;
   function getTodoDetail(run, { todoId }) {
     const { userId, profile } = run.identity;
     const todo = db.getTodo(userId, profile, todoId);
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
-    const detail = fitTodoDetail(todo);
+    const detail = fitTodoDetail(todo, TODO_DETAIL_BUDGET - 2048);
+    const scalar = buildTodoScalarViewForStub(todo, userId, profile);
+    scalar.createdBy = todo.createdBy || "chief";
+    const out = { ...detail, todo: scalar };
     const mismatch = todoTopicMismatch(userId, profile, todo);
-    return mismatch ? { ...detail, topicProjectMismatch: mismatch } : detail;
+    return mismatch ? { ...out, topicProjectMismatch: mismatch } : out;
   }
-  async function buildSnapshot(run) {
+  function buildTerminalTodoSummaryView(td, userId, profile, topicProjectIds) {
+    const scalar = buildTodoScalarViewForStub(td, userId, profile, topicProjectIds);
+    scalar.createdBy = td.createdBy || "chief";
+    const evidence = td.evidence && typeof td.evidence === "object" ? td.evidence : {};
+    const dbBytes = td.detailBytes || {};
+    const diffCount = td.hasDiffs ? Math.max(1, Number(evidence.filesChanged) || 0) : 0;
+    const stubbedFields = [];
+    if (Number(dbBytes.spec || 0) > 0) stubbedFields.push("spec");
+    if (Number(dbBytes.plan || 0) > 0) stubbedFields.push("plan");
+    if (Number(dbBytes.diffs || 0) > 2) stubbedFields.push("diffs");
+    if (Number(dbBytes.buildChat || 0) > 2) stubbedFields.push("buildChat");
+    if (Number(dbBytes.timeline || 0) > 2) stubbedFields.push("timeline");
+    if (Number(dbBytes.evidence || 0) > 2) stubbedFields.push("evidence");
+    if (Number(dbBytes.question || 0) > 2) stubbedFields.push("question");
+    if (Number(dbBytes.fallbackHistory || 0) > 2) stubbedFields.push("fallbackHistory");
+    return {
+      ...scalar,
+      spec: "",
+      plan: "",
+      diffs: [],
+      buildChat: [],
+      timeline: [],
+      fallbackHistory: [],
+      evidence,
+      question: { active: false, options: [] },
+      diffCount,
+      hasPlan: Number(dbBytes.plan || 0) > 0,
+      stubbed: true,
+      stubbedFields
+    };
+  }
+  function listArchivedTodos(run, input = {}) {
     const { userId, profile } = run.identity;
-    const sqliteBuiltin = await probeSqlite();
+    const page = db.listArchivedTodosPage(userId, profile, {
+      cursor: input?.cursor || null,
+      limit: input?.limit ?? 40
+    });
+    const topicProjectIds = new Map(db.listTopicProjectIds(userId, profile).map((t2) => [t2.id, t2.projectId]));
+    const items = page.items.map((td) => buildTerminalTodoSummaryView(td, userId, profile, topicProjectIds));
+    const out = { items, hasMore: Boolean(page.hasMore) };
+    if (page.hasMore && page.nextCursor) out.nextCursor = page.nextCursor;
+    return out;
+  }
+  function listTopicMessages(run, input = {}) {
+    const { userId, profile } = run.identity;
+    const page = db.listTopicMessagesPage(userId, profile, input.topicId, {
+      cursor: input?.cursor || null,
+      before: input?.before ?? null,
+      limit: input?.limit ?? 40
+    });
+    const items = page.items.some((m3) => String(m3?.text || "").length > MAX_TOPIC_MESSAGE_CHARS) ? page.items.map((m3) => String(m3?.text || "").length > MAX_TOPIC_MESSAGE_CHARS ? { ...m3, text: clampText(m3.text, MAX_TOPIC_MESSAGE_CHARS), textTrimmed: true } : m3) : page.items;
+    const out = { items, hasMore: Boolean(page.hasMore) };
+    if (page.hasMore && page.nextCursor) out.nextCursor = page.nextCursor;
+    return out;
+  }
+  function resolveLiveEnginesCached(run, { warm = true } = {}) {
+    const { userId, profile } = run.identity;
     const engCached = liveEnginesCache.get(profile);
     const ghCached = ghProbeCache.get(`${userId}:${profile}`);
     const warmKey = `${userId}:${profile}`;
-    const needWarm = !engCached || Date.now() - engCached.ts >= 45e3 || (!ghCached || Date.now() - ghCached.ts >= 3e4);
-    if (needWarm && !warmingRuntimeProfiles.has(warmKey)) {
-      warmingRuntimeProfiles.add(warmKey);
-      void Promise.all([
-        probeLiveEngines(run, false),
-        getGithubStatusCached(userId, profile, false)
-      ]).then(() => {
-        emitUpdated(run, "runtime.warmed");
-      }).catch(() => {
-      }).finally(() => {
-        warmingRuntimeProfiles.delete(warmKey);
-      });
+    if (warm) {
+      const needWarm = !engCached || Date.now() - engCached.ts >= 45e3 || (!ghCached || Date.now() - ghCached.ts >= 3e4);
+      if (needWarm && !warmingRuntimeProfiles.has(warmKey)) {
+        warmingRuntimeProfiles.add(warmKey);
+        void Promise.all([
+          probeLiveEngines(run, false),
+          getGithubStatusCached(userId, profile, false)
+        ]).then(() => {
+          emitUpdated(run, "runtime.warmed");
+        }).catch(() => {
+        }).finally(() => {
+          warmingRuntimeProfiles.delete(warmKey);
+        });
+      }
     }
     const liveEngines = engCached?.value || [
       { id: "hermes", name: "Hermes Agent", vendor: "Nous", installed: true, version: "", modes: ["scoped"] }
@@ -17663,8 +20733,20 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       authSource: "none",
       deviceFlow: getGithubDeviceLoginStatus()
     };
-    const settings = db.getSettings(userId, profile, config);
-    const agents = db.ensureDefaultAgents(userId, profile, liveEngines).map((a) => {
+    return { liveEngines, githubCli };
+  }
+  function buildSettingsView(settings) {
+    let settingsView = String(settings.charter || "").length > MAX_CHARTER_CHARS ? { ...settings, charter: clampText(settings.charter, MAX_CHARTER_CHARS), charterTrimmed: true } : settings;
+    if (String(settings.chiefAgentId || "").length > MAX_AGENT_REF_CHARS) {
+      settingsView = { ...settingsView, chiefAgentId: clampText(settings.chiefAgentId, MAX_AGENT_REF_CHARS), chiefAgentIdTrimmed: true };
+    }
+    if (String(settings.defaultCloneRoot || "").length > MAX_CLONE_ROOT_CHARS) {
+      settingsView = { ...settingsView, defaultCloneRoot: clampText(settings.defaultCloneRoot, MAX_CLONE_ROOT_CHARS), defaultCloneRootTrimmed: true };
+    }
+    return settingsView;
+  }
+  function buildAgentsView(userId, profile, liveEngines) {
+    return db.ensureDefaultAgents(userId, profile, liveEngines).map((a) => {
       const view = { ...a, cooldowns: db.listAgentCooldowns(a.id) };
       if (String(a.id || "").length > MAX_AGENT_REF_CHARS) {
         view.id = clampText(a.id, MAX_AGENT_REF_CHARS);
@@ -17683,14 +20765,18 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       }
       return view;
     });
-    const projects = db.listProjects(userId, profile).map((pj) => {
+  }
+  function buildProjectsView(userId, profile) {
+    return db.listProjects(userId, profile).map((pj) => {
       const trimmedFields = Object.keys(PROJECT_TEXT_LIMITS).filter((key) => String(pj[key] || "").length > PROJECT_TEXT_LIMITS[key]);
       if (!trimmedFields.length) return pj;
       const view = { ...pj, trimmedFields };
       for (const key of trimmedFields) view[key] = clampText(pj[key], PROJECT_TEXT_LIMITS[key]);
       return view;
     });
-    const memories = db.listMemories(userId, profile).map((m3) => {
+  }
+  function buildMemoriesView(userId, profile) {
+    return db.listMemories(userId, profile).map((m3) => {
       const longContent = String(m3.content || "").length > MAX_MEMORY_CONTENT_CHARS;
       const longTitle = String(m3.title || "").length > MAX_MEMORY_TITLE_CHARS;
       const longId = String(m3.id || "").length > MAX_AGENT_REF_CHARS;
@@ -17718,11 +20804,195 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       }
       return view;
     });
+  }
+  function listAgentsView(run) {
+    const { userId, profile } = run.identity;
+    const { liveEngines } = resolveLiveEnginesCached(run, { warm: false });
+    const agents = buildAgentsView(userId, profile, liveEngines);
+    return { agents, liveEngines };
+  }
+  function getSystemConfigView(run) {
+    const { userId, profile } = run.identity;
+    const { liveEngines } = resolveLiveEnginesCached(run, { warm: false });
+    const settings = db.getSettings(userId, profile, config);
+    const settingsView = buildSettingsView(settings);
+    const agents = buildAgentsView(userId, profile, liveEngines);
+    const projects = buildProjectsView(userId, profile);
+    const memories = buildMemoriesView(userId, profile);
+    const activeBuilds = db.countActiveBuilds(userId, profile);
+    return {
+      settings: settingsView,
+      agents,
+      projects,
+      memories,
+      concurrency: { active: activeBuilds, limit: settings.maxConcurrentBuilds },
+      enabledMemoriesCount: memories.filter((m3) => m3.enabled).length,
+      liveEngines
+    };
+  }
+  function buildTodoViewFromFull(td, userId, profile, topicProjectIds) {
+    let act = null;
+    if (td.phase === "merging") {
+      act = todoMergeActivity.get(td.id) || { running: true, stage: "merging", activeTool: "git merge", toolCount: 0, startedAt: td.updatedAt };
+    } else if (td.phase === "reviewing" && td.reviewSessionId) {
+      act = sessionActivity.get(td.reviewSessionId) || { running: true, stage: "reviewing", activeTool: "", toolCount: 0, startedAt: td.updatedAt };
+    } else if (td.phase === "building" && td.buildSessionId) {
+      act = sessionActivity.get(td.buildSessionId) || { running: true, stage: "building", activeTool: "", toolCount: 0, startedAt: td.updatedAt };
+    }
+    const view = { ...td, liveActivity: act };
+    const mismatch = todoTopicMismatch(userId, profile, td, topicProjectIds);
+    if (mismatch) view.topicProjectMismatch = mismatch;
+    if (act && (td.phase === "building" || td.phase === "reviewing")) {
+      const stall = stallView(td.id);
+      if (stall) view.stall = stall;
+    }
+    if (String(td.lastError || "").length > MAX_LAST_ERROR_CHARS) {
+      view.lastError = clampText(td.lastError, MAX_LAST_ERROR_CHARS);
+      view.lastErrorTrimmed = true;
+    }
+    if (String(td.spec || "").length > MAX_SPEC_CHARS) {
+      view.spec = clampText(td.spec, MAX_SPEC_CHARS);
+      view.specTrimmed = true;
+    }
+    const longIdFields = ["agentId", "reviewerId", "topicId"].filter((key) => String(td[key] || "").length > MAX_AGENT_REF_CHARS);
+    if (longIdFields.length) {
+      for (const key of longIdFields) view[key] = clampText(td[key], MAX_AGENT_REF_CHARS);
+      view.trimmedFields = longIdFields;
+    }
+    if (Array.isArray(td.tags) && (td.tags.length > MAX_TAGS || td.tags.some((tag) => String(tag || "").length > MAX_TAG_CHARS))) {
+      view.tags = clampTags(td.tags);
+      view.tagsTrimmed = true;
+    }
+    const questionView = clampQuestion(td.question);
+    if (questionView !== td.question) {
+      view.question = questionView;
+      view.questionTrimmed = true;
+    }
+    if (Buffer.byteLength(String(td.plan || "")) > MAX_PLAN_BYTES) {
+      view.plan = clampUtf8(td.plan, MAX_PLAN_BYTES);
+      view.planTrimmed = true;
+    }
+    if (String(td.title || "").length > MAX_TITLE_CHARS) {
+      view.title = clampText(td.title, MAX_TITLE_CHARS);
+      view.titleTrimmed = true;
+    }
+    if (Array.isArray(td.buildChat) && (td.buildChat.length > MAX_CHAT_ENTRIES || td.buildChat.some((m3) => String(m3?.text || "").length > MAX_CHAT_ENTRY_CHARS))) {
+      view.buildChat = clampBuildChat(td.buildChat);
+      view.buildChatTrimmed = true;
+    }
+    return view;
+  }
+  function buildTodoScalarViewForStub(td, userId, profile, topicProjectIds) {
+    const view = {
+      id: td.id,
+      number: td.number,
+      title: String(td.title || "").length > MAX_TITLE_CHARS ? clampText(td.title, MAX_TITLE_CHARS) : td.title,
+      kind: td.kind,
+      phase: td.phase,
+      gateOwner: td.gateOwner,
+      gateKind: td.gateKind,
+      projectId: td.projectId,
+      topicId: String(td.topicId || "").length > MAX_AGENT_REF_CHARS ? clampText(td.topicId, MAX_AGENT_REF_CHARS) : td.topicId,
+      agentId: String(td.agentId || "").length > MAX_AGENT_REF_CHARS ? clampText(td.agentId, MAX_AGENT_REF_CHARS) : td.agentId,
+      reviewerId: String(td.reviewerId || "").length > MAX_AGENT_REF_CHARS ? clampText(td.reviewerId, MAX_AGENT_REF_CHARS) : td.reviewerId,
+      engine: td.engine,
+      withPlan: td.withPlan,
+      tags: Array.isArray(td.tags) && (td.tags.length > MAX_TAGS || td.tags.some((tag) => String(tag || "").length > MAX_TAG_CHARS)) ? clampTags(td.tags) : td.tags,
+      lastError: String(td.lastError || "").length > MAX_LAST_ERROR_CHARS ? clampText(td.lastError, MAX_LAST_ERROR_CHARS) : td.lastError,
+      revision: td.revision,
+      createdAt: td.createdAt,
+      updatedAt: td.updatedAt,
+      branch: td.branch,
+      worktreePath: td.worktreePath,
+      snapshotSha: td.snapshotSha,
+      reviewedSha: td.reviewedSha,
+      buildSessionId: td.buildSessionId,
+      reviewSessionId: td.reviewSessionId
+    };
+    const mismatch = todoTopicMismatch(userId, profile, td, topicProjectIds);
+    if (mismatch) view.topicProjectMismatch = mismatch;
+    return view;
+  }
+  function mergeLightAndDetail(td, detail) {
+    return {
+      id: td.id,
+      projectId: td.projectId,
+      topicId: td.topicId,
+      number: td.number,
+      title: td.title,
+      kind: td.kind,
+      createdBy: td.createdBy,
+      tags: td.tags,
+      phase: td.phase,
+      gateOwner: td.gateOwner,
+      gateKind: td.gateKind,
+      withPlan: td.withPlan,
+      agentId: td.agentId,
+      reviewerId: td.reviewerId,
+      engine: td.engine,
+      activeConfigId: td.activeConfigId,
+      fallbackHistory: detail?.fallbackHistory ?? [],
+      branch: td.branch,
+      worktreePath: td.worktreePath,
+      baseCommit: td.baseCommit,
+      snapshotSha: td.snapshotSha,
+      reviewedSha: td.reviewedSha,
+      buildSessionId: td.buildSessionId,
+      buildRunId: td.buildRunId,
+      reviewSessionId: td.reviewSessionId,
+      reviewRunId: td.reviewRunId,
+      spec: detail?.spec ?? "",
+      plan: detail?.plan ?? "",
+      evidence: detail?.evidence ?? {},
+      question: detail?.question ?? { active: false, version: 0, title: "", why: "", options: [], answeredText: "" },
+      diffs: detail?.diffs ?? [],
+      buildChat: detail?.buildChat ?? [],
+      timeline: detail?.timeline ?? [],
+      lastError: td.lastError,
+      revision: td.revision,
+      createdAt: td.createdAt,
+      updatedAt: td.updatedAt
+    };
+  }
+  async function buildSnapshot(run, opts = null) {
+    const { userId, profile } = run.identity;
+    const sqliteBuiltin = await probeSqlite();
+    const { liveEngines, githubCli } = resolveLiveEnginesCached(run, { warm: true });
+    const useLightSnapshot = config?.useLightSnapshot !== false && typeof db.listActiveTodosFull === "function";
+    const settings = db.getSettings(userId, profile, config);
+    const agents = buildAgentsView(userId, profile, liveEngines);
+    const projects = buildProjectsView(userId, profile);
+    const memories = buildMemoriesView(userId, profile);
     adoptOrphanTopics(run, userId, profile);
     const topicTally = topicTodoTally(userId, profile);
-    const topics = db.listTopics(userId, profile).map((t2) => {
+    const activeTodosRaw = useLightSnapshot ? db.listActiveTodosFull(userId, profile) : null;
+    const terminalCounts = useLightSnapshot ? db.countTerminalTodosByPhase(userId, profile) : null;
+    const recentTerminalPage = useLightSnapshot ? db.listArchivedTodosPage(userId, profile, { limit: SNAPSHOT_RECENT_TERMINAL_TODOS }) : null;
+    let activeTopicIds = null;
+    let runningSessionIds = null;
+    if (useLightSnapshot) {
+      activeTopicIds = new Set(launchingTopics);
+      if (Array.isArray(opts?.extraActiveTopicIds)) {
+        for (const tid of opts.extraActiveTopicIds) {
+          if (tid) activeTopicIds.add(tid);
+        }
+      }
+      for (const td of activeTodosRaw) {
+        if (td.topicId) activeTopicIds.add(td.topicId);
+      }
+      runningSessionIds = /* @__PURE__ */ new Set();
+      for (const [sid, act] of sessionActivity.entries()) {
+        if (act?.running) runningSessionIds.add(sid);
+      }
+    }
+    const topicLoad = useLightSnapshot && typeof db.listTopicsForSnapshot === "function" ? db.listTopicsForSnapshot(userId, profile, {
+      maxMessages: SNAPSHOT_ACTIVE_TOPIC_MESSAGES,
+      activeTopicIds,
+      runningSessionIds
+    }) : { topics: db.listTopics(userId, profile), messageCounts: null, queuesByTopic: null };
+    const topics = topicLoad.topics.map((t2) => {
       const act = t2.chiefSessionId ? sessionActivity.get(t2.chiefSessionId) || null : null;
-      const queuedItems = db.listTopicQueue(userId, profile, t2.id);
+      const queuedItems = topicLoad.queuesByTopic ? topicLoad.queuesByTopic.get(t2.id) || [] : db.listTopicQueue(userId, profile, t2.id);
       const view = {
         ...t2,
         isRunning: Boolean(t2.isRunning || act?.running),
@@ -17755,131 +21025,103 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       if (view.queuedItems.some((q3) => String(q3?.text || "").length > MAX_QUEUED_TEXT_CHARS)) {
         view.queuedItems = view.queuedItems.map((q3) => String(q3?.text || "").length > MAX_QUEUED_TEXT_CHARS ? { ...q3, text: clampText(q3.text, MAX_QUEUED_TEXT_CHARS), textTrimmed: true } : q3);
       }
-      if (Array.isArray(t2.messages) && t2.messages.some((m3) => String(m3?.text || "").length > MAX_TOPIC_MESSAGE_CHARS)) {
-        view.messages = t2.messages.map((m3) => String(m3?.text || "").length > MAX_TOPIC_MESSAGE_CHARS ? { ...m3, text: clampText(m3.text, MAX_TOPIC_MESSAGE_CHARS), textTrimmed: true } : m3);
+      const rawMessages = Array.isArray(t2.messages) ? t2.messages : [];
+      let omitted = 0;
+      let totalMessages = rawMessages.length;
+      let recentMessages = rawMessages;
+      if (topicLoad.messageCounts) {
+        totalMessages = topicLoad.messageCounts.get(t2.id) ?? rawMessages.length;
+        omitted = Math.max(0, totalMessages - rawMessages.length);
+      } else {
+        omitted = rawMessages.length > MAX_TOPIC_MESSAGES_IN_VIEW ? rawMessages.length - MAX_TOPIC_MESSAGES_IN_VIEW : 0;
+        recentMessages = omitted > 0 ? rawMessages.slice(-MAX_TOPIC_MESSAGES_IN_VIEW) : rawMessages;
       }
+      view.messages = recentMessages.some((m3) => String(m3?.text || "").length > MAX_TOPIC_MESSAGE_CHARS) ? recentMessages.map((m3) => String(m3?.text || "").length > MAX_TOPIC_MESSAGE_CHARS ? { ...m3, text: clampText(m3.text, MAX_TOPIC_MESSAGE_CHARS), textTrimmed: true } : m3) : recentMessages;
+      view.messagesOmitted = omitted;
+      view.messageCount = totalMessages;
       return view;
     });
-    const topicProjectIds = new Map(db.listTopicProjectIds(userId, profile).map((t2) => [t2.id, t2.projectId]));
-    const todos = db.listTodos(userId, profile).map((td) => {
-      let act = null;
-      if (td.phase === "merging") {
-        act = todoMergeActivity.get(td.id) || { running: true, stage: "merging", activeTool: "git merge", toolCount: 0, startedAt: td.updatedAt };
-      } else if (td.phase === "reviewing" && td.reviewSessionId) {
-        act = sessionActivity.get(td.reviewSessionId) || { running: true, stage: "reviewing", activeTool: "", toolCount: 0, startedAt: td.updatedAt };
-      } else if (td.phase === "building" && td.buildSessionId) {
-        act = sessionActivity.get(td.buildSessionId) || { running: true, stage: "building", activeTool: "", toolCount: 0, startedAt: td.updatedAt };
-      }
-      const view = { ...td, liveActivity: act };
-      const mismatch = todoTopicMismatch(userId, profile, td, topicProjectIds);
-      if (mismatch) view.topicProjectMismatch = mismatch;
-      if (act && (td.phase === "building" || td.phase === "reviewing")) {
-        const stall = stallView(td.id);
-        if (stall) view.stall = stall;
-      }
-      if (String(td.lastError || "").length > MAX_LAST_ERROR_CHARS) {
-        view.lastError = clampText(td.lastError, MAX_LAST_ERROR_CHARS);
-        view.lastErrorTrimmed = true;
-      }
-      if (String(td.spec || "").length > MAX_SPEC_CHARS) {
-        view.spec = clampText(td.spec, MAX_SPEC_CHARS);
-        view.specTrimmed = true;
-      }
-      const longIdFields = ["agentId", "reviewerId", "topicId"].filter((key) => String(td[key] || "").length > MAX_AGENT_REF_CHARS);
-      if (longIdFields.length) {
-        for (const key of longIdFields) view[key] = clampText(td[key], MAX_AGENT_REF_CHARS);
-        view.trimmedFields = longIdFields;
-      }
-      if (Array.isArray(td.tags) && (td.tags.length > MAX_TAGS || td.tags.some((tag) => String(tag || "").length > MAX_TAG_CHARS))) {
-        view.tags = clampTags(td.tags);
-        view.tagsTrimmed = true;
-      }
-      const questionView = clampQuestion(td.question);
-      if (questionView !== td.question) {
-        view.question = questionView;
-        view.questionTrimmed = true;
-      }
-      if (Buffer.byteLength(String(td.plan || "")) > MAX_PLAN_BYTES) {
-        view.plan = clampUtf8(td.plan, MAX_PLAN_BYTES);
-        view.planTrimmed = true;
-      }
-      if (String(td.title || "").length > MAX_TITLE_CHARS) {
-        view.title = clampText(td.title, MAX_TITLE_CHARS);
-        view.titleTrimmed = true;
-      }
-      if (Array.isArray(td.buildChat) && (td.buildChat.length > MAX_CHAT_ENTRIES || td.buildChat.some((m3) => String(m3?.text || "").length > MAX_CHAT_ENTRY_CHARS))) {
-        view.buildChat = clampBuildChat(td.buildChat);
-        view.buildChatTrimmed = true;
-      }
-      return view;
-    });
-    const waitingTopics = topics.filter((t2) => !t2.archived && String(t2.brief?.waitingOnYou || "").trim()).length;
-    const humanAttention = todos.filter((t2) => t2.gateOwner === "human" && t2.phase !== "done" && t2.phase !== "closed").length + waitingTopics;
-    const chiefTracked = todos.filter((t2) => t2.gateOwner === "chief" && t2.phase !== "done" && t2.phase !== "closed").length;
-    const building = todos.filter((t2) => t2.phase === "building" || t2.phase === "reviewing").length;
-    const queued = todos.filter((t2) => t2.phase === "queued").length;
-    const merging = todos.filter((t2) => t2.phase === "merging").length;
-    const done = todos.filter((t2) => t2.phase === "done").length;
+    const topicProjectIds = new Map(topicLoad.topics.map((t2) => [t2.id, t2.projectId || ""]));
     const schedules = db.listSchedules(userId, profile);
     const quotaProviders = db.listQuotaProviders(userId, profile);
     const hostConfiguredTurns = readHostHermesMaxTurns(profile);
     const hostMaxTurns = hostConfiguredTurns || 0;
     const turnBudget = hostTurnBudget({ configured: hostConfiguredTurns, envOverride: process.env.HERMES_BRIDGE_MAX_TURNS });
     const needsOnboarding = !settings.onboardingCompleted && projects.length === 0 && topics.length === 0;
-    let settingsView = String(settings.charter || "").length > MAX_CHARTER_CHARS ? { ...settings, charter: clampText(settings.charter, MAX_CHARTER_CHARS), charterTrimmed: true } : settings;
-    if (String(settings.chiefAgentId || "").length > MAX_AGENT_REF_CHARS) {
-      settingsView = { ...settingsView, chiefAgentId: clampText(settings.chiefAgentId, MAX_AGENT_REF_CHARS), chiefAgentIdTrimmed: true };
-    }
-    if (String(settings.defaultCloneRoot || "").length > MAX_CLONE_ROOT_CHARS) {
-      settingsView = { ...settingsView, defaultCloneRoot: clampText(settings.defaultCloneRoot, MAX_CLONE_ROOT_CHARS), defaultCloneRootTrimmed: true };
-    }
-    return {
-      settings: settingsView,
-      concurrency: { active: building, limit: settings.maxConcurrentBuilds, queued },
-      counts: {
-        humanAttention,
-        waitingTopics,
-        chiefTracked,
-        building: building + merging,
-        queued,
-        done,
-        total: todos.length,
-        memories: memories.filter((m3) => m3.enabled).length,
-        schedules: schedules.filter((s) => s.enabled).length
-      },
-      projects,
-      agents,
-      memories,
-      topics,
-      todos,
-      schedules,
-      quotaProviders,
-      runtime: {
-        nodeVersion: process.version,
-        sqliteBuiltin,
-        profile,
-        mcpServer: "ekko-todo",
-        mcpToolCount: 31,
-        dataDir,
-        chiefWorkspaceDir: ensureChiefWorkspace(),
-        liveEngines,
-        githubCli,
-        needsOnboarding,
-        hostMaxTurns,
-        hostTurnBudget: turnBudget,
-        isolationSync: isolationSyncState.get(`${userId}:${profile}`) || {
-          running: false,
-          mode: settings.sessionIsolationMode,
-          categoryName: settings.sessionCategoryName,
-          total: 0,
-          done: 0,
-          generation: 0,
-          lastFinishedAt: 0
+    const settingsView = buildSettingsView(settings);
+    const waitingTopics = topics.filter((t2) => !t2.archived && String(t2.brief?.waitingOnYou || "").trim()).length;
+    const makeEnvelope = (todosArr, { doneCount, totalCount, archivedTotal, archivedNextCursor } = {}) => {
+      const activeSrc = useLightSnapshot ? activeTodosRaw : todosArr;
+      const humanAttention = activeSrc.filter((t2) => t2.gateOwner === "human" && t2.phase !== "done" && t2.phase !== "closed").length + waitingTopics;
+      const chiefTracked = activeSrc.filter((t2) => t2.gateOwner === "chief" && t2.phase !== "done" && t2.phase !== "closed").length;
+      const building = activeSrc.filter((t2) => t2.phase === "building" || t2.phase === "reviewing").length;
+      const queued = activeSrc.filter((t2) => t2.phase === "queued").length;
+      const merging = activeSrc.filter((t2) => t2.phase === "merging").length;
+      const done = doneCount !== void 0 ? doneCount : todosArr.filter((t2) => t2.phase === "done").length;
+      const total = totalCount !== void 0 ? totalCount : todosArr.length;
+      const envelope = {
+        settings: settingsView,
+        concurrency: { active: building, limit: settings.maxConcurrentBuilds, queued },
+        counts: {
+          humanAttention,
+          waitingTopics,
+          chiefTracked,
+          building: building + merging,
+          queued,
+          done,
+          total,
+          memories: memories.filter((m3) => m3.enabled).length,
+          schedules: schedules.filter((s) => s.enabled).length
         },
-        avatarSpec: AVATAR_UPLOAD_SPEC,
-        maxUploadBytes: MAX_CHAT_UPLOAD_BYTES
-      }
+        projects,
+        agents,
+        memories,
+        topics,
+        todos: todosArr,
+        archivedTodosTotal: archivedTotal !== void 0 ? archivedTotal : todosArr.filter((t2) => t2.phase === "done" || t2.phase === "closed").length,
+        schedules,
+        quotaProviders,
+        runtime: {
+          nodeVersion: process.version,
+          sqliteBuiltin,
+          profile,
+          mcpServer: "ekko-todo",
+          mcpToolCount: hostStartupCheck ? hostStartupCheck.mcpToolCount : 0,
+          dataDir,
+          chiefWorkspaceDir: ensureChiefWorkspace(),
+          liveEngines,
+          githubCli,
+          needsOnboarding,
+          hostMaxTurns,
+          hostTurnBudget: turnBudget,
+          isolationSync: isolationSyncState.get(`${userId}:${profile}`) || {
+            running: false,
+            mode: settings.sessionIsolationMode,
+            categoryName: settings.sessionCategoryName,
+            total: 0,
+            done: 0,
+            generation: 0,
+            lastFinishedAt: 0
+          },
+          avatarSpec: AVATAR_UPLOAD_SPEC,
+          maxUploadBytes: MAX_CHAT_UPLOAD_BYTES
+        }
+      };
+      if (archivedNextCursor) envelope.archivedTodosNextCursor = archivedNextCursor;
+      return envelope;
     };
+    if (!useLightSnapshot) {
+      const todos = db.listTodos(userId, profile).map((td) => buildTodoViewFromFull(td, userId, profile, topicProjectIds));
+      return makeEnvelope(todos);
+    }
+    const activeViews = activeTodosRaw.map((td) => buildTodoViewFromFull(td, userId, profile, topicProjectIds));
+    const terminalViews = recentTerminalPage.items.map((td) => buildTerminalTodoSummaryView(td, userId, profile, topicProjectIds));
+    return makeEnvelope([...activeViews, ...terminalViews], {
+      doneCount: terminalCounts.done,
+      totalCount: activeTodosRaw.length + terminalCounts.total,
+      archivedTotal: terminalCounts.total,
+      archivedNextCursor: recentTerminalPage.hasMore ? recentTerminalPage.nextCursor : null
+    });
   }
   async function addProject(run, input) {
     const { userId, profile } = run.identity;
@@ -17912,7 +21154,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       const baseDir = String(input.cloneParentDir || input.repoPath || "").trim();
       if (!baseDir) throw new Error("\u8BF7\u9009\u62E9\u514B\u9686\u76EE\u6807\u76EE\u5F55");
       const repoFolderName = parsed?.repo || String(input.name || "repo").replace(/[^a-zA-Z0-9._-]/g, "-");
-      const targetPath = input.useExactPath ? baseDir : join6(baseDir, repoFolderName);
+      const targetPath = input.useExactPath ? baseDir : join7(baseDir, repoFolderName);
       const storedGh = db.getGithubToken(userId, profile);
       inspected = await cloneGithubRepo({
         githubRepo: parsed?.nameWithOwner || input.githubRepo || "",
@@ -17954,11 +21196,10 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     const { userId, profile } = run.identity;
     const project = db.getProject(userId, profile, projectId);
     if (project) {
-      for (const todo of db.listTodos(userId, profile, projectId)) {
+      for (const todo of db.listTodosLight(userId, profile, { projectId })) {
         for (const sid of [todo.buildSessionId, todo.reviewSessionId]) {
           if (!sid) continue;
-          if (["building", "reviewing"].includes(todo.phase)) await run.host.sessions.stop(sid).catch(() => {
-          });
+          if (["building", "reviewing"].includes(todo.phase)) await safeHostSessionCall(run?.host, "stop", [sid]);
           sessionActivity.delete(sid);
         }
         todoMergeActivity.delete(todo.id);
@@ -18016,7 +21257,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     const agent = db.upsertAgent(userId, profile, input);
     const settings = db.getSettings(userId, profile, config);
     if (agent.id === settings.chiefAgentId && agent.provider && agent.model) {
-      const topics = db.listTopics(userId, profile, { includeArchived: false });
+      const topics = db.listTopics(userId, profile, { includeArchived: false, includeMessages: false });
       for (const tp of topics.slice(0, 6)) {
         if (!tp.chiefSessionId) continue;
         const payload = { provider: agent.provider, model: agent.model };
@@ -18342,14 +21583,12 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     const { userId, profile } = run.identity;
     const settings = db.getSettings(userId, profile, config);
     if (existingSessionId && !forceNew) {
-      if (workspace) await run.host.sessions.setWorkspace(existingSessionId, workspace).catch(() => {
-      });
+      if (workspace) await safeHostSessionCall(run?.host, "setWorkspace", [existingSessionId, workspace]);
       if (cfg.model) {
         const modelPayload = { model: cfg.model };
         if (cfg.provider) modelPayload.provider = cfg.provider;
         if (cfg.reasoningEffort) modelPayload.reasoning_effort = cfg.reasoningEffort;
-        await run.host.sessions.setModel(existingSessionId, modelPayload).catch(() => {
-        });
+        await safeHostSessionCall(run?.host, "setModel", [existingSessionId, modelPayload]);
       }
       await applySessionIsolation(run, existingSessionId, settings);
       return existingSessionId;
@@ -18361,17 +21600,15 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     if (cfg.engine && cfg.engine !== "hermes") {
       createBody.mode = cfg.mode === "scoped" ? "scoped" : "global";
     }
-    const created = await run.host.sessions.create(createBody);
+    const created = (await invokeHostSession(run?.host, "create", [createBody], { required: true })).value;
     const sessionId = String(created?.session?.id || created?.id || created?.session_id || "");
     if (!sessionId) throw new Error("Host did not return a valid session ID");
-    if (workspace) await run.host.sessions.setWorkspace(sessionId, workspace).catch(() => {
-    });
+    if (workspace) await safeHostSessionCall(run?.host, "setWorkspace", [sessionId, workspace]);
     if (cfg.model) {
       const modelPayload = { model: cfg.model };
       if (cfg.provider) modelPayload.provider = cfg.provider;
       if (cfg.reasoningEffort) modelPayload.reasoning_effort = cfg.reasoningEffort;
-      await run.host.sessions.setModel(sessionId, modelPayload).catch(() => {
-      });
+      await safeHostSessionCall(run?.host, "setModel", [sessionId, modelPayload]);
     }
     await applySessionIsolation(run, sessionId, settings, { force: true });
     return sessionId;
@@ -18426,8 +21663,8 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
   }
   async function readChiefTurnToolArgs(run, sessionId) {
     if (!sessionId) return "";
-    const res = await run.host.sessions.messages(sessionId, { limit: 300 }).catch(() => null);
-    const list = Array.isArray(res?.messages) ? res.messages : Array.isArray(res) ? res : [];
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 300 }], null);
+    const list = extractHostList(res, ["messages", "items", "data"]);
     let start = 0;
     for (let i = list.length - 1; i >= 0; i -= 1) {
       if (list[i]?.role === "user") {
@@ -18455,7 +21692,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     const beforeMap = chiefRepoFingerprints.get(topicId);
     if (!beforeMap || beforeMap.size === 0) return;
     chiefRepoFingerprints.delete(topicId);
-    const recentMerged = db.listTodos(userId, profile).some((t2) => t2.phase === "done" && Date.now() - t2.updatedAt < 3e4);
+    const recentMerged = db.listTodosLight(userId, profile, { phase: "done", limit: 5 }).some((t2) => Date.now() - t2.updatedAt < 3e4);
     const turnArgs = await readChiefTurnToolArgs(run, db.getTopic(userId, profile, topicId)?.chiefSessionId);
     const dirtied = [];
     for (const [pid, before] of beforeMap.entries()) {
@@ -18502,8 +21739,9 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
         };
         if (chiefWorkspace) runOptions.workspace = chiefWorkspace;
         const hostInput = buildHostSessionInput(promptText, attachments, activeCfg);
-        const launched = await launchSessionRun(run, sessionId, hostInput, runOptions);
+        const launched = await launchSessionRun(run, sessionId, hostInput, runOptions, { topicId: topic.id, detachOnAbort: true });
         const runId = String(launched?.run_id || launched?.queue_id || "");
+        if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, sessionId, { bubbleId: launchingMessages.get(topic.id) || "" });
         const now = Date.now();
         sessionActivity.set(sessionId, {
           running: true,
@@ -18527,10 +21765,12 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       } catch (err) {
         const errText = err?.message || String(err);
         const classified = classifyModelFailure(errText);
-        if (!chiefAgent.autoFallback || !classified.switchable) {
+        if (err?.code === "HOST_CAPABILITY_MISSING" || !chiefAgent.autoFallback || !classified.switchable) {
           const readable = readableLaunchFailure(errText);
           db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: "", lastError: readable });
-          throw new Error(readable, { cause: err });
+          const wrapped = new Error(readable, { cause: err });
+          if (err?.code) wrapped.code = err.code;
+          throw wrapped;
         }
         db.recordConfigFailure(chiefAgent.id, activeCfg.id, classified.category, errText);
         const next = selectNextFallbackConfig({
@@ -18633,14 +21873,20 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
       out.reason = "\u8FD9\u4E2A\u8BDD\u9898\u8FD8\u6CA1\u6709\u5927\u603B\u7BA1\u4F1A\u8BDD\uFF0C\u5148\u53D1\u4E00\u6761\u6D88\u606F";
       return out;
     }
-    const detail = await valueWithin(run.host.sessions.get(topic.chiefSessionId), 3e3, null);
+    const hasSessionsGet = hasHostMethod(run?.host, ["sessions", "get"]);
+    const detail = hasSessionsGet ? await valueWithin(safeHostSessionCall(run?.host, "get", [topic.chiefSessionId], null), 3e3, null) : null;
     const rec = detail?.session && typeof detail.session === "object" ? detail.session : detail;
     out.model = typeof rec?.model === "string" ? rec.model.slice(0, 200) : "";
     out.provider = typeof rec?.provider === "string" ? rec.provider.slice(0, 200) : "";
-    const channel = commandChannelOf(detail);
-    out.commandChannel = channel.channel;
-    out.reason = channel.reason;
-    if (typeof run.host.request === "function") {
+    if (!hasSessionsGet) {
+      out.commandChannel = "unknown";
+      out.reason = "\u5F53\u524D\u5BBF\u4E3B\u4E0D\u63D0\u4F9B sessions.get\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u4F1A\u8BDD\u6765\u6E90\u4E0E\u4E0A\u4E0B\u6587";
+    } else {
+      const channel = commandChannelOf(detail);
+      out.commandChannel = channel.channel;
+      out.reason = channel.reason;
+    }
+    if (typeof run?.host?.request === "function") {
       const query = {};
       if (out.model) query.model = out.model;
       if (out.provider) query.provider = out.provider;
@@ -18710,25 +21956,25 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     });
     db.addTopicMessage(userId, profile, topic.id, { kind: "system", text, progressNotice: text });
     emitUpdated(run, `topic.command.recorded:${topic.id}`);
-    return getSnapshot(run);
+    return getSnapshot(run, { extraActiveTopicIds: [topic.id] });
   }
-  async function executeTopicTurnNow(run, { userId, profile, topic, cleanText, attachments = [], mentionedAgentIds = [], isWake = false, recordHumanBubble = true, clientNonce = "", firstMessage = null, bubbleRef = null }) {
+  async function executeTopicTurnNow(run, { userId, profile, topic, cleanText, attachments = [], mentionedAgentIds = [], isWake = false, recordHumanBubble = true, clientNonce = "", firstMessage = null, bubbleRef = null, pendingBind = false }) {
     const launchStartedAt = Date.now();
     try {
-      return await executeTopicTurnInner(run, { userId, profile, topic, cleanText, attachments, mentionedAgentIds, isWake, recordHumanBubble, clientNonce, firstMessage, bubbleRef });
+      return await executeTopicTurnInner(run, { userId, profile, topic, cleanText, attachments, mentionedAgentIds, isWake, recordHumanBubble, clientNonce, firstMessage, bubbleRef, pendingBind });
     } finally {
       launchingMessages.delete(topic.id);
       warnSlowLaunch("Chief turn", launchStartedAt, { topicId: topic.id });
     }
   }
-  async function executeTopicTurnInner(run, { userId, profile, topic, cleanText, attachments = [], mentionedAgentIds = [], isWake = false, recordHumanBubble = true, clientNonce = "", firstMessage = null, bubbleRef = null }) {
+  async function executeTopicTurnInner(run, { userId, profile, topic, cleanText, attachments = [], mentionedAgentIds = [], isWake = false, recordHumanBubble = true, clientNonce = "", firstMessage = null, bubbleRef = null, pendingBind = false }) {
     const isFirstMessage = typeof firstMessage === "boolean" ? firstMessage : !isWake && topic.messages.length === 0;
     if (!isWake) {
       db.setTopicChiefIdle(userId, profile, topic.id, { resumes: 0, exhaustedNoticed: false });
       chiefToolsMissingNoticed.delete(topic.id);
     }
     if (!isWake && recordHumanBubble) {
-      const storedId = db.addTopicMessage(userId, profile, topic.id, { kind: "human", text: cleanText, attachments, clientNonce });
+      const storedId = db.addTopicMessage(userId, profile, topic.id, { kind: "human", text: cleanText, attachments, clientNonce, pendingBind });
       if (bubbleRef) bubbleRef.id = storedId;
       if (storedId) launchingMessages.set(topic.id, storedId);
       if (storedId) emitUpdated(run, `topic.message.accepted:${topic.id}`);
@@ -18760,7 +22006,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, s
     } else {
       promptToSend = formatTodoDigest(digest.rows) + cleanText;
     }
-    const activeTodos = todosManagedByTopic(topic, db.listTodos(userId, profile)).filter((t2) => t2.phase !== "done" && t2.phase !== "closed");
+    const activeTodos = todosManagedByTopic(topic, db.listTodosLight(userId, profile, { excludePhases: ["done", "closed"] }));
     const memories = collectRelevantMemories(userId, profile, {
       projectId: activeProject?.id || "",
       agentId: chiefAgent.id,
@@ -18855,7 +22101,8 @@ ${w2.text}`).join("\n\n")}`;
             // Written on every attempt: a failed attempt takes its bubble back (see the catch below).
             recordHumanBubble: true,
             clientNonce: first.clientNonce || "",
-            bubbleRef
+            bubbleRef,
+            pendingBind: true
           });
         }
         for (const q3 of batch) {
@@ -18940,8 +22187,8 @@ ${w2.text}`).join("\n\n")}`;
     if (claimed) launchingTopics.add(topic.id);
     if (inflightKey) inflightSends.add(inflightKey);
     let bubbleId = "";
-    const storeBubble = () => {
-      bubbleId = db.addTopicMessage(userId, profile, topic.id, { kind: "human", text: cleanText, attachments, clientNonce: nonce });
+    const storeBubble = (pendingBind = false) => {
+      bubbleId = db.addTopicMessage(userId, profile, topic.id, { kind: "human", text: cleanText, attachments, clientNonce: nonce, pendingBind });
       if (bubbleId) launchingMessages.set(topic.id, bubbleId);
       if (bubbleId) emitUpdated(run, `topic.message.accepted:${topic.id}`);
       return Boolean(bubbleId);
@@ -18953,7 +22200,7 @@ ${w2.text}`).join("\n\n")}`;
       try {
         const isFirstMessage = topic.messages.length === 0;
         const knownRunning = Boolean(topic.isRunning || topic.chiefSessionId && sessionActivity.get(topic.chiefSessionId)?.running);
-        if ((!knownRunning || interrupt) && !storeBubble()) return;
+        if ((!knownRunning || interrupt) && !storeBubble(Boolean(knownRunning && interrupt))) return;
         const busyNow = await isTopicCurrentlyBusy(run, topic);
         if (!bubbleId && nonce && db.hasTopicSendNonce(userId, profile, topic.id, nonce)) return;
         if (busyNow && !interrupt) {
@@ -18964,8 +22211,7 @@ ${w2.text}`).join("\n\n")}`;
         }
         if (busyNow && interrupt) {
           if (topic.chiefSessionId) {
-            await run.host.sessions.stop(topic.chiefSessionId).catch(() => {
-            });
+            await safeHostSessionCall(run?.host, "stop", [topic.chiefSessionId]);
             sessionActivity.delete(topic.chiefSessionId);
           }
           db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: "" });
@@ -19019,8 +22265,7 @@ ${w2.text}`).join("\n\n")}`;
     const work = settled(async () => {
       try {
         if (topic.chiefSessionId) {
-          await run.host.sessions.stop(topic.chiefSessionId).catch(() => {
-          });
+          await safeHostSessionCall(run?.host, "stop", [topic.chiefSessionId]);
           sessionActivity.delete(topic.chiefSessionId);
         }
         db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: "" });
@@ -19034,7 +22279,8 @@ ${w2.text}`).join("\n\n")}`;
           mentionedAgentIds: target.mentionedAgentIds || [],
           isWake: target.kind === "wake",
           clientNonce: target.clientNonce || "",
-          bubbleRef
+          bubbleRef,
+          pendingBind: target.kind !== "wake"
         });
       } catch (err) {
         if (bubbleRef.id) db.removeTopicMessage(userId, profile, topic.id, bubbleRef.id);
@@ -19054,13 +22300,14 @@ ${w2.text}`).join("\n\n")}`;
   const chiefPollStrikes = /* @__PURE__ */ new Map();
   const CHIEF_POLL_WARN_PREFIX = "\u26A0\uFE0F \u5927\u603B\u7BA1\u6B63\u5728\u8F6E\u8BE2\u7B49\u5F85";
   const CHIEF_POLL_STOP_PREFIX = "\u5DF2\u81EA\u52A8\u7ED3\u675F\u5927\u603B\u7BA1\u7684\u8F6E\u8BE2\u7B49\u5F85";
+  const CHIEF_POLL_MAX_BOUNDED_SLEEP_S = 120;
   function isShellToolName(toolName) {
     const lower = String(toolName || "").toLowerCase();
     return /^(terminal|bash|shell|exec|execute_code|process)$/.test(lower) || lower.includes("terminal");
   }
   async function readLatestToolCallArgs(run, sessionId) {
-    const res = await run.host.sessions.messages(sessionId, { limit: 4 }).catch(() => null);
-    const list = Array.isArray(res?.messages) ? res.messages : Array.isArray(res) ? res : [];
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 4 }], null);
+    const list = extractHostList(res, ["messages", "items", "data"]);
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const calls = list[i]?.tool_calls;
       if (Array.isArray(calls) && calls.length) {
@@ -19073,15 +22320,15 @@ ${w2.text}`).join("\n\n")}`;
     const args = String(rawArgs || "");
     if (!isShellToolName(toolName)) return false;
     const sleeps = [...args.matchAll(/\bsleep\s+(\d+)/g)].map((m3) => Number(m3[1]));
-    if (sleeps.some((n) => n >= 20)) return true;
+    if (sleeps.reduce((sum, n) => sum + n, 0) > CHIEF_POLL_MAX_BOUNDED_SLEEP_S) return true;
     if (sleeps.length && /\b(while|until|for)\b[\s\S]*\bdo\b/.test(args)) return true;
     if (/\bwatch\s+-n\b|\btail\s+-[A-Za-z]*f\b/.test(args)) return true;
     return false;
   }
   const CHIEF_EMPTY_REPLY_PREFIX = "\u603B\u7BA1\u6A21\u578B\u8FD4\u56DE\u4E86\u7A7A\u56DE\u590D";
   async function chiefTurnEndedWithoutReply(run, sessionId) {
-    const res = await run.host.sessions.messages(sessionId, { limit: 6 }).catch(() => null);
-    const list = Array.isArray(res?.messages) ? res.messages : Array.isArray(res) ? res : [];
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 6 }], null);
+    const list = extractHostList(res, ["messages", "items", "data"]);
     if (!list.length) return false;
     const last = list[list.length - 1];
     if (last?.role === "tool") return true;
@@ -19103,7 +22350,7 @@ ${w2.text}`).join("\n\n")}`;
     const strikes = Math.max(chiefPollStrikes.get(key) || 0, persistedWarnings) + 1;
     chiefPollStrikes.set(key, strikes);
     if (chiefPollStrikes.size > 200) chiefPollStrikes.delete(chiefPollStrikes.keys().next().value);
-    const hasPendingTodos = db.listTodos(userId, profile).some((td) => td.topicId === topicId && !["done", "closed"].includes(td.phase));
+    const hasPendingTodos = db.listTodosLight(userId, profile, { topicId, excludePhases: ["done", "closed"] }).length > 0;
     if (strikes < 2 && !hasPendingTodos) {
       const msg2 = `${CHIEF_POLL_WARN_PREFIX}\uFF08sleep \u5FAA\u73AF\uFF09\uFF0C\u4F1A\u957F\u65F6\u95F4\u5360\u7528\u5BF9\u8BDD\u3002\u4EFB\u52A1\u6709\u8FDB\u5C55\u4F1A\u81EA\u52A8\u5524\u9192\u603B\u7BA1\uFF1B\u518D\u8F6E\u8BE2\u4E00\u6B21\u5C06\u81EA\u52A8\u7ED3\u675F\u672C\u8F6E\u3002`;
       db.addTopicMessage(userId, profile, topicId, { kind: "system", text: msg2, progressNotice: msg2 });
@@ -19111,18 +22358,23 @@ ${w2.text}`).join("\n\n")}`;
       return;
     }
     if (String(msgs[msgs.length - 1]?.text || "").startsWith(CHIEF_POLL_STOP_PREFIX)) {
-      await run.host.sessions.stop(sessionId).catch(() => {
-      });
+      await safeHostSessionCall(run?.host, "stop", [sessionId]);
       return;
     }
     const topic = db.getTopic(userId, profile, topicId);
-    for (const td of db.listTodos(userId, profile)) {
-      if (td.topicId === topicId && !["done", "closed"].includes(td.phase)) {
-        watchOwnTopic(userId, profile, td, "Auto-watch after stopping Chief busy-poll");
-      }
+    for (const td of db.listTodosLight(userId, profile, { topicId, excludePhases: ["done", "closed"] })) {
+      watchOwnTopic(userId, profile, td, "Auto-watch after stopping Chief busy-poll");
     }
-    await run.host.sessions.stop(sessionId).catch(() => {
+    recordRunAbort(run, {
+      stage: "stream",
+      cause: "plugin-stop",
+      elapsedMs: turnStartedAt ? Math.max(0, Date.now() - Number(turnStartedAt)) : 0,
+      sessionId,
+      runId: topic?.activeRunId || lastRunIdBySession.get(sessionId) || "",
+      topicId,
+      detail: "Chief busy-poll guard"
     });
+    await safeHostSessionCall(run?.host, "stop", [sessionId]);
     sessionActivity.delete(sessionId);
     db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: "" });
     const msg = `${CHIEF_POLL_STOP_PREFIX}\uFF1A\u4E0D\u5FC5\u5E72\u7B49\uFF0C\u4EFB\u52A1\u6709\u8FDB\u5C55\u4F1A\u81EA\u52A8\u5524\u9192\u603B\u7BA1\u7EE7\u7EED\u3002`;
@@ -19341,14 +22593,14 @@ ${w2.text}`).join("\n\n")}`;
     };
   }
   function planProjectTopic(userId, profile, project, titleSeed) {
-    const own = db.listTopics(userId, profile, { includeArchived: false }).filter((t2) => topicOwnsProject(t2, project.id));
+    const own = db.listTopics(userId, profile, { includeArchived: false, includeMessages: false }).filter((t2) => topicOwnsProject(t2, project.id));
     const attended = own.filter((t2) => t2.chiefSessionId).sort((a, b2) => (b2.updatedAt || 0) - (a.updatedAt || 0))[0];
     if (attended) return { topicId: attended.id, title: attended.title, unattended: false, created: false };
     if (own[0]) return { topicId: own[0].id, title: own[0].title, unattended: true, created: false };
     return { topicId: "", title: String(titleSeed || project.name || "").slice(0, 32) || "\u65B0\u8BDD\u9898", unattended: true, created: true };
   }
   function pickProjectTopic(userId, profile, project, titleSeed) {
-    const own = db.listTopics(userId, profile, { includeArchived: false }).filter((t2) => topicOwnsProject(t2, project.id));
+    const own = db.listTopics(userId, profile, { includeArchived: false, includeMessages: false }).filter((t2) => topicOwnsProject(t2, project.id));
     const attended = own.filter((t2) => t2.chiefSessionId).sort((a, b2) => (b2.updatedAt || 0) - (a.updatedAt || 0))[0];
     if (attended) return { topicId: attended.id, title: attended.title, unattended: false, created: false };
     if (own[0]) return { topicId: own[0].id, title: own[0].title, unattended: true, created: false };
@@ -19380,7 +22632,7 @@ ${w2.text}`).join("\n\n")}`;
     }
     return false;
   }
-  function resolveChiefCaller(run, toolName = "", declaredTopicId = "") {
+  function resolveChiefCaller(run, toolName = "", declaredTopicId = "", { allowActiveRunDeclaration = false } = {}) {
     const { userId, profile } = run.identity;
     adoptOrphanTopics(run, userId, profile);
     const callerSessionId = String(run.identity?.sessionId || "");
@@ -19395,8 +22647,14 @@ ${w2.text}`).join("\n\n")}`;
     const settle = (by, topics, other = false, tier = "none") => {
       if (declared) {
         const named = topics.find((t2) => t2.id === declared);
+        if (allowActiveRunDeclaration && tier === "by-name" && other) {
+          return { by, topics, ambiguous: true, declaredUnknown: declared, declaredRefusal: "non-chief-conflict", tier };
+        }
         const open = Boolean(named) && sessionHasToolOpen(named.chiefSessionId, pattern, now);
         if (named && open) return { by: "declared", topics: [named], ambiguous: false, tier };
+        if (allowActiveRunDeclaration && tier === "active-run" && named) {
+          return { by: "declared", topics: [named], ambiguous: false, tier };
+        }
         return { by, topics, ambiguous: true, declaredUnknown: declared, declaredRefusal: named ? "no-open-tool" : "not-candidate", tier };
       }
       return { by, topics, ambiguous: topics.length > 1 || other && topics.length > 0, tier };
@@ -19426,9 +22684,14 @@ ${w2.text}`).join("\n\n")}`;
       if (!topic || topic.archived) continue;
       tier.chiefs.push({ topic, at: exactAt || wrapperAt });
     }
-    for (const [tierName, tier] of [["by-name", tiers.exact], ["wrapper", tiers.wrapper]]) {
-      if (tier.chiefs.length) return settle("caller-tool", tier.chiefs.sort((a, b2) => b2.at - a.at).map((c3) => c3.topic), tier.other, tierName);
-      if (tier.other) return settle("not-chief", [], false, tierName);
+    if (tiers.exact.chiefs.length) return settle("caller-tool", tiers.exact.chiefs.sort((a, b2) => b2.at - a.at).map((c3) => c3.topic), tiers.exact.other, "by-name");
+    if (tiers.exact.other) return settle("not-chief", [], false, "by-name");
+    if (tiers.wrapper.chiefs.length) {
+      if (!allowActiveRunDeclaration || !declared || tiers.wrapper.chiefs.some((c3) => c3.topic.id === declared)) {
+        return settle("caller-tool", tiers.wrapper.chiefs.sort((a, b2) => b2.at - a.at).map((c3) => c3.topic), tiers.wrapper.other, "wrapper");
+      }
+    } else if (tiers.wrapper.other && (!allowActiveRunDeclaration || !declared)) {
+      return settle("not-chief", [], false, "wrapper");
     }
     const running = [];
     for (const [sessionId, entry] of [...activeChiefRuns]) {
@@ -19456,15 +22719,43 @@ ${w2.text}`).join("\n\n")}`;
     const { userId, profile } = run.identity;
     const wantTopicId = String(topicId || "");
     const wantProjectId = String(projectId || "");
-    const caller = resolveChiefCaller(run, "set_topic_project");
+    const caller = resolveChiefCaller(run, "set_topic_project", wantTopicId, { allowActiveRunDeclaration: true });
+    if (!run.identity?.sessionId) {
+      try {
+        log?.info?.("set_topic_project caller diagnostics", {
+          identity: {
+            userId: run.identity?.userId,
+            profile: run.identity?.profile,
+            sessionId: run.identity?.sessionId || "",
+            runId: run.identity?.runId || "",
+            runtime: run.identity?.runtime || "",
+            surface: run.identity?.surface || "",
+            workspace: run.identity?.workspace || ""
+          },
+          wantTopicId,
+          openToolCalls: [...openToolCalls.entries()].map(([sid, m3]) => ({ sessionId: sid, tools: [...m3.keys()] })),
+          activeChiefRuns: [...activeChiefRuns.entries()].map(([sid, e]) => ({ sessionId: sid, startedAt: e.startedAt, lastSeenAt: e.lastSeenAt })),
+          resolved: {
+            by: caller.by,
+            tier: caller.tier,
+            ambiguous: caller.ambiguous,
+            declaredRefusal: caller.declaredRefusal || "",
+            topics: caller.topics.map((t2) => t2.id)
+          }
+        });
+      } catch {
+      }
+    }
     const direct = "\u8BF7\u6309\u5DE5\u5177\u540D\u76F4\u63A5\u8C03\u7528 set_topic_project\uFF08\u4E0D\u8981\u7ECF tool_call \u5305\u88C5\uFF09\uFF0Ctopic_id \u586B\u4F60\u81EA\u5DF1\u6240\u5728\u8BDD\u9898\u7684 id\uFF08\u6307\u4EE4\u91CC Current Topic \u7684 topic_id\uFF09\uFF1B\u4ECD\u88AB\u62D2\u7EDD\u65F6\u518D\u8BF7\u7528\u6237\u5728\u8BDD\u9898\u83DC\u5355\u300C\u6539\u6302\u9879\u76EE\u300D\u64CD\u4F5C\u3002";
-    if (caller.tier !== "session" && caller.tier !== "by-name") {
-      const why2 = caller.tier === "wrapper" ? "\u672C\u6B21\u8C03\u7528\u7ECF tool_call \u5305\u88C5\u53D1\u51FA\uFF0C\u5305\u88C5\u770B\u4E0D\u51FA\u91CC\u9762\u662F\u54EA\u4E2A\u5DE5\u5177\uFF0C\u4E0D\u80FD\u5F53\u4F5C\u8C03\u7528\u65B9\u7684\u8BC1\u636E" : caller.tier === "active-run" ? "\u8C03\u7528\u672A\u5E26\u4F1A\u8BDD\u8EAB\u4EFD\uFF0C\u4EC5\u51ED\u300C\u6709\u603B\u7BA1\u6B63\u5728\u8FD0\u884C\u300D\u4E0D\u80FD\u786E\u5B9A\u662F\u8C01\u5728\u8C03\u7528" : "\u8C03\u7528\u672A\u5E26\u4F1A\u8BDD\u8EAB\u4EFD\uFF0C\u4E5F\u6CA1\u6709\u770B\u5230\u4EFB\u4F55\u603B\u7BA1\u4F1A\u8BDD\u6B63\u5F00\u7740\u672C\u5DE5\u5177";
+    const allowedTier = caller.tier === "session" || caller.tier === "by-name" || caller.tier === "active-run" && caller.by === "declared" && !caller.ambiguous;
+    if (!allowedTier) {
+      const why2 = caller.tier === "wrapper" ? "\u672C\u6B21\u8C03\u7528\u7ECF tool_call \u5305\u88C5\u53D1\u51FA\uFF0C\u5305\u88C5\u770B\u4E0D\u51FA\u91CC\u9762\u662F\u54EA\u4E2A\u5DE5\u5177\uFF0C\u4E0D\u80FD\u5F53\u4F5C\u8C03\u7528\u65B9\u7684\u8BC1\u636E" : caller.declaredUnknown && caller.tier === "active-run" ? `\u8BDD\u9898 ${wantTopicId || "\uFF08\u7A7A\uFF09"} \u5F53\u524D\u6CA1\u6709\u6D3B\u8DC3\u7684\u603B\u7BA1\u8FD0\u884C\uFF0C\u4E0D\u80FD\u66FF\u672A\u5728\u8FD0\u884C\u6216\u4ED6\u4EBA\u7684\u8BDD\u9898\u4FEE\u6539\u9879\u76EE\u5F52\u5C5E` : caller.tier === "active-run" ? "\u8C03\u7528\u672A\u5E26\u4F1A\u8BDD\u8EAB\u4EFD\uFF0C\u65E0\u6CD5\u786E\u8BA4\u8981\u4FEE\u6539\u7684\u662F\u5F53\u524D\u6B63\u5728\u8FD0\u884C\u7684\u603B\u7BA1\u8BDD\u9898" : "\u8C03\u7528\u672A\u5E26\u4F1A\u8BDD\u8EAB\u4EFD\uFF0C\u4E5F\u6CA1\u6709\u770B\u5230\u4EFB\u4F55\u6D3B\u8DC3\u6216\u6B63\u5F00\u7740\u672C\u5DE5\u5177\u7684\u603B\u7BA1\u4F1A\u8BDD";
       throw codedError("CALLER_AMBIGUOUS", `\u65E0\u6CD5\u786E\u5B9A\u8C03\u7528\u65B9\u8BDD\u9898\uFF0C\u672A\u505A\u4EFB\u4F55\u6539\u52A8\uFF1A${why2}\u3002\u8BDD\u9898\u7684\u9879\u76EE\u5F52\u5C5E\u53EA\u80FD\u7531\u8BE5\u8BDD\u9898\u81EA\u5DF1\u7684\u603B\u7BA1\u4FEE\u6539\u3002${direct}`);
     }
-    if (caller.ambiguous || caller.topics.length > 1) {
+    if (caller.declaredUnknown || caller.ambiguous || caller.topics.length > 1) {
       const names = caller.topics.slice(0, 6).map((t2) => `\u300C${t2.title}\u300D\uFF08${t2.id}\uFF09`).join("\u3001");
-      throw codedError("CALLER_AMBIGUOUS", `\u65E0\u6CD5\u786E\u5B9A\u8C03\u7528\u65B9\u8BDD\u9898\uFF0C\u672A\u505A\u4EFB\u4F55\u6539\u52A8\uFF1A\u8C03\u7528\u672A\u5E26\u4F1A\u8BDD\u8EAB\u4EFD\uFF0C\u540C\u65F6\u6709\u591A\u4E2A\u4F1A\u8BDD\u6B63\u5F00\u7740\u672C\u5DE5\u5177\uFF08${names}${caller.topics.length > 1 ? "" : " \u4E0E\u4E00\u4E2A\u975E\u603B\u7BA1\u4F1A\u8BDD"}\uFF09\uFF0C\u5206\u4E0D\u6E05\u662F\u8C01\u5728\u8C03\u7528\u3002\u8BF7\u7A0D\u540E\u5355\u72EC\u91CD\u8BD5\u4E00\u6B21\uFF1B${direct}`);
+      const why2 = caller.declaredRefusal === "not-candidate" ? `\u8BDD\u9898 ${wantTopicId || "\uFF08\u7A7A\uFF09"} \u4E0D\u662F\u5F53\u524D\u6B63\u5728\u8C03\u7528\u672C\u5DE5\u5177\u7684\u603B\u7BA1\u8BDD\u9898\uFF08\u5F53\u524D\u5019\u9009\uFF1A${names || "\u65E0"}\uFF09` : `\u8C03\u7528\u672A\u5E26\u4F1A\u8BDD\u8EAB\u4EFD\uFF0C\u540C\u65F6\u6709\u591A\u4E2A\u4F1A\u8BDD\u6B63\u5F00\u7740\u672C\u5DE5\u5177\uFF08${names}${caller.topics.length > 1 ? "" : " \u4E0E\u4E00\u4E2A\u975E\u603B\u7BA1\u4F1A\u8BDD"}\uFF09\uFF0C\u5206\u4E0D\u6E05\u662F\u8C01\u5728\u8C03\u7528`;
+      throw codedError("CALLER_AMBIGUOUS", `\u65E0\u6CD5\u786E\u5B9A\u8C03\u7528\u65B9\u8BDD\u9898\uFF0C\u672A\u505A\u4EFB\u4F55\u6539\u52A8\uFF1A${why2}\u3002\u8BF7\u7A0D\u540E\u5355\u72EC\u91CD\u8BD5\u4E00\u6B21\uFF1B${direct}`);
     }
     const own = caller.topics[0];
     if (!own) throw codedError("NOT_TOPIC_CHIEF", "\u672A\u505A\u4EFB\u4F55\u6539\u52A8\uFF1A\u8BDD\u9898\u7684\u9879\u76EE\u5F52\u5C5E\u53EA\u80FD\u7531\u8BE5\u8BDD\u9898\u81EA\u5DF1\u7684\u603B\u7BA1\u4F1A\u8BDD\u4FEE\u6539\uFF0C\u672C\u6B21\u8C03\u7528\u65B9\u4E0D\u662F\u4EFB\u4F55\u8BDD\u9898\u7684\u603B\u7BA1\u4F1A\u8BDD\u3002\u7528\u6237\u672C\u4EBA\u53EF\u5728\u8BDD\u9898\u83DC\u5355\u300C\u6539\u6302\u9879\u76EE\u300D\u64CD\u4F5C\u3002");
@@ -19481,7 +22772,7 @@ ${w2.text}`).join("\n\n")}`;
     const previous = topic.projectId ? db.getProject(userId, profile, topic.projectId) : null;
     const previousName = topic.projectId ? previous?.name || topic.projectId : "";
     if (topic.projectId === project.id) return { topic, project, previousProjectId: topic.projectId, changed: false, foreignTodoCount: 0 };
-    const others = db.listTodos(userId, profile).filter((td) => td.topicId === topic.id && td.projectId !== project.id).sort((a, b2) => a.number - b2.number);
+    const others = db.listTodosLight(userId, profile, { topicId: topic.id }).filter((td) => td.projectId !== project.id).sort((a, b2) => a.number - b2.number);
     if (topic.projectId && others.length) {
       const numbers = (list) => `${list.slice(0, 20).map((td) => `#${td.number}`).join("\u3001")}${list.length > 20 ? ` \u7B49 ${list.length} \u5F20` : ""}`;
       const current = others.filter((td) => td.projectId === topic.projectId);
@@ -19519,7 +22810,7 @@ ${w2.text}`).join("\n\n")}`;
   }
   function projectTopicHint(userId, profile, projectId, todo = null) {
     const own = todo?.topicId ? db.getTopic(userId, profile, todo.topicId) : null;
-    const target = own && !own.archived && topicOwnsProject(own, projectId) ? own : db.listTopics(userId, profile, { includeArchived: false }).filter((t2) => topicOwnsProject(t2, projectId)).sort((a, b2) => Number(Boolean(b2.chiefSessionId)) - Number(Boolean(a.chiefSessionId)) || (b2.updatedAt || 0) - (a.updatedAt || 0))[0];
+    const target = own && !own.archived && topicOwnsProject(own, projectId) ? own : db.listTopics(userId, profile, { includeArchived: false, includeMessages: false }).filter((t2) => topicOwnsProject(t2, projectId)).sort((a, b2) => Number(Boolean(b2.chiefSessionId)) - Number(Boolean(a.chiefSessionId)) || (b2.updatedAt || 0) - (a.updatedAt || 0))[0];
     const name = projectLabel(userId, profile, projectId);
     return target ? `\u8BF7\u5230\u9879\u76EE ${name} \u7684\u8BDD\u9898\u300C${target.title}\u300D\uFF08${target.id}\uFF09\u64CD\u4F5C` : `\u9879\u76EE ${name} \u8FD8\u6CA1\u6709\u8BDD\u9898\uFF0C\u8BF7\u8BA9\u7528\u6237\u5728\u8BE5\u9879\u76EE\u4E0B\u65B0\u5EFA\u8BDD\u9898\u540E\u5728\u90A3\u91CC\u64CD\u4F5C`;
   }
@@ -19694,13 +22985,14 @@ ${w2.text}`).join("\n\n")}`;
     chiefDescribeStreak.delete(sessionId);
     chiefLoopStopped.delete(sessionId);
     chiefTurnTrackers.delete(sessionId);
+    chiefMemoryRefused.delete(sessionId);
   }
   const chiefTurnTrackers = /* @__PURE__ */ new Map();
   const chiefToolsMissingNoticed = /* @__PURE__ */ new Set();
   async function settleChiefIdleRound(run, matchedTopic, sessionId) {
     const { userId, profile, topicId } = matchedTopic;
-    const res = await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null);
-    const list = Array.isArray(res?.messages) ? res.messages : Array.isArray(res) ? res : [];
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 60 }], null);
+    const list = extractHostList(res, ["messages", "items", "data"]);
     const verdict = classifyChiefRound(list);
     const topic = db.getTopic(userId, profile, topicId);
     if (!topic) return { verdict, broken: false };
@@ -19776,10 +23068,62 @@ ${w2.text}`).join("\n\n")}`;
     }
     emitUpdated(run, `chief.guard.flagged:${topicId}`);
   }
+  const chiefMemoryRefused = /* @__PURE__ */ new Set();
+  const chiefMemoryCorrections = /* @__PURE__ */ new Map();
+  function chiefTurnTracker(sessionId) {
+    const tracker = chiefTurnTrackers.get(sessionId) || createChiefTurnTracker();
+    chiefTurnTrackers.set(sessionId, tracker);
+    if (chiefTurnTrackers.size > 200) chiefTurnTrackers.delete(chiefTurnTrackers.keys().next().value);
+    return tracker;
+  }
+  function chiefToolBefore(value, run) {
+    try {
+      const tool = hostMemoryToolIn(value?.name, value?.input);
+      if (!tool) return {};
+      const sessionId = String(run?.identity?.sessionId || "");
+      const matchedTopic = sessionId ? db.findTopicBySessionId(sessionId) : null;
+      if (!matchedTopic) return {};
+      if (!chiefMemoryRefused.has(sessionId)) {
+        chiefMemoryRefused.add(sessionId);
+        if (chiefMemoryRefused.size > 400) chiefMemoryRefused.delete(chiefMemoryRefused.values().next().value);
+        chiefTurnTracker(sessionId).flagged.add("memory");
+        const notice = formatChiefMemoryNotice({ tool }, { refused: true });
+        db.addTopicMessage(matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, { kind: "system", text: notice, progressNotice: notice });
+        try {
+          log?.warn?.(`Chief host memory call refused (${tool})`, { topicId: matchedTopic.topicId, tool });
+        } catch {
+        }
+      }
+      return { deny: formatChiefHostMemoryDeny(tool) };
+    } catch (err) {
+      try {
+        log?.warn?.(`chiefToolBefore failed: ${String(err?.message || err).slice(0, 200)}`);
+      } catch {
+      }
+      return {};
+    }
+  }
+  function notifyChiefHostMemory(run, matchedTopic, verdict) {
+    const { userId, profile, topicId } = matchedTopic;
+    const used = chiefMemoryCorrections.get(topicId) || 0;
+    const corrected = used < CHIEF_MAX_MEMORY_CORRECTIONS;
+    if (corrected) {
+      chiefMemoryCorrections.set(topicId, used + 1);
+      if (chiefMemoryCorrections.size > 400) chiefMemoryCorrections.delete(chiefMemoryCorrections.keys().next().value);
+      db.enqueueTopicItem(userId, profile, topicId, { kind: "wake", text: formatChiefMemoryCorrection(verdict.tool) });
+    }
+    const notice = formatChiefMemoryNotice(verdict, { refused: false, corrected });
+    db.addTopicMessage(userId, profile, topicId, { kind: "system", text: notice, progressNotice: notice });
+    try {
+      log?.warn?.(`Chief wrote host memory (${verdict.tool || "memory"}; flagged, not refused)`, { topicId, tool: verdict.tool || "", corrected });
+    } catch {
+    }
+    emitUpdated(run, `chief.guard.flagged:${topicId}`);
+  }
   async function noticeEkkoToolsMissing(run, matchedTopic, sessionId) {
     const { userId, profile, topicId } = matchedTopic;
-    const res = await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null);
-    const list = Array.isArray(res?.messages) ? res.messages : Array.isArray(res) ? res : [];
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 60 }], null);
+    const list = extractHostList(res, ["messages", "items", "data"]);
     const hit = detectEkkoToolsMissing(list);
     if (!hit) return false;
     if (chiefToolsMissingNoticed.has(topicId)) return true;
@@ -19795,8 +23139,8 @@ ${w2.text}`).join("\n\n")}`;
   }
   async function checkChiefLoop(run, matchedTopic, sessionId, eventDescribeStreak = 0) {
     if (chiefLoopStopped.has(sessionId)) return true;
-    const res = await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null);
-    const list = Array.isArray(res?.messages) ? res.messages : Array.isArray(res) ? res : [];
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 60 }], null);
+    const list = extractHostList(res, ["messages", "items", "data"]);
     let verdict = detectChiefLoop(list);
     if (!verdict && eventDescribeStreak >= DESCRIBE_ONLY_LIMIT) verdict = { kind: "describe-only", count: eventDescribeStreak };
     if (!verdict) return false;
@@ -19804,12 +23148,19 @@ ${w2.text}`).join("\n\n")}`;
     chiefLoopStopped.set(sessionId, Date.now());
     if (chiefLoopStopped.size > 200) chiefLoopStopped.delete(chiefLoopStopped.keys().next().value);
     chiefDescribeStreak.delete(sessionId);
-    await run.host.sessions.stop(sessionId).catch(() => {
-    });
+    await safeHostSessionCall(run?.host, "stop", [sessionId]);
     sessionActivity.delete(sessionId);
     db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: "" });
     const tail = db.getTopic(userId, profile, topicId)?.messages || [];
-    const alreadyNoticed = !chiefRunStartSeen.has(sessionId) && isLoopStopNotice(tail[tail.length - 1]?.text);
+    let noticedInCurrentTurn = false;
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      if (tail[i]?.kind === "human") break;
+      if (isLoopStopNotice(tail[i]?.text)) {
+        noticedInCurrentTurn = true;
+        break;
+      }
+    }
+    const alreadyNoticed = !chiefRunStartSeen.has(sessionId) && noticedInCurrentTurn;
     if (!alreadyNoticed) {
       const msg = formatLoopStopNotice(verdict);
       db.addTopicMessage(userId, profile, topicId, { kind: "system", text: msg, progressNotice: msg });
@@ -19828,8 +23179,7 @@ ${w2.text}`).join("\n\n")}`;
     const topic = db.getTopic(userId, profile, topicId);
     if (!topic) throw new Error(`Topic not found: ${topicId}`);
     if (topic.chiefSessionId) {
-      await run.host.sessions.stop(topic.chiefSessionId).catch(() => {
-      });
+      await safeHostSessionCall(run?.host, "stop", [topic.chiefSessionId]);
       sessionActivity.delete(topic.chiefSessionId);
     }
     db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: "" });
@@ -19840,13 +23190,13 @@ ${w2.text}`).join("\n\n")}`;
     const t2 = String(text || "").trim();
     return t2.startsWith("Automated notice (not typed by the user):") || t2.startsWith("Since your last turn:\n");
   }
-  async function readHostTranscriptTail(run, sessionId, knownIds) {
+  async function readHostTranscriptTail(run, sessionId, knownIds, { deep = false } = {}) {
     const pages = [];
     let offset = 0;
     let total = 0;
     for (let i = 0; i < HOST_TAIL_MAX_PAGES; i += 1) {
       const query = offset > 0 ? { limit: HOST_TAIL_PAGE_ROWS, offset } : { limit: HOST_TAIL_PAGE_ROWS };
-      const res = await run.host.sessions.messages(sessionId, query).catch(() => null);
+      const res = await safeHostSessionCall(run?.host, "messages", [sessionId, query], null);
       if (!res) {
         if (i === 0) return null;
         break;
@@ -19855,7 +23205,7 @@ ${w2.text}`).join("\n\n")}`;
       if (i === 0) total = Number(res.total || page.length) || 0;
       pages.unshift(page);
       if (!page.length || res.hasMore !== true) break;
-      if (page.some((m3) => m3.id && knownIds.has(m3.id))) break;
+      if (!deep && page.some((m3) => m3.id && knownIds.has(m3.id))) break;
       offset += page.length;
     }
     const seen = /* @__PURE__ */ new Set();
@@ -19870,19 +23220,50 @@ ${w2.text}`).join("\n\n")}`;
     const last = messages[messages.length - 1];
     return { messages, tail: `${total}:${last?.id || ""}:${last?.timestamp || 0}` };
   }
-  async function syncChiefTranscript(run, userId, profile, topicId, markDone = false) {
-    return (await syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone)).added;
+  async function syncChiefTranscript(run, userId, profile, topicId, markDone = false, opts = {}) {
+    return (await syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone, opts)).added;
   }
-  async function syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone = false) {
+  async function syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone = false, { deep = false } = {}) {
     const topic = db.getTopic(userId, profile, topicId);
     if (!topic || !topic.chiefSessionId) return { ok: false, added: false, tail: "", cleared: false };
     const existingIds = new Set(topic.messages.map((m3) => m3.hostMessageId).filter(Boolean));
-    const read = await readHostTranscriptTail(run, topic.chiefSessionId, existingIds);
+    const read = await readHostTranscriptTail(run, topic.chiefSessionId, existingIds, { deep });
     if (!read) return { ok: false, added: false, tail: "", cleared: false };
     const hostMsgs = read.messages;
     const existingHumans = topic.messages.filter((m3) => m3.kind === "human");
     const existingChiefs = topic.messages.filter((m3) => m3.kind === "chief");
     let added = false;
+    function matchesHostUserText(prevText, hostUserText) {
+      const prev = String(prevText || "").trim();
+      const host = String(hostUserText || "").trim();
+      if (!prev || !host) return false;
+      if (prev === host || host.endsWith(prev)) return true;
+      if (prev.length >= 2 && host.includes(prev)) return true;
+      const normPrev = prev.replace(/\s+/g, " ");
+      const normHost = host.replace(/\s+/g, " ");
+      return normPrev.length >= 2 && (normPrev === normHost || normHost.includes(normPrev));
+    }
+    for (const hm of hostMsgs) {
+      if (hm.role !== "user" || !/^\d+$/.test(String(hm.id || ""))) continue;
+      const content = hm.content.trim();
+      if (!content) continue;
+      const key = String(hm.id);
+      if (existingIds.has(key)) continue;
+      const msgTs = hm.timestamp > 0 ? hm.timestamp < 1e12 ? hm.timestamp * 1e3 : hm.timestamp : Date.now();
+      const userText = hostMessageText(content).trim();
+      if (isInternalWakeUserPrompt(userText)) continue;
+      const matched = existingHumans.find((m3) => {
+        if (m3.hostMessageId) return false;
+        return matchesHostUserText(m3.text, userText) && Math.abs((m3.createdAt || 0) - msgTs) < 6e5;
+      });
+      if (matched) {
+        if (db.bindTopicMessageHostId(userId, profile, topic.id, matched.id, key)) {
+          matched.hostMessageId = key;
+          added = true;
+        }
+        existingIds.add(key);
+      }
+    }
     for (const hm of hostMsgs) {
       const content = hm.content.trim();
       if (!content) continue;
@@ -19921,10 +23302,7 @@ ${w2.text}`).join("\n\n")}`;
       } else if (hm.role === "user") {
         const userText = hostMessageText(content).trim();
         if (isInternalWakeUserPrompt(userText)) continue;
-        const dupHuman = existingHumans.some((m3) => {
-          const prev = m3.text.trim();
-          return (prev === userText || userText.endsWith(prev)) && Math.abs((m3.createdAt || 0) - msgTs) < 18e4;
-        });
+        const dupHuman = existingHumans.some((m3) => matchesHostUserText(m3.text, userText) && Math.abs((m3.createdAt || 0) - msgTs) < 6e5);
         if (dupHuman) {
           existingIds.add(key);
           continue;
@@ -20004,10 +23382,13 @@ ${w2.text}`).join("\n\n")}`;
     }
     return { ok: true, pending: pendingSettles.size, settled: settled2 };
   }
-  async function syncTopicSession(run, { topicId = "" } = {}) {
+  async function syncTopicSession(run, { topicId = "", deep = false } = {}) {
     const { userId, profile } = run.identity;
-    const topic = topicId ? db.getTopic(userId, profile, topicId) : db.listTopics(userId, profile, { includeArchived: false })[0];
-    if (!topic || !topic.chiefSessionId) return getSnapshot(run);
+    const topic = topicId ? db.getTopic(userId, profile, topicId) : db.listTopics(userId, profile, { includeArchived: false, includeMessages: false })[0];
+    if (!topic) return getSnapshot(run);
+    const keepOpen = { extraActiveTopicIds: [topic.id] };
+    if (!topic.chiefSessionId) return getSnapshot(run, keepOpen);
+    const syncOpts = { deep: Boolean(deep) };
     const probe = await probeSessionWorking(run, topic.chiefSessionId, { timeoutMs: 1200 });
     if (probe.known) {
       if (probe.isWorking) {
@@ -20023,16 +23404,35 @@ ${w2.text}`).join("\n\n")}`;
         if (!topic.isRunning) {
           db.updateTopic(userId, profile, topic.id, { isRunning: true });
         }
-        await syncChiefTranscript(run, userId, profile, topic.id, false);
+        await syncChiefTranscript(run, userId, profile, topic.id, false, syncOpts);
       } else {
         const wasRunning = Boolean(topic.isRunning || topic.activeRunId);
-        await syncChiefTranscript(run, userId, profile, topic.id, true);
+        await syncChiefTranscript(run, userId, profile, topic.id, true, syncOpts);
         if (wasRunning) requestChiefSettle(userId, profile, topic.id);
       }
     } else {
-      await syncChiefTranscript(run, userId, profile, topic.id, false);
+      await syncChiefTranscript(run, userId, profile, topic.id, false, syncOpts);
     }
-    return getSnapshot(run);
+    return getSnapshot(run, keepOpen);
+  }
+  async function saveLocalChiefReply(run, { topicId = "", text = "", createdAt = 0, clientNonce = "" } = {}) {
+    const { userId, profile } = run.identity;
+    const topic = db.getTopic(userId, profile, topicId);
+    if (!topic) throw new Error(`Topic not found: ${topicId}`);
+    const cleanText = String(text || "").trim();
+    if (!cleanText) throw new Error("Reply text is required");
+    const anchorTs = Number(createdAt) > 0 ? Math.floor(Number(createdAt)) : 0;
+    const ts2 = anchorTs || Date.now();
+    const insertedId = db.addTopicMessage(userId, profile, topic.id, {
+      kind: "chief",
+      text: cleanText,
+      progressNotice: "\u5DF2\u4FDD\u7559\u4E3A\u672C\u5730\u8BB0\u5F55\uFF08\u670D\u52A1\u7AEF\u672A\u540C\u6B65\u5230\u6B64\u6761\uFF09",
+      clientNonce: String(clientNonce || ""),
+      createdAt: ts2,
+      anchorBeforeTs: anchorTs
+    });
+    if (insertedId) emitUpdated(run, `topic.reply.kept_local:${topic.id}`);
+    return getSnapshot(run, { extraActiveTopicIds: [topic.id] });
   }
   async function handleChiefFailureWithFailover(run, userId, profile, topicId, errorText) {
     const topic = db.getTopic(userId, profile, topicId);
@@ -20061,7 +23461,7 @@ ${w2.text}`).join("\n\n")}`;
             firstCardBinds: topicBindsOnFirstCard(topic),
             projects,
             agents: db.listAgents(userId, profile),
-            activeTodos: todosManagedByTopic(topic, db.listTodos(userId, profile)).filter((t2) => t2.phase !== "done" && t2.phase !== "closed"),
+            activeTodos: todosManagedByTopic(topic, db.listTodosLight(userId, profile, { excludePhases: ["done", "closed"] })),
             chiefAgent,
             settings,
             memories: collectRelevantMemories(userId, profile, { projectId: activeProject?.id || "", agentId: chiefAgent.id, includeChief: true })
@@ -20268,7 +23668,7 @@ ${w2.text}`).join("\n\n")}`;
       const planned = plannedAdoption(userId, profile, topic.id, topicTodoTally(userId, profile));
       if (planned) topic = { ...topic, projectId: planned.best.project.id };
     }
-    const cards = db.listTodos(userId, profile).filter((td) => td.topicId === topic.id && !topicOwnsProject(topic, td.projectId)).sort((a, b2) => (a.createdAt || 0) - (b2.createdAt || 0) || a.number - b2.number);
+    const cards = db.listTodosLight(userId, profile, { topicId: topic.id }).filter((td) => !topicOwnsProject(topic, td.projectId)).sort((a, b2) => (a.createdAt || 0) - (b2.createdAt || 0) || a.number - b2.number);
     const moved = [];
     const skipped = [];
     const targets = /* @__PURE__ */ new Map();
@@ -20539,13 +23939,13 @@ ${w2.text}`).join("\n\n")}`;
     if (prevFailures.length) {
       const total = Math.max(Number(todo.evidence.testFailureCount) || 0, prevFailures.length);
       const listed = prevFailures.slice(0, 5).map((n) => clipChars(n, 120)).join("\u3001");
-      const round = (db.getTodo(userId, profile, todo.id)?.timeline || []).filter((e) => String(e?.event || "").startsWith("\u4E0A\u4E00\u6B21\u95E8\u7981\u5931\u8D25")).length + 1;
+      const round2 = (db.getTodo(userId, profile, todo.id)?.timeline || []).filter((e) => String(e?.event || "").startsWith("\u4E0A\u4E00\u6B21\u95E8\u7981\u5931\u8D25")).length + 1;
       const sha = String(todo.evidence.commitSha || "").slice(0, 7);
       db.appendTimeline(
         userId,
         profile,
         todo.id,
-        `\u4E0A\u4E00\u6B21\u95E8\u7981\u5931\u8D25\uFF08\u7B2C ${round} \u8F6E${sha ? `\uFF0C\u63D0\u4EA4 ${sha}` : ""}\uFF09\uFF1A${listed}${total > 5 ? ` \u7B49 ${total} \u6761` : ""}\uFF08\u5171 ${total} \u6761\uFF1B\u672C\u8F6E\u91CD\u65B0\u6784\u5EFA\uFF0C\u7ED3\u679C\u5F85\u5B9A\uFF09`,
+        `\u4E0A\u4E00\u6B21\u95E8\u7981\u5931\u8D25\uFF08\u7B2C ${round2} \u8F6E${sha ? `\uFF0C\u63D0\u4EA4 ${sha}` : ""}\uFF09\uFF1A${listed}${total > 5 ? ` \u7B49 ${total} \u6761` : ""}\uFF08\u5171 ${total} \u6761\uFF1B\u672C\u8F6E\u91CD\u65B0\u6784\u5EFA\uFF0C\u7ED3\u679C\u5F85\u5B9A\uFF09`,
         "system"
       );
     }
@@ -20651,7 +24051,7 @@ ${w2.text}`).join("\n\n")}`;
           throw err;
         }
         const classified = classifyModelFailure(errText);
-        if (!assignedAgent.autoFallback || !classified.switchable) {
+        if (err?.code === "HOST_CAPABILITY_MISSING" || !assignedAgent.autoFallback || !classified.switchable) {
           db.updateTodo(userId, profile, todo.id, { phase: "failed", gateOwner: "human", gateKind: "failed", lastError: errText });
           db.appendTimeline(userId, profile, todo.id, `\u542F\u52A8\u5931\u8D25\uFF1A${errText}`, "system");
           throw err;
@@ -20828,7 +24228,7 @@ ${w2.text}`).join("\n\n")}`;
     let workerReport = "";
     let workerReportSource = "stored";
     try {
-      const res = fresh.buildSessionId ? await run.host.sessions.messages(fresh.buildSessionId, { limit: 60 }) : null;
+      const res = fresh.buildSessionId && hasHostMethod(run?.host, ["sessions", "messages"]) ? await run.host.sessions.messages(fresh.buildSessionId, { limit: 60 }) : null;
       const full = res ? currentTurnOutput(normalizeHostMessages(res)) : "";
       if (full) {
         workerReport = full;
@@ -20926,7 +24326,7 @@ ${w2.text}`).join("\n\n")}`;
       };
     }
     if (sessionId) {
-      const detail = await valueWithin(Promise.resolve().then(() => run.host.sessions.get(sessionId)), 3e3, null);
+      const detail = await valueWithin(safeHostSessionCall(run?.host, "get", [sessionId], null), 3e3, null);
       const rec = detail?.session && typeof detail.session === "object" ? detail.session : null;
       for (const source of [rec, detail]) {
         if (!source || typeof source !== "object") continue;
@@ -21216,7 +24616,26 @@ ${todo.spec || todo.title}`
     transcriptReadFailures.delete(todo.id);
     if (entry.errorNote && todo.lastError === entry.errorNote) db.updateTodo(userId, profile, todo.id, { lastError: "" });
   }
+  function startBackgroundGate(todoId, key, { cwd, command }) {
+    const gate = { key, done: false, result: null, startedAt: clock(), noted: false, promise: null };
+    gate.promise = Promise.resolve().then(() => runDeterministicTestGate({ cwd, command, timeoutMs: testGateTimeoutMs, signal: disposeController.signal })).catch((err) => ({ exitCode: 1, summary: `\u95E8\u7981\u8FD0\u884C\u51FA\u9519\uFF1A${String(err?.message || err).slice(0, 200)}`, failures: [], failureCount: 0 })).then((result) => {
+      gate.result = result;
+      gate.done = true;
+      return result;
+    });
+    gateRuns.set(todoId, gate);
+    if (gateRuns.size > 64) gateRuns.delete(gateRuns.keys().next().value);
+    return gate;
+  }
+  function gateInFlightFor(todoId) {
+    const gate = gateRuns.get(todoId);
+    return Boolean(gate && !gate.done);
+  }
   async function settleWorkerRunInner(run, userId, profile, todoId, { sessionId, outcome = "completed", errorText = "", failureHint = "", interrupted = false, stopped = false }) {
+    if (gateInFlightFor(todoId) && outcome !== "failed" && !stopped) {
+      const current = db.getTodo(userId, profile, todoId);
+      if (current && current.phase === "building" && (!sessionId || sessionId === current.buildSessionId)) return current;
+    }
     if (settlingTodos.has(todoId)) {
       const waiting = repeatReviewSettles.get(todoId);
       if (waiting && sessionId && sessionId === waiting.sessionId && !(waiting.lateEnd?.outcome === "failed" || waiting.lateEnd?.stopped && outcome !== "failed")) {
@@ -21265,7 +24684,7 @@ ${todo.spec || todo.title}`
           }
         }
       }
-      const msgRes = sessionId ? await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null) : null;
+      const msgRes = sessionId ? await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 60 }], null) : null;
       if (sessionId && !msgRes && todo.phase === "reviewing" && sessionId === todo.reviewSessionId && outcome !== "failed" && !stopped) {
         return deferUnreadTranscript(userId, profile, todo, sessionId, "Review transcript could not be read; settle deferred");
       }
@@ -21306,7 +24725,7 @@ ${todo.spec || todo.title}`
             const probe = await probeSessionWorking(run, sessionId, { timeoutMs: 1200 }).catch(() => null);
             if (settleSuperseded(userId, profile, todo)) return discardStaleWrite(run, userId, profile, todo.id, "\u5BA1\u67E5\u7ED3\u8BBA");
             if (!waiting.lateEnd && (!probe || !probe.known || probe.isWorking || Number(probe.queueLength || 0) > 0)) return db.getTodo(userId, profile, todo.id);
-            const againRes = await run.host.sessions.messages(sessionId, { limit: 60 }).catch(() => null);
+            const againRes = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 60 }], null);
             if (settleSuperseded(userId, profile, todo)) return discardStaleWrite(run, userId, profile, todo.id, "\u5BA1\u67E5\u7ED3\u8BBA");
             if (!againRes && waiting.lateEnd?.outcome !== "failed") return db.getTodo(userId, profile, todo.id);
             if (againRes) {
@@ -21521,7 +24940,12 @@ ${todo.spec || todo.title}`
           })()) {
             return await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: "merged" });
           } else if (!stopped && !textKind && isSubstantiveReport(turnOutput, currentTurnToolCalls(hostMsgs))) {
-            return await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: "report" });
+            const unmerged = branchChanged || !await isCommitMergedInto(project.repoPath, String(snap.headSha || ""), project.defaultBranch || "main").catch(() => false);
+            if (!unmerged) {
+              return await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: "report" });
+            }
+            db.appendTimeline(userId, profile, todo.id, `\u672C\u8F6E\u6CA1\u6709\u65B0\u63D0\u4EA4\uFF0C\u6267\u884C\u65B9\u7ED9\u51FA\u4E86\u5E26\u4F9D\u636E\u7684\u8BF4\u660E\uFF08${turnOutput.length} \u5B57\uFF09\uFF1B\u5206\u652F\u4E0A\u8FD8\u6709\u672A\u5408\u5165 ${project.defaultBranch || "main"} \u7684\u6539\u52A8\uFF0C\u6309\u666E\u901A\u6784\u5EFA\u7ED3\u679C\u505C\u5728\u5408\u5E76\u5173\u53E3\uFF08\u4E0D\u8BB0\u4E3A\u6587\u5B57\u9A8C\u6536\uFF09`, "orchestrator");
+            deliverableNote = turnOutput;
           } else {
             const nudges = Number(todo.evidence?.idleNudges) || 0;
             if (!stopped && nudges < MAX_IDLE_NUDGES && turnOutput.trim()) {
@@ -21534,12 +24958,22 @@ ${todo.spec || todo.title}`
       }
       let testGate = null;
       if (outcome !== "failed" && !todo.withPlan && snap && todo.worktreePath && project.testCommand) {
-        testGate = await runDeterministicTestGate({
-          cwd: todo.worktreePath,
-          command: project.testCommand,
-          timeoutMs: testGateTimeoutMs,
-          signal: disposeController.signal
-        });
+        const gateKey = `${snap.headSha || ""}:${snap.worktreeTreeSha || ""}:${todo.worktreePath}:${project.testCommand}`;
+        let gate = gateRuns.get(todo.id);
+        if (!gate || gate.key !== gateKey) {
+          gate = startBackgroundGate(todo.id, gateKey, { cwd: todo.worktreePath, command: project.testCommand });
+        }
+        const gateResult = gate.done ? gate.result : await valueWithin(gate.promise, GATE_INLINE_WAIT_MS, null);
+        if (!gateResult) {
+          if (!gate.noted) {
+            gate.noted = true;
+            db.appendTimeline(userId, profile, todo.id, "\u6D4B\u8BD5\u95E8\u7981\u5728\u540E\u53F0\u8FD0\u884C\uFF0C\u7ED3\u675F\u540E\u81EA\u52A8\u7ED3\u7B97\u672C\u8F6E", "orchestrator");
+            emitUpdated(run, `todo.gate.running:${todo.id}`);
+          }
+          return db.getTodo(userId, profile, todo.id);
+        }
+        if (gateRuns.get(todo.id) === gate) gateRuns.delete(todo.id);
+        testGate = gateResult;
         if (disposed) return noteDisposedDrop(`#${todo.number} \u7684\u6784\u5EFA\u7ED3\u7B97\uFF08${testGate.summary}\uFF09`, { todoId: todo.id });
         if (settleSuperseded(userId, profile, todo)) return dropSettle();
       }
@@ -21699,7 +25133,20 @@ ${todo.spec || todo.title}`
     if (phase === "queued") return "\u6392\u961F\u4E2D";
     return phase;
   }
-  async function maybeWakeChief(run, userId, profile, todo, project, reason, { skipRun = false, deferRun = false } = {}) {
+  async function maybeWakeChief(run, userId, profile, todo, project, reason, opts = {}) {
+    try {
+      return await maybeWakeChiefInner(run, userId, profile, todo, project, reason, opts);
+    } finally {
+      if (todo && (todo.phase === "done" || todo.phase === "closed")) {
+        try {
+          db.clearWatchesForTodo(userId, profile, todo.id);
+        } catch (err) {
+          log?.warn?.("Could not end the watches of a finished card", { todoId: todo.id, error: err?.message });
+        }
+      }
+    }
+  }
+  async function maybeWakeChiefInner(run, userId, profile, todo, project, reason, { skipRun = false, deferRun = false } = {}) {
     adoptOrphanTopics(run, userId, profile);
     const watches = db.getActiveWatchesForTodo(userId, profile, todo.id);
     const wakeKey = reason === "merged" ? `wake:${todo.id}:merged` : `wake:${todo.id}:${todo.revision}:${todo.phase}:${reason}`;
@@ -21782,7 +25229,8 @@ ${todo.spec || todo.title}`
         }
         try {
           setTurnMessage(topic.id, "");
-          const launched = await launchSessionRun(run, topic.chiefSessionId, wakePrompt, { wait: false });
+          const launched = await launchSessionRun(run, topic.chiefSessionId, wakePrompt, { wait: false }, { topicId: topic.id, detachOnAbort: true });
+          if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, topic.chiefSessionId, { wakeText: queuedWake });
           const now = Date.now();
           sessionActivity.set(topic.chiefSessionId, {
             running: true,
@@ -21838,7 +25286,6 @@ ${todo.spec || todo.title}`
     const nextVersion = (todo.question?.version || 0) + 1;
     db.updateTodo(userId, profile, todo.id, {
       phase: nextPhase,
-      kind: "question",
       gateOwner: "human",
       gateKind: "question",
       question: {
@@ -21847,7 +25294,8 @@ ${todo.spec || todo.title}`
         title: String(title || "").trim(),
         why: String(why || "").trim(),
         options: cleanOptions,
-        answeredText: ""
+        answeredText: "",
+        askedFrom: { phase: todo.phase, gateKind: todo.gateKind, gateOwner: todo.gateOwner }
       }
     });
     db.appendTimeline(userId, profile, todo.id, `\u53D1\u8D77\u51B3\u7B56\u63D0\u95EE v${nextVersion}\uFF1A${title}`, "chief");
@@ -21963,6 +25411,8 @@ ${text}`).digest("hex").slice(0, 24)}`;
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
     const picked = findOptionById(todo.question?.options || [], optionId);
     const answer = String(note || "").trim() || picked?.label || "\u6309\u63A8\u8350\u65B9\u6848\u63A8\u8FDB";
+    if (questionAskedAtMergeGate(todo)) return answerAtMergeGate(run, todo, answer);
+    const legacyAsk = !todo.question?.askedFrom;
     const resumed = await dispatchInstruction(run, todo, {
       kind: "answer",
       text: answer,
@@ -21973,7 +25423,7 @@ ${text}`).digest("hex").slice(0, 24)}`;
 Continue implementing Todo #${todo.number} in ${todo.worktreePath} based on this decision.`,
       record: () => {
         db.updateTodo(userId, profile, todo.id, {
-          kind: todo.kind === "question" ? "feature" : todo.kind,
+          ...legacyAsk && todo.kind === "question" ? { kind: "feature" } : {},
           question: { ...todo.question, active: false, answeredText: answer },
           spec: `${todo.spec}
 
@@ -21991,6 +25441,48 @@ User Decision (v${todo.question?.version || 1}): ${answer}`.trim()
       });
     }
     return resumed;
+  }
+  const MERGE_GATE_KINDS = /* @__PURE__ */ new Set(["merge", "deploy", "changes", "none"]);
+  function questionAskedAtMergeGate(todo) {
+    const from = todo.question?.active ? todo.question.askedFrom : null;
+    return Boolean(from && from.phase === "review" && MERGE_GATE_KINDS.has(String(from.gateKind || "none")) && todo.phase === "confirm" && todo.gateKind === "question");
+  }
+  async function answerAtMergeGate(run, todo, answer) {
+    const { userId, profile } = run.identity;
+    const key = instructionKey(todo.id, "answer", answer);
+    pruneRecentInstructions(Date.now());
+    if (recentInstructions.has(key)) return { ...db.getTodo(userId, profile, todo.id), duplicate: true };
+    const writeLock = lockTodoForWrite(run, todo, "\u7528\u6237\u51B3\u7B56", "\u7528\u6237\u51B3\u7B56\u6CA1\u6709\u8BB0\u4E0B", { note: true });
+    try {
+      const from = todo.question.askedFrom;
+      const gateKind = String(from.gateKind || "none");
+      const project = db.getProject(userId, profile, todo.projectId);
+      const answered = { ...todo, question: { ...todo.question, active: false } };
+      const gateOwner = project && (gateKind === "merge" || gateKind === "deploy") ? mergeGateOwner(userId, profile, answered, project) : from.gateOwner || "human";
+      db.updateTodo(userId, profile, todo.id, {
+        phase: transitionTodoPhase(todo.phase, "ANSWER_AT_GATE"),
+        gateOwner,
+        gateKind,
+        question: { ...todo.question, active: false, answeredText: answer }
+      });
+      recentInstructions.set(key, Date.now());
+      db.appendTimeline(userId, profile, todo.id, `\u7528\u6237\u51B3\u7B56\uFF1A${answer}`, "user");
+      db.appendTimeline(userId, profile, todo.id, "\u63D0\u95EE\u53D1\u81EA\u5408\u5E76\u5173\u53E3\uFF1A\u5DF2\u8BB0\u4E0B\u51B3\u5B9A\u5E76\u56DE\u5230\u5408\u5E76\u5173\u53E3\uFF0C\u672A\u5524\u9192\u6267\u884C\u8005\uFF0C\u5BA1\u67E5\u7ED3\u8BBA\u4E0E\u95E8\u7981\u7ED3\u679C\u4FDD\u6301\u4E0D\u53D8", "orchestrator");
+      if (todo.topicId && !todoTopicMismatch(userId, profile, todo)) {
+        db.addTopicMessage(userId, profile, todo.topicId, {
+          kind: "system",
+          text: `\u5DF2\u8BB0\u4E0B\u4F60\u5BF9 #${todo.number} \u7684\u51B3\u5B9A\uFF1A${answer}\u3002\u5361\u7247\u56DE\u5230\u5408\u5E76\u5173\u53E3\uFF0C\u6CA1\u6709\u91CD\u65B0\u6784\u5EFA\u3002`,
+          todoId: todo.id,
+          progressNotice: `\u5173\u6CE8\u7684\u4EFB\u52A1\u6709\u8FDB\u5C55\uFF1A#${todo.number} \u2192 \u5F85\u4F60\u5904\u7406`
+        });
+      }
+      const settled2 = db.getTodo(userId, profile, todo.id);
+      if (project) await maybeWakeChief(run, userId, profile, settled2, project, "question_answered");
+      emitUpdated(run, `todo.question.answered:${todo.id}`);
+      return settled2;
+    } finally {
+      dropTodoWriteLock(todo.id, writeLock);
+    }
   }
   async function confirmPlan(run, { todoId, note }) {
     const { userId, profile } = run.identity;
@@ -22383,7 +25875,7 @@ Fix the issues in the worktree and re-run tests.`,
   }
   function isExistingDirectory(path2) {
     try {
-      return statSync2(path2).isDirectory();
+      return statSync3(path2).isDirectory();
     } catch {
       return false;
     }
@@ -22409,13 +25901,11 @@ Fix the issues in the worktree and re-run tests.`,
     try {
       const project = db.getProject(userId, profile, todo.projectId);
       if (todo.buildSessionId) {
-        if (todo.buildSessionId !== stoppedSessionId) await run.host.sessions.stop(todo.buildSessionId).catch(() => {
-        });
+        if (todo.buildSessionId !== stoppedSessionId) await safeHostSessionCall(run?.host, "stop", [todo.buildSessionId]);
         sessionActivity.delete(todo.buildSessionId);
       }
       if (todo.reviewSessionId) {
-        if (todo.reviewSessionId !== stoppedSessionId) await run.host.sessions.stop(todo.reviewSessionId).catch(() => {
-        });
+        if (todo.reviewSessionId !== stoppedSessionId) await safeHostSessionCall(run?.host, "stop", [todo.reviewSessionId]);
         sessionActivity.delete(todo.reviewSessionId);
       }
       if (!stillOwnsWrite(todo.id, writeLock)) return discardStaleWrite(run, userId, profile, todo.id, "\u505C\u6B62");
@@ -22461,7 +25951,7 @@ Fix the issues in the worktree and re-run tests.`,
         return false;
       }
       await removeWorktree({ repoPath: project.repoPath, worktreePath: todo.worktreePath, branchName: todo.branch, deleteBranch: false });
-      if (existsSync6(todo.worktreePath)) return false;
+      if (existsSync8(todo.worktreePath)) return false;
       if (!stillOwnsWrite(todoId, lock)) {
         discardStaleWrite(run, userId, profile, todoId, `\u5DE5\u4F5C\u6811\u6E05\u7406\uFF1A${todo.worktreePath} \u5DF2\u5220\u9664\u4F46\u672A\u8BB0\u5165\u5361\u7247\uFF0C\u5206\u652F\u4FDD\u7559`);
         return false;
@@ -22547,8 +26037,7 @@ Fix the issues in the worktree and re-run tests.`,
       if (wasRunning) {
         for (const sid of [todo.buildSessionId, todo.reviewSessionId]) {
           if (!sid) continue;
-          await run.host.sessions.stop(sid).catch(() => {
-          });
+          await safeHostSessionCall(run?.host, "stop", [sid]);
           sessionActivity.delete(sid);
         }
         if (!stillOwnsWrite(todo.id, writeLock)) return discardStaleWrite(run, userId, profile, todo.id, "\u5173\u95ED");
@@ -22582,8 +26071,7 @@ Fix the issues in the worktree and re-run tests.`,
     try {
       for (const sid of [todo.buildSessionId, todo.reviewSessionId]) {
         if (!sid) continue;
-        if (["building", "reviewing", "planning"].includes(todo.phase)) await run.host.sessions.stop(sid).catch(() => {
-        });
+        if (["building", "reviewing", "planning"].includes(todo.phase)) await safeHostSessionCall(run?.host, "stop", [sid]);
         sessionActivity.delete(sid);
       }
       if (!stillOwnsWrite(todo.id, writeLock)) {
@@ -22656,15 +26144,34 @@ Fix the issues in the worktree and re-run tests.`,
     emitUpdated(run, `todo.diff.refreshed:${todo.id}`);
     return db.getTodo(userId, profile, todo.id);
   }
-  async function handleHostEvent(event, run) {
+  function readHostEventFields(event) {
     const data = event?.data && typeof event.data === "object" ? event.data : {};
     const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
     const subject = event?.subject && typeof event.subject === "object" ? event.subject : {};
     const sessionId = String(
       data.session_id || data.sessionId || data.subject?.session_id || subject.session_id || payload.session_id || ""
     );
+    return { data, payload, sessionId };
+  }
+  function noteHostEventAt(sessionId, type = "") {
+    if (!sessionId) return;
+    hostEventAt.delete(sessionId);
+    if (isRunEndEvent(type)) return;
+    hostEventAt.set(sessionId, clock());
+    if (hostEventAt.size > 600) hostEventAt.delete(hostEventAt.keys().next().value);
+  }
+  async function handleHostEvent(event, run) {
+    const { data, payload, sessionId } = readHostEventFields(event);
     if (!sessionId) return;
     const type = String(event?.type || "");
+    noteHostEventAt(sessionId, type);
+    confirmDetachedLaunch(sessionId);
+    const eventRunId = String(data.run_id || data.runId || payload.run_id || run?.identity?.runId || "");
+    if (eventRunId) {
+      lastRunIdBySession.delete(sessionId);
+      lastRunIdBySession.set(sessionId, eventRunId);
+      if (lastRunIdBySession.size > 600) lastRunIdBySession.delete(lastRunIdBySession.keys().next().value);
+    }
     const watchedTodoId = stallSessions.get(sessionId);
     if (watchedTodoId && !isStallHeartbeat(type)) noteStallActivity(watchedTodoId, sessionId);
     const now = Date.now();
@@ -22758,17 +26265,25 @@ Fix the issues in the worktree and re-run tests.`,
         }
         if (type === "chat.tool.started") {
           const settings = db.getSettings(matchedTopic.userId, matchedTopic.profile, config);
+          let rawArgs = "";
+          if (baseToolName(toolName) === "tool_call" || isCommandInspectableTool(toolName)) {
+            const directArgs = data.arguments ?? data.args ?? data.input ?? payload.arguments ?? payload.args ?? payload.input ?? "";
+            rawArgs = typeof directArgs === "string" ? directArgs : JSON.stringify(directArgs || "");
+            if (rawArgs.length <= 2) rawArgs = await readLatestToolCallArgs(run, sessionId);
+          }
+          const tracker = chiefTurnTracker(sessionId);
           if (settings.chiefStrictOrchestration !== false) {
-            let rawArgs = "";
-            if (baseToolName(toolName) === "tool_call") {
-              rawArgs = JSON.stringify(data.arguments || data.args || payload.arguments || "");
-              if (rawArgs.length <= 2) rawArgs = await readLatestToolCallArgs(run, sessionId);
-            }
-            const tracker = chiefTurnTrackers.get(sessionId) || createChiefTurnTracker();
-            chiefTurnTrackers.set(sessionId, tracker);
-            if (chiefTurnTrackers.size > 200) chiefTurnTrackers.delete(chiefTurnTrackers.keys().next().value);
             const verdict = observeChiefTool(tracker, toolName, { rawArgs });
             if (verdict) notifyChiefGuard(run, matchedTopic, verdict);
+          }
+          const memoryVerdict = observeChiefHostMemory(tracker, toolName, { rawArgs });
+          if (memoryVerdict) tracker.pendingMemory = memoryVerdict;
+        } else {
+          const tracker = chiefTurnTrackers.get(sessionId);
+          const memoryVerdict = hostMemoryToolIn(toolName) || baseToolName(toolName) === "tool_call" ? tracker?.pendingMemory : null;
+          if (memoryVerdict) {
+            tracker.pendingMemory = null;
+            if (!chiefMemoryRefused.has(sessionId)) notifyChiefHostMemory(run, matchedTopic, memoryVerdict);
           }
         }
         emitActivityThrottled(run, sessionId, `chief.tool:${matchedTopic.topicId}`, 450);
@@ -22815,87 +26330,164 @@ Fix the issues in the worktree and re-run tests.`,
       }
       return;
     }
-    if (type === "chat.run.completed" || type === "chat.run.failed" || type === "chat.run.stopped") {
-      activeChiefRuns.delete(sessionId);
-      chiefToolCalls.delete(sessionId);
-      openToolCalls.delete(sessionId);
-      sessionActivity.delete(sessionId);
-      clearChiefLoopState(sessionId);
-      const pendingUsage = sessionActivity.get(`usage:${sessionId}`);
-      if (pendingUsage) {
-        sessionActivity.delete(`usage:${sessionId}`);
-        try {
-          db.recordUsage(pendingUsage.userId, pendingUsage.profile, { ...pendingUsage, sessionId });
-        } catch {
-        }
-      } else {
-        const u3 = data.usage || payload.usage || data.run_usage || null;
-        if (u3 && Number(u3.inputTokens ?? u3.input_tokens ?? 0) + Number(u3.outputTokens ?? u3.output_tokens ?? 0) > 0) {
-          const scope = db.findTopicBySessionId(sessionId) || db.findTodoBySessionId(sessionId);
-          if (scope) {
-            try {
-              db.recordUsage(scope.userId, scope.profile, {
-                sessionId,
-                model: String(u3.model || data.model || payload.model || ""),
-                inputTokens: Number(u3.inputTokens ?? u3.input_tokens ?? 0) || 0,
-                outputTokens: Number(u3.outputTokens ?? u3.output_tokens ?? 0) || 0,
-                cacheReadTokens: Number(u3.cacheReadTokens ?? u3.cache_read_tokens ?? 0) || 0,
-                cacheWriteTokens: Number(u3.cacheWriteTokens ?? u3.cache_write_tokens ?? 0) || 0,
-                reasoningTokens: Number(u3.reasoningTokens ?? u3.reasoning_tokens ?? 0) || 0,
-                costUsd: Number(u3.costUsd ?? u3.cost_usd ?? 0) || 0
-              });
-            } catch {
-            }
+    if (isRunEndEvent(type)) {
+      const job = acceptRunEnd(run, { sessionId, type, data, payload });
+      if (job) await processRunEnd(run, job);
+    }
+  }
+  function acceptRunEnd(run, { sessionId, type, data = {}, payload = {} }) {
+    activeChiefRuns.delete(sessionId);
+    chiefToolCalls.delete(sessionId);
+    openToolCalls.delete(sessionId);
+    sessionActivity.delete(sessionId);
+    if (type === "chat.run.completed" && chiefMemoryCorrections.size && !chiefTurnTrackers.get(sessionId)?.flagged.has("memory")) {
+      const endedTopic = db.findTopicBySessionId(sessionId);
+      if (endedTopic) chiefMemoryCorrections.delete(endedTopic.topicId);
+    }
+    clearChiefLoopState(sessionId);
+    const pendingUsage = sessionActivity.get(`usage:${sessionId}`);
+    if (pendingUsage) {
+      sessionActivity.delete(`usage:${sessionId}`);
+      try {
+        db.recordUsage(pendingUsage.userId, pendingUsage.profile, { ...pendingUsage, sessionId });
+      } catch {
+      }
+    } else {
+      const u3 = data.usage || payload.usage || data.run_usage || null;
+      if (u3 && Number(u3.inputTokens ?? u3.input_tokens ?? 0) + Number(u3.outputTokens ?? u3.output_tokens ?? 0) > 0) {
+        const scope = db.findTopicBySessionId(sessionId) || db.findTodoBySessionId(sessionId);
+        if (scope) {
+          try {
+            db.recordUsage(scope.userId, scope.profile, {
+              sessionId,
+              model: String(u3.model || data.model || payload.model || ""),
+              inputTokens: Number(u3.inputTokens ?? u3.input_tokens ?? 0) || 0,
+              outputTokens: Number(u3.outputTokens ?? u3.output_tokens ?? 0) || 0,
+              cacheReadTokens: Number(u3.cacheReadTokens ?? u3.cache_read_tokens ?? 0) || 0,
+              cacheWriteTokens: Number(u3.cacheWriteTokens ?? u3.cache_write_tokens ?? 0) || 0,
+              reasoningTokens: Number(u3.reasoningTokens ?? u3.reasoning_tokens ?? 0) || 0,
+              costUsd: Number(u3.costUsd ?? u3.cost_usd ?? 0) || 0
+            });
+          } catch {
           }
         }
-      }
-      const outcome = type === "chat.run.failed" ? "failed" : "completed";
-      const errorText = hostErrorText(data.error) || hostErrorText(data.message) || hostErrorText(payload.error);
-      const failureHint = outcome === "failed" ? ["code", "stop_reason"].map((k2) => hostErrorText(data[k2] ?? payload[k2]) ? `${k2}=${hostErrorText(data[k2] ?? payload[k2]).slice(0, 80)}` : "").filter(Boolean).join(" ") : "";
-      const interrupted = outcome === "failed" && (data.interrupted === true || payload.interrupted === true);
-      const matchedTopic = db.findTopicBySessionId(sessionId);
-      if (matchedTopic) {
-        if (outcome === "failed") {
-          await handleChiefFailureWithFailover(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, errorText);
-        } else {
-          await syncChiefTranscript(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, true);
-          requestChiefSettle(matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId);
-          await auditChiefRepoMutation(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId);
-          if (type === "chat.run.completed" && await noticeEkkoToolsMissing(run, matchedTopic, sessionId)) {
-          } else if (type === "chat.run.completed") {
-            const idle = await settleChiefIdleRound(run, matchedTopic, sessionId);
-            if (await chiefTurnEndedWithoutReply(run, sessionId)) {
-              const model = String(data.model || payload.model || "");
-              const msg = `${CHIEF_EMPTY_REPLY_PREFIX}${model ? `\uFF08${model}\uFF09` : ""}\uFF0C\u672C\u8F6E\u6CA1\u6709\u7ED3\u8BBA\u3002\u53EF\u53D1\u300C\u7EE7\u7EED\u300D\u91CD\u8BD5\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u6362\u603B\u7BA1\u6A21\u578B\u3002`;
-              db.addTopicMessage(matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, { kind: "system", text: msg, progressNotice: msg });
-            } else if (!idle.broken) {
-              await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict);
-            }
-          }
-          emitUpdated(run, `chief.settled:${matchedTopic.topicId}`);
-        }
-        if (type !== "chat.run.stopped") {
-          await drainTopicQueue(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId);
-        }
-        return;
-      }
-      const matchedTodo = db.findTodoBySessionId(sessionId);
-      if (matchedTodo) {
-        await settleWorkerRun(run, matchedTodo.userId, matchedTodo.profile, matchedTodo.todo.id, {
-          sessionId,
-          outcome,
-          errorText,
-          failureHint,
-          interrupted,
-          // 0.9.47: a stopped run settles as completed, but must never be rerun as an idle round.
-          stopped: type === "chat.run.stopped"
-        });
       }
     }
+    const outcome = type === "chat.run.failed" ? "failed" : "completed";
+    const errorText = hostErrorText(data.error) || hostErrorText(data.message) || hostErrorText(payload.error);
+    const failureHint = outcome === "failed" ? ["code", "stop_reason"].map((k2) => hostErrorText(data[k2] ?? payload[k2]) ? `${k2}=${hostErrorText(data[k2] ?? payload[k2]).slice(0, 80)}` : "").filter(Boolean).join(" ") : "";
+    const interrupted = outcome === "failed" && (data.interrupted === true || payload.interrupted === true);
+    const model = String(data.model || payload.model || "");
+    const matchedTopic = db.findTopicBySessionId(sessionId);
+    if (matchedTopic) {
+      const { userId, profile, topicId } = matchedTopic;
+      if (outcome !== "failed") {
+        const cur = db.getTopic(userId, profile, topicId);
+        if (cur && (cur.isRunning || cur.activeRunId) && !launchingTopics.has(topicId)) {
+          db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: "" });
+        }
+        requestChiefSettle(userId, profile, topicId);
+      }
+      emitUpdated(run, `chief.ended:${topicId}`);
+      return { kind: "chief", sessionId, type, outcome, errorText, model, userId, profile, topicId };
+    }
+    const matchedTodo = db.findTodoBySessionId(sessionId);
+    if (matchedTodo) {
+      return {
+        kind: "todo",
+        sessionId,
+        type,
+        outcome,
+        errorText,
+        failureHint,
+        interrupted,
+        // 0.9.47: a stopped run settles as completed, but must never be rerun as an idle round.
+        stopped: type === "chat.run.stopped",
+        userId: matchedTodo.userId,
+        profile: matchedTodo.profile,
+        todoId: matchedTodo.todo.id
+      };
+    }
+    return null;
+  }
+  async function processRunEnd(run, job) {
+    const { sessionId, type, outcome, errorText } = job;
+    if (job.kind === "chief") {
+      const { userId, profile, topicId } = job;
+      if (!db.getTopic(userId, profile, topicId)) return;
+      const matchedTopic = { userId, profile, topicId };
+      if (outcome === "failed") {
+        await handleChiefFailureWithFailover(run, userId, profile, topicId, errorText);
+      } else {
+        const newerRun = Boolean(sessionActivity.get(sessionId)?.running) || launchingTopics.has(topicId);
+        await syncChiefTranscript(run, userId, profile, topicId, !newerRun);
+        await auditChiefRepoMutation(run, userId, profile, topicId);
+        if (type === "chat.run.completed" && await noticeEkkoToolsMissing(run, matchedTopic, sessionId)) {
+        } else if (type === "chat.run.completed") {
+          const idle = await settleChiefIdleRound(run, matchedTopic, sessionId);
+          if (await chiefTurnEndedWithoutReply(run, sessionId)) {
+            const msg = `${CHIEF_EMPTY_REPLY_PREFIX}${job.model ? `\uFF08${job.model}\uFF09` : ""}\uFF0C\u672C\u8F6E\u6CA1\u6709\u7ED3\u8BBA\u3002\u53EF\u53D1\u300C\u7EE7\u7EED\u300D\u91CD\u8BD5\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u6362\u603B\u7BA1\u6A21\u578B\u3002`;
+            db.addTopicMessage(userId, profile, topicId, { kind: "system", text: msg, progressNotice: msg });
+          } else if (!idle.broken) {
+            await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict);
+          }
+        }
+        emitUpdated(run, `chief.settled:${topicId}`);
+      }
+      if (type !== "chat.run.stopped") {
+        await drainTopicQueue(run, userId, profile, topicId);
+      }
+      return;
+    }
+    if (job.kind === "todo") {
+      await settleWorkerRun(run, job.userId, job.profile, job.todoId, {
+        sessionId,
+        outcome,
+        errorText,
+        failureHint: job.failureHint,
+        interrupted: job.interrupted,
+        stopped: job.stopped
+      });
+    }
+  }
+  async function handleHostEventDeferred(event, run) {
+    const type = String(event?.type || "");
+    if (!isRunEndEvent(type)) return handleHostEvent(event, run);
+    const { sessionId, data, payload } = readHostEventFields(event);
+    if (!sessionId) return;
+    noteHostEventAt(sessionId, type);
+    const job = acceptRunEnd(run, { sessionId, type, data, payload });
+    if (job) runEnds.enqueue(job);
+  }
+  async function processRunEnds(run) {
+    const startedAt = clock();
+    let processed = 0;
+    for (const job of runEnds.due((j3) => j3.kind === "todo" && gateInFlightFor(j3.todoId))) {
+      if (run?.signal?.aborted) break;
+      if (clock() - startedAt > RUN_END_BATCH_MS) break;
+      if (job.profile !== run?.identity?.profile) continue;
+      job.inFlight = true;
+      try {
+        await processRunEnd(run, job);
+        job.inFlight = false;
+        if (job.kind === "todo" && gateInFlightFor(job.todoId)) continue;
+        runEnds.remove(job);
+        processed += 1;
+      } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (run?.signal?.aborted || /abort|timed?\s*out|timeout/i.test(msg)) {
+          if (!runEnds.retry(job)) log?.warn?.(`Run end dropped after ${job.attempts} attempts: ${msg.slice(0, 200)}`, { sessionId: job.sessionId, kind: job.kind });
+        } else {
+          runEnds.remove(job);
+          log?.warn?.(`Run end settle failed: ${msg.slice(0, 200)}`, { sessionId: job.sessionId, kind: job.kind });
+        }
+      }
+    }
+    return { ok: true, processed, pending: runEnds.size };
   }
   async function syncLiveWorkerChat(run, userId, profile, todo, sessionId) {
     try {
-      const res = await run.host.sessions.messages(sessionId, { limit: 20 }).catch(() => null);
+      const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 20 }], null);
       if (!res) return false;
       const hostMsgs = normalizeHostMessages(res).filter((m3) => m3.role === "assistant" && m3.content.trim());
       if (!hostMsgs.length) return false;
@@ -23016,6 +26608,9 @@ Fix the issues in the worktree and re-run tests.`,
     return { enabled: settings?.buildStallWatchdog !== false, warnMs, healMs, cooldownMs };
   }
   async function stopStalledSession(run, sid) {
+    if (!hasHostMethod(run?.host, ["sessions", "stop"])) {
+      return { ok: false, error: "\u5F53\u524D\u5BBF\u4E3B\u4E0D\u63D0\u4F9B sessions.stop" };
+    }
     let timer = null;
     try {
       const res = await Promise.race([
@@ -23225,6 +26820,19 @@ Fix the issues in the worktree and re-run tests.`,
     }
     return reminded;
   }
+  function endStaleRunFlag(run, userId, profile, topic) {
+    db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: "" });
+    resolveDetachedLaunch(run, userId, profile, topic.id);
+    sessionActivity.delete(topic.chiefSessionId);
+    activeChiefRuns.delete(topic.chiefSessionId);
+    runFlagUnknownSince.delete(topic.id);
+    requestChiefSettle(userId, profile, topic.id);
+    try {
+      log?.warn?.("Chief running flag ended without an end event (host could not tell, session silent)", { topicId: topic.id, staleMs: runFlagStaleMs });
+    } catch {
+    }
+    emitUpdated(run, `chief.stale-ended:${topic.id}`);
+  }
   async function reconcileActiveRuns(run) {
     const {
       activeTodos,
@@ -23235,6 +26843,7 @@ Fix the issues in the worktree and re-run tests.`,
     } = db.listActiveRuntimeItems();
     let syncedCount = 0;
     const checkedTopicIds = /* @__PURE__ */ new Set();
+    const topicQueueIds = new Set(topicsWithQueue.map((t2) => t2.id));
     const candidateTopics = [...activeTopics];
     for (const rt2 of [...recentTopics, ...topicsWithQueue]) {
       if (!candidateTopics.some((t2) => t2.id === rt2.id)) candidateTopics.push(rt2);
@@ -23252,12 +26861,48 @@ Fix the issues in the worktree and re-run tests.`,
         }
         continue;
       }
-      const probe = await probeSessionWorking(run, topic.chiefSessionId, { timeoutMs: 1200 });
-      if (!probe.known) {
-        const added = await syncChiefTranscript(run, tp.user_id, tp.profile, tp.id, false);
-        if (added) syncedCount += 1;
+      const sid = topic.chiefSessionId;
+      const now = clock();
+      const decision = topicProbeDecision({
+        isRunning: Boolean(topic.isRunning),
+        hasQueue: topicQueueIds.has(tp.id),
+        launching: launchingTopics.has(tp.id) || drainingTopics.has(tp.id),
+        topicUpdatedAt: Number(topic.updatedAt || 0),
+        lastEventAt: hostEventAt.get(sid) || 0,
+        idleProbe: topicIdleProbes.get(tp.id) || null,
+        now
+      });
+      if (decision !== "probe") {
+        if (decision === "skip-fresh") runFlagUnknownSince.delete(tp.id);
         continue;
       }
+      const probe = await probeSessionWorking(run, sid, { timeoutMs: RECONCILE_PROBE_MS });
+      if (!probe.known) {
+        topicIdleProbes.delete(tp.id);
+        const added = await syncChiefTranscript(run, tp.user_id, tp.profile, tp.id, false);
+        if (added) syncedCount += 1;
+        if (topic.isRunning && !probe.handleEnded) {
+          if (!runFlagUnknownSince.has(tp.id)) runFlagUnknownSince.set(tp.id, now);
+          const ended = shouldEndStaleRunFlag({
+            isRunning: true,
+            launching: launchingTopics.has(tp.id) || drainingTopics.has(tp.id),
+            unknownSince: runFlagUnknownSince.get(tp.id),
+            lastEventAt: hostEventAt.get(sid) || 0,
+            now,
+            staleMs: runFlagStaleMs
+          });
+          if (ended) {
+            endStaleRunFlag(run, tp.user_id, tp.profile, topic);
+            syncedCount += 1;
+          }
+        } else {
+          runFlagUnknownSince.delete(tp.id);
+        }
+        continue;
+      }
+      runFlagUnknownSince.delete(tp.id);
+      if (probe.isWorking) topicIdleProbes.delete(tp.id);
+      else topicIdleProbes.set(tp.id, { at: now, topicUpdatedAt: Number(topic.updatedAt || 0) });
       if (probe.isWorking) {
         const curAct = sessionActivity.get(topic.chiefSessionId);
         sessionActivity.set(topic.chiefSessionId, {
@@ -23276,6 +26921,7 @@ Fix the issues in the worktree and re-run tests.`,
         if (added) syncedCount += 1;
       } else {
         const wasRunning = Boolean(topic.isRunning);
+        resolveDetachedLaunch(run, tp.user_id, tp.profile, tp.id);
         const added = await syncChiefTranscript(run, tp.user_id, tp.profile, tp.id, wasRunning);
         if (wasRunning) {
           requestChiefSettle(tp.user_id, tp.profile, tp.id);
@@ -23317,7 +26963,19 @@ Fix the issues in the worktree and re-run tests.`,
       }
       const sid = todo.phase === "reviewing" ? todo.reviewSessionId : todo.buildSessionId;
       if (!sid) continue;
-      const probe = await probeSessionWorking(run, sid, { timeoutMs: 1200 });
+      if (todo.phase === "building" && gateInFlightFor(todo.id)) continue;
+      if (!unlaunchedReview && todoProbeDecision({ lastEventAt: hostEventAt.get(sid) || 0, now: clock() }) !== "probe") {
+        const lastSync = liveChatSyncedAt.get(todo.id) || 0;
+        if (clock() - lastSync >= LIVE_CHAT_SYNC_MS) {
+          liveChatSyncedAt.set(todo.id, clock());
+          if (liveChatSyncedAt.size > 200) liveChatSyncedAt.delete(liveChatSyncedAt.keys().next().value);
+          if (await syncLiveWorkerChat(run, td.user_id, td.profile, todo, sid)) syncedCount += 1;
+        }
+        const watched = db.getTodo(td.user_id, td.profile, td.id);
+        if (watched && await watchStalledRun(run, td.user_id, td.profile, watched, sid, { known: true, isWorking: true, fromEvents: true }, stallBudget)) syncedCount += 1;
+        continue;
+      }
+      const probe = await probeSessionWorking(run, sid, { timeoutMs: RECONCILE_PROBE_MS });
       if (!probe.known) {
         if (unlaunchedReview) {
           const seen = reviewUnknownSince.get(todo.id);
@@ -23379,7 +27037,7 @@ Fix the issues in the worktree and re-run tests.`,
     const { userId, profile } = run.identity;
     const project = db.getProject(userId, profile, projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
-    const todos = db.listTodos(userId, profile, { projectId: project.id });
+    const todos = db.listTodosLight(userId, profile, { projectId: project.id });
     return listProjectBranches(project.repoPath, project.defaultBranch, todos);
   }
   async function browseProjectTree(run, { projectId, ref = "", path: path2 = "" }) {
@@ -23497,12 +27155,27 @@ Fix the issues in the worktree and re-run tests.`,
   }
   function listOwnedTraceSessions(userId, profile) {
     const out = [];
-    for (const tp of db.listTopics(userId, profile)) {
-      if (tp.chiefSessionId) out.push({ sessionId: tp.chiefSessionId, kind: "chief", label: `\u603B\u7BA1 \xB7 ${tp.title}`, topicId: tp.id, updatedAt: tp.updatedAt || 0, running: Boolean(tp.isRunning) });
+    const topics = db.listTopics(userId, profile, { includeArchived: true, includeMessages: false });
+    const topicTitleById = /* @__PURE__ */ new Map();
+    for (const tp of topics) {
+      const topicTitle = String(tp.title || "");
+      topicTitleById.set(tp.id, topicTitle);
+      if (tp.chiefSessionId) out.push({
+        sessionId: tp.chiefSessionId,
+        kind: "chief",
+        label: `\u603B\u7BA1 \xB7 ${tp.title}`,
+        topicId: tp.id,
+        topicTitle,
+        projectId: tp.projectId || "",
+        archived: Boolean(tp.archived),
+        updatedAt: tp.updatedAt || 0,
+        running: Boolean(tp.isRunning)
+      });
     }
-    for (const td of db.listTodos(userId, profile)) {
-      if (td.buildSessionId) out.push({ sessionId: td.buildSessionId, kind: "build", label: `#${td.number} \u6784\u5EFA \xB7 ${td.title}`, todoId: td.id, updatedAt: td.updatedAt || 0, running: ["building", "merging"].includes(td.phase) });
-      if (td.reviewSessionId) out.push({ sessionId: td.reviewSessionId, kind: "review", label: `#${td.number} \u5BA1\u67E5 \xB7 ${td.title}`, todoId: td.id, updatedAt: td.updatedAt || 0, running: td.phase === "reviewing" });
+    for (const td of db.listTodosLight(userId, profile)) {
+      const topicTitle = td.topicId ? topicTitleById.get(td.topicId) || "" : "";
+      if (td.buildSessionId) out.push({ sessionId: td.buildSessionId, kind: "build", label: `#${td.number} \u6784\u5EFA \xB7 ${td.title}`, todoId: td.id, topicId: td.topicId || "", topicTitle, projectId: td.projectId || "", updatedAt: td.updatedAt || 0, running: ["building", "merging"].includes(td.phase) });
+      if (td.reviewSessionId) out.push({ sessionId: td.reviewSessionId, kind: "review", label: `#${td.number} \u5BA1\u67E5 \xB7 ${td.title}`, todoId: td.id, topicId: td.topicId || "", topicTitle, projectId: td.projectId || "", updatedAt: td.updatedAt || 0, running: td.phase === "reviewing" });
     }
     return out.sort((a, b2) => Number(b2.updatedAt) - Number(a.updatedAt));
   }
@@ -23525,17 +27198,17 @@ Fix the issues in the worktree and re-run tests.`,
   }
   async function getSessionTrace(run, { sessionId = "", limit = 400 } = {}) {
     const { userId, profile } = run.identity;
-    const sessions = listOwnedTraceSessions(userId, profile);
+    const allSessions = listOwnedTraceSessions(userId, profile);
+    const sessionsTotal = allSessions.length;
+    const sessionsTruncated = sessionsTotal > TRACE_MAX_SESSIONS;
+    const sessions = sessionsTruncated ? allSessions.slice(0, TRACE_MAX_SESSIONS) : allSessions;
     const sid = String(sessionId || "").trim();
-    if (!sid) return { sessions, trace: null };
-    const owned = sessions.find((x2) => x2.sessionId === sid);
+    if (!sid) return { sessions, sessionsTotal, sessionsTruncated, trace: null };
+    const owned = allSessions.find((x2) => x2.sessionId === sid);
     if (!owned) throw new Error("\u53EA\u80FD\u67E5\u770B Ekko ToDo \u81EA\u5DF1\u521B\u5EFA\u7684\u4F1A\u8BDD");
-    const [detail, msgRes] = await Promise.all([
-      run.host.sessions.get(sid).catch(() => null),
-      run.host.sessions.messages(sid, { limit: Math.max(20, Math.min(1e3, Number(limit) || 400)) }).catch(() => null)
-    ]);
-    const meta = detail?.session || detail || {};
-    const rawMsgs = Array.isArray(msgRes?.messages) ? msgRes.messages : Array.isArray(msgRes) ? msgRes : Array.isArray(meta.messages) ? meta.messages : [];
+    const fetched = await fetchHostSessionTracePages(run?.host?.sessions, sid, { limit });
+    const meta = fetched.sessionMeta || {};
+    const rawMsgs = fetched.messages || [];
     const toSec = (t2) => {
       const n = Number(t2 || 0);
       return n > 1e12 ? n / 1e3 : n;
@@ -23592,10 +27265,13 @@ Fix the issues in the worktree and re-run tests.`,
         }
       }
     }
-    const live = await probeSessionWorking(run, sid, { timeoutMs: 900 }).catch(() => null);
+    const live = fetched.hostStatus === "not_found" ? null : await probeSessionWorking(run, sid, { timeoutMs: 900 }).catch(() => null);
     const firstTs = steps.find((x2) => x2.at)?.at || toSec(meta.started_at);
     const lastTs = prevTs || toSec(meta.last_active);
-    return {
+    const usageFallback = !Number(meta.input_tokens || 0) && !Number(meta.output_tokens || 0) ? aggregateMessageRunUsage(rawMsgs) : { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 };
+    const currentTopicChiefSessionId = owned.topicId ? String(db.getTopic(userId, profile, owned.topicId)?.chiefSessionId || "") : "";
+    const latestSessionId = fetched.hostStatus === "not_found" ? pickFallbackTraceSession(sessions, owned, currentTopicChiefSessionId) : "";
+    return fitSessionTraceBudget({
       sessions,
       trace: {
         sessionId: sid,
@@ -23603,30 +27279,34 @@ Fix the issues in the worktree and re-run tests.`,
         label: owned.label,
         topicId: owned.topicId || "",
         todoId: owned.todoId || "",
+        archived: Boolean(owned.archived),
+        hostStatus: fetched.hostStatus,
+        ...latestSessionId ? { latestSessionId } : {},
+        ...fetched.omittedOversizedCount > 0 ? { omittedOversizedCount: fetched.omittedOversizedCount } : {},
         model: String(meta.model || ""),
         provider: String(meta.provider || meta.billing_provider || ""),
         agent: String(meta.agent || ""),
-        running: Boolean(live?.known ? live.isWorking : owned.running),
+        running: fetched.hostStatus === "not_found" ? false : Boolean(live?.known ? live.isWorking : owned.running),
         startedAt: firstTs || 0,
         lastActiveAt: lastTs || 0,
         endReason: String(meta.end_reason || ""),
-        messageCount: Number(meta.message_count || rawMsgs.length),
+        messageCount: Number(fetched.total || meta.message_count || rawMsgs.length),
         toolCalls,
         toolErrors,
-        inputTokens: Number(meta.input_tokens || 0),
-        outputTokens: Number(meta.output_tokens || 0) || rawMsgs.reduce((acc, m3) => acc + (m3?.role === "assistant" ? Number(m3.token_count || 0) : 0), 0),
-        cacheReadTokens: Number(meta.cache_read_tokens || 0),
+        inputTokens: Number(meta.input_tokens || 0) || usageFallback.inputTokens,
+        outputTokens: Number(meta.output_tokens || 0) || usageFallback.outputTokens || rawMsgs.reduce((acc, m3) => acc + (m3?.role === "assistant" ? Number(m3.token_count || 0) : 0), 0),
+        cacheReadTokens: Number(meta.cache_read_tokens || 0) || usageFallback.cacheReadTokens,
         reasoningTokens: Number(meta.reasoning_tokens || 0),
-        costUsd: Number(meta.actual_cost_usd ?? meta.estimated_cost_usd ?? 0) || 0,
+        costUsd: Number(meta.actual_cost_usd ?? meta.estimated_cost_usd ?? 0) || usageFallback.costUsd || 0,
         steps
       }
-    };
+    });
   }
   async function getTokenUsage(run, { range = "7d" } = {}) {
     const { userId, profile } = run.identity;
-    const todos = db.listTodos(userId, profile);
-    const topics = db.listTopics(userId, profile);
-    const sessions = collectPluginSessions(db.listTopics(userId, profile, { includeArchived: true }), todos);
+    const todos = db.listTodosLight(userId, profile);
+    const topics = db.listTopics(userId, profile, { includeArchived: true, includeMessages: false });
+    const sessions = collectPluginSessions(topics, todos);
     const usageMap = readHermesSessionUsage(sessions.map((x2) => x2.sessionId), { profile });
     const ledger = sessionUsageToRecords(sessions, usageMap);
     const own = db.listUsageRecords(userId, profile).filter((r2) => !usageMap.has(String(r2.session_id || "")));
@@ -23759,6 +27439,40 @@ Fix the issues in the worktree and re-run tests.`,
     await executeScheduleItem(run, schedule, { manual: true });
     return getSnapshot(run);
   }
+  const retentionCfg = normalizeRetentionConfig(config);
+  let retentionRunning = false;
+  async function runRetentionIfDue(_run, { force = false, now = clock() } = {}) {
+    if (!retentionCfg.enabled && !force) return { ran: false, reason: "disabled" };
+    if (retentionRunning) return { ran: false, reason: "running" };
+    if (!force) {
+      if (new Date(now).getHours() !== retentionCfg.hourLocal) return { ran: false, reason: "not-low-peak" };
+      const last = db.getRetentionStatus().lastRun;
+      if (last && now - last.startedAt < 20 * 3600 * 1e3) return { ran: false, reason: "ran-today" };
+    }
+    retentionRunning = true;
+    try {
+      const report = await db.runRetention({ config, trigger: force ? "manual" : "schedule", log });
+      return { ran: true, ok: Boolean(report.ok), summary: summarizeRetention(report).slice(0, 400) };
+    } finally {
+      retentionRunning = false;
+    }
+  }
+  function getRetentionStatus(_run) {
+    const st = db.getRetentionStatus();
+    const out = {
+      enabled: retentionCfg.enabled,
+      hourLocal: retentionCfg.hourLocal,
+      wakeLogDays: retentionCfg.wakeLogDays,
+      watchesDays: retentionCfg.watchesDays,
+      systemMessageDays: retentionCfg.systemMessageDays,
+      coldMessageDays: retentionCfg.coldMessageDays,
+      todoTrimDays: retentionCfg.todoTrimDays,
+      adoptKeys: st.adoptKeys,
+      running: retentionRunning
+    };
+    if (st.lastRun) out.lastRun = st.lastRun;
+    return out;
+  }
   async function tickDueSchedules(run) {
     const now = Date.now();
     const due = db.listDueSchedules(now).filter((s) => s.profile === run.identity.profile);
@@ -23771,6 +27485,14 @@ Fix the issues in the worktree and re-run tests.`,
   }
   return {
     getSnapshot,
+    getState,
+    computeStateEtag,
+    listAgentsView,
+    getSystemConfigView,
+    getHostCapabilities,
+    getRetentionStatus,
+    runRetentionIfDue: disposedSafe("\u4FDD\u7559\u6E05\u7406", runRetentionIfDue),
+    setStartupCheck,
     getModelCatalog,
     readHostMemory,
     getGithubAuthStatus,
@@ -23781,9 +27503,13 @@ Fix the issues in the worktree and re-run tests.`,
     uploadChatFile,
     completeOnboarding,
     syncSessionIsolation,
+    // #133: the host `tool.before` hook (registered in index.mjs).
+    chiefToolBefore,
     // #64: exposed so tests can lock the dead-handle behaviour of the probe and the launch directly.
     probeSessionWorking,
     launchSessionRun,
+    recordRpcAbort,
+    listRecentAborts,
     syncTopicSession,
     getTopicContext,
     beginTopicCompress,
@@ -23813,6 +27539,8 @@ Fix the issues in the worktree and re-run tests.`,
     deleteTodo,
     getTodoDiffs,
     getTodoDetail,
+    listArchivedTodos,
+    listTopicMessages,
     searchWorkspace,
     saveAgent,
     clearAgentCooldowns,
@@ -23832,6 +27560,7 @@ Fix the issues in the worktree and re-run tests.`,
     promoteTopicQueueItem,
     stopTopicRun,
     syncChiefTranscript,
+    saveLocalChiefReply,
     createTodo,
     // #97: topic / project ownership.
     repairTodoTopic,
@@ -23869,6 +27598,13 @@ Fix the issues in the worktree and re-run tests.`,
     refreshTodoDiff,
     // #68: the background entries of an old instance end with one "已废弃" log line once it is disposed.
     handleHostEvent: disposedSafe("\u4E8B\u4EF6\u7ED3\u7B97", handleHostEvent),
+    // P0-1: production entry of host events and the `run-end` scheduler action (index.mjs).
+    handleHostEventDeferred: disposedSafe("\u4E8B\u4EF6\u7ED3\u7B97", handleHostEventDeferred),
+    processRunEnds: disposedSafe("\u8FD0\u884C\u6536\u5C3E", processRunEnds),
+    acceptRunEnd,
+    processRunEnd,
+    runEndQueueSize: () => runEnds.size,
+    gateInFlightFor,
     reconcileActiveRuns: disposedSafe("\u5B9A\u65F6\u5BF9\u8D26", reconcileActiveRuns),
     settlePendingTopics: disposedSafe("\u8BDD\u9898\u6536\u5C3E", settlePendingTopics),
     dispose
@@ -23937,7 +27673,7 @@ function todoDetailToolResult(db, identity, todo) {
   const projectName = project?.name || "";
   const titles = /* @__PURE__ */ new Map();
   const topicOf = (id) => {
-    if (!titles.has(id)) titles.set(id, id ? db.getTopic(userId, profile, id) : null);
+    if (!titles.has(id)) titles.set(id, id ? typeof db.getTopicMeta === "function" ? db.getTopicMeta(userId, profile, id) : db.getTopic(userId, profile, id) : null);
     return titles.get(id);
   };
   const manager = topicOf(todo.topicId || "");
@@ -24092,12 +27828,12 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
     readOnly: true,
     inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
-      const snap = await orchestrator.getSnapshot(run);
-      const lines = snap.agents.map((a) => {
+      const { agents, liveEngines } = orchestrator.listAgentsView(run);
+      const lines = agents.map((a) => {
         const fbCount = Math.max(0, (a.modelConfigs?.length || 1) - 1);
         return `${a.id} | ${a.name} | \u804C\u8D23=${a.roleLabel || a.role}(${a.role}) | engine=${a.engine}/${a.mode} | model=${a.provider ? `${a.provider}/` : ""}${a.model || "default"} | effort=${a.reasoningEffort || "default"} | fallbacks=${fbCount}(auto=${a.autoFallback}) | sandbox=${a.sandboxMode}`;
       });
-      return { ok: true, content: lines.join("\n"), data: { agents: snap.agents, liveEngines: snap.runtime.liveEngines } };
+      return { ok: true, content: lines.join("\n"), data: { agents, liveEngines } };
     }
   });
   reg({
@@ -24122,14 +27858,17 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
       if (scope.error) return { ok: false, content: scope.error, error: scope.code || "TOPIC_PROJECT_MISMATCH", ...scope.topicScopeReason ? { data: { topicScopeReason: scope.topicScopeReason } } : {} };
       const scopeNote = scope.chief && scope.topicScopeReason ? `
 \uFF08${scope.topicScopeReason.message}\uFF09` : "";
-      const rows = db.listTodos(run.identity.userId, run.identity.profile, {
+      const rows = db.listTodosLight(run.identity.userId, run.identity.profile, {
         projectId: scope.filter.projectId || void 0,
         topicId: scope.filter.topicId || void 0,
         phase: scope.filter.phase || void 0
       });
       const titles = /* @__PURE__ */ new Map();
       const topicTitle = (id) => {
-        if (!titles.has(id)) titles.set(id, db.getTopic(run.identity.userId, run.identity.profile, id)?.title || "");
+        if (!titles.has(id)) {
+          const meta = typeof db.getTopicMeta === "function" ? db.getTopicMeta(run.identity.userId, run.identity.profile, id) : db.getTopic(run.identity.userId, run.identity.profile, id);
+          titles.set(id, meta?.title || "");
+        }
         return titles.get(id);
       };
       const managedBy = (t2) => {
@@ -24650,26 +28389,26 @@ ${d2.hunk}`)
     readOnly: true,
     inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
-      const snap = await orchestrator.getSnapshot(run);
-      const chief = snap.agents.find((a) => a.id === snap.settings.chiefAgentId) || snap.agents[0];
+      const cfg = orchestrator.getSystemConfigView(run);
+      const chief = cfg.agents.find((a) => a.id === cfg.settings.chiefAgentId) || cfg.agents[0];
       const lines = [
         `Chief: ${chief?.name || "none"} (${chief?.id || ""}) \xB7 engine=${chief?.engine || ""} \xB7 model=${chief?.model || "default"} \xB7 effort=${chief?.reasoningEffort || "default"} \xB7 fallbacks=${Math.max(0, (chief?.modelConfigs?.length || 1) - 1)}`,
-        `Concurrency: ${snap.concurrency.active}/${snap.concurrency.limit}`,
-        `Charter: ${snap.settings.charter ? `${snap.settings.charter.length} chars` : "empty"}`,
-        `Authority: ${JSON.stringify(snap.settings.chiefAuthority)}`,
-        `Agents (${snap.agents.length}): ${snap.agents.map((a) => `${a.name}[${a.id}:${a.engine}/${a.model || "default"}/${a.reasoningEffort || "default"}+${Math.max(0, (a.modelConfigs?.length || 1) - 1)}fb]`).join(", ")}`,
-        `Projects (${snap.projects.length}): ${snap.projects.map((p2) => `${p2.name}[${p2.id}${p2.githubRepo ? `:${p2.githubRepo}` : ""}]`).join(", ") || "none"}`,
-        `Memories (${snap.memories.length}, enabled=${snap.counts.memories})`
+        `Concurrency: ${cfg.concurrency.active}/${cfg.concurrency.limit}`,
+        `Charter: ${cfg.settings.charter ? `${cfg.settings.charter.length} chars` : "empty"}`,
+        `Authority: ${JSON.stringify(cfg.settings.chiefAuthority)}`,
+        `Agents (${cfg.agents.length}): ${cfg.agents.map((a) => `${a.name}[${a.id}:${a.engine}/${a.model || "default"}/${a.reasoningEffort || "default"}+${Math.max(0, (a.modelConfigs?.length || 1) - 1)}fb]`).join(", ")}`,
+        `Projects (${cfg.projects.length}): ${cfg.projects.map((p2) => `${p2.name}[${p2.id}${p2.githubRepo ? `:${p2.githubRepo}` : ""}]`).join(", ") || "none"}`,
+        `Memories (${cfg.memories.length}, enabled=${cfg.enabledMemoriesCount})`
       ];
       return {
         ok: true,
         content: lines.join("\n"),
         data: {
-          settings: snap.settings,
-          agents: snap.agents,
-          projects: snap.projects,
-          memories: snap.memories,
-          liveEngines: snap.runtime.liveEngines
+          settings: cfg.settings,
+          agents: cfg.agents,
+          projects: cfg.projects,
+          memories: cfg.memories,
+          liveEngines: cfg.liveEngines
         }
       };
     }
@@ -24990,7 +28729,7 @@ ${d2.hunk}`)
     },
     async execute(input, run) {
       const schedules = db.listSchedules(run.identity.userId, run.identity.profile, input?.project_id || "");
-      const todos = db.listTodos(run.identity.userId, run.identity.profile);
+      const todos = db.listTodosLight(run.identity.userId, run.identity.profile);
       const todoById = new Map(todos.map((t2) => [t2.id, t2]));
       const lines = schedules.map((s) => {
         const td = todoById.get(s.todoId);
@@ -25256,7 +28995,7 @@ function startMcpSelfHeal({ request, log, schedule = defaultSchedule, now = Date
 }
 
 // src/server/local-file.mjs
-import { openSync, readSync, closeSync, realpathSync as realpathSync2, statSync as statSync3 } from "node:fs";
+import { openSync, readSync, closeSync, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
 import { basename as basename3, extname as extname2, isAbsolute as isAbsolute2, relative, resolve as resolve4, sep } from "node:path";
 import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
 var LOCAL_FILE_CHUNK_BYTES = 1e6;
@@ -25508,7 +29247,7 @@ function readLocalFile({ path: path2, offset = 0, length = LOCAL_FILE_CHUNK_BYTE
   }
   const denied = checkLocalPathAllowed(real, allowRoots, { identity, userRoots });
   if (denied) throw new Error(denied);
-  const st = statSync3(real);
+  const st = statSync4(real);
   if (st.isDirectory()) throw new Error("\u8FD9\u662F\u4E00\u4E2A\u76EE\u5F55\uFF0C\u4E0D\u662F\u6587\u4EF6");
   if (!st.isFile()) throw new Error("\u4E0D\u662F\u666E\u901A\u6587\u4EF6");
   const mime = mimeForPath(real) || "application/octet-stream";
@@ -25550,70 +29289,105 @@ function readLocalFile({ path: path2, offset = 0, length = LOCAL_FILE_CHUNK_BYTE
 }
 
 // src/server/rpc-handlers.mjs
+function withAbortRecord(orchestrator, name, handler) {
+  return async (input, run) => {
+    const startedAt = Date.now();
+    try {
+      return await handler(input, run);
+    } catch (err) {
+      try {
+        orchestrator?.recordRpcAbort?.(run, name, input, err, Date.now() - startedAt);
+      } catch {
+      }
+      throw err;
+    }
+  };
+}
 function registerAllRpcs(ctx, contract2, orchestrator) {
+  const registerRpc2 = (c3, k2, name, handler) => registerRpc(c3, k2, name, withAbortRecord(orchestrator, name, handler));
   return [
-    registerRpc(ctx, contract2, "get-state", async (_input, run) => orchestrator.getSnapshot(run)),
-    registerRpc(ctx, contract2, "get-model-catalog", async (input, run) => orchestrator.getModelCatalog(run, input || {})),
-    registerRpc(ctx, contract2, "get-host-memory", async (_input, run) => orchestrator.readHostMemory(run)),
-    registerRpc(ctx, contract2, "github-auth-status", async (input, run) => orchestrator.getGithubAuthStatus(run, input || {})),
-    registerRpc(ctx, contract2, "github-auth-start-device", async (_input, run) => orchestrator.startGithubDeviceAuth(run)),
-    registerRpc(ctx, contract2, "github-auth-save-token", async (input, run) => orchestrator.saveGithubToken(run, input)),
-    registerRpc(ctx, contract2, "github-auth-logout", async (input, run) => orchestrator.logoutGithub(run, input || {})),
-    registerRpc(ctx, contract2, "list-github-repos", async (input, run) => orchestrator.listGithubRepos(run, input || {})),
-    registerRpc(ctx, contract2, "upload-chat-file", async (input, run) => orchestrator.uploadChatFile(run, input)),
-    registerRpc(ctx, contract2, "complete-onboarding", async (input, run) => orchestrator.completeOnboarding(run, input || {})),
-    registerRpc(ctx, contract2, "sync-topic-session", async (input, run) => orchestrator.syncTopicSession(run, input || {})),
-    registerRpc(ctx, contract2, "get-topic-context", async (input, run) => orchestrator.getTopicContext(run, input)),
-    registerRpc(ctx, contract2, "begin-topic-compress", async (input, run) => orchestrator.beginTopicCompress(run, input)),
-    registerRpc(ctx, contract2, "record-topic-command", async (input, run) => orchestrator.recordTopicCommand(run, input)),
-    registerRpc(ctx, contract2, "sync-session-isolation", async (_input, run) => orchestrator.syncSessionIsolation(run)),
-    registerRpc(ctx, contract2, "inspect-repo", async (input) => orchestrator.inspectRepo(input.repoPath)),
-    registerRpc(ctx, contract2, "project-branches", async (input, run) => orchestrator.browseProjectBranches(run, input)),
-    registerRpc(ctx, contract2, "project-tree", async (input, run) => orchestrator.browseProjectTree(run, input)),
-    registerRpc(ctx, contract2, "project-file", async (input, run) => orchestrator.browseProjectFile(run, input)),
-    registerRpc(ctx, contract2, "project-commits", async (input, run) => orchestrator.browseProjectCommits(run, input)),
-    registerRpc(ctx, contract2, "project-commit-diff", async (input, run) => orchestrator.browseProjectCommitDiff(run, input)),
-    registerRpc(ctx, contract2, "save-quota-provider", async (input, run) => (await orchestrator.saveQuotaProvider(run, input)).state),
-    registerRpc(ctx, contract2, "delete-quota-provider", async (input, run) => orchestrator.deleteQuotaProvider(run, input)),
-    registerRpc(ctx, contract2, "refresh-quota-provider", async (input, run) => (await orchestrator.refreshQuotaProvider(run, input)).state),
-    registerRpc(ctx, contract2, "refresh-all-quotas", async (input, run) => orchestrator.refreshAllQuotas(run, input || {})),
-    registerRpc(ctx, contract2, "get-token-usage", async (input, run) => orchestrator.getTokenUsage(run, input || {})),
-    registerRpc(ctx, contract2, "get-session-trace", async (input, run) => orchestrator.getSessionTrace(run, input || {})),
-    registerRpc(ctx, contract2, "save-schedule", async (input, run) => (await orchestrator.saveSchedule(run, input, "user")).state),
-    registerRpc(ctx, contract2, "delete-schedule", async (input, run) => orchestrator.deleteSchedule(run, input)),
-    registerRpc(ctx, contract2, "trigger-schedule", async (input, run) => orchestrator.triggerScheduleNow(run, input)),
-    registerRpc(ctx, contract2, "add-project", async (input, run) => (await orchestrator.addProject(run, input)).state),
-    registerRpc(ctx, contract2, "import-github-project", async (input, run) => (await orchestrator.importGithubProject(run, input)).state),
-    registerRpc(ctx, contract2, "update-project", async (input, run) => (await orchestrator.updateProject(run, input)).state),
-    registerRpc(ctx, contract2, "delete-project", async (input, run) => orchestrator.deleteProject(run, input.id)),
-    registerRpc(ctx, contract2, "save-agent", async (input, run) => (await orchestrator.saveAgent(run, input)).state),
-    registerRpc(ctx, contract2, "clear-agent-cooldowns", async (input, run) => orchestrator.clearAgentCooldowns(run, input.id)),
-    registerRpc(ctx, contract2, "delete-agent", async (input, run) => orchestrator.removeAgent(run, input.id)),
-    registerRpc(ctx, contract2, "save-settings", async (input, run) => orchestrator.saveSettings(run, input)),
-    registerRpc(ctx, contract2, "quick-configure-chief", async (input, run) => orchestrator.quickConfigureChief(run, input)),
-    registerRpc(ctx, contract2, "save-memory", async (input, run) => (await orchestrator.saveMemory(run, input)).state),
-    registerRpc(ctx, contract2, "delete-memory", async (input, run) => orchestrator.removeMemory(run, input.id)),
-    registerRpc(ctx, contract2, "create-topic", async (input, run) => (await orchestrator.createTopic(run, input || {})).state),
-    registerRpc(ctx, contract2, "update-topic", async (input, run) => orchestrator.updateTopicMeta(run, input)),
-    registerRpc(ctx, contract2, "clear-topic-waiting", async (input, run) => orchestrator.markBriefWaitingDone(run, input)),
-    registerRpc(ctx, contract2, "set-topic-autopilot", async (input, run) => orchestrator.setTopicAutopilot(run, input)),
-    registerRpc(ctx, contract2, "delete-topic", async (input, run) => orchestrator.deleteTopic(run, input.id)),
-    registerRpc(ctx, contract2, "read-local-file", async (input, run) => readLocalFile(input, { identity: run?.identity })),
-    registerRpc(ctx, contract2, "get-todo-diffs", async (input, run) => orchestrator.getTodoDiffs(run, input)),
-    registerRpc(ctx, contract2, "search-workspace", async (input, run) => orchestrator.searchWorkspace(run, input || {})),
-    registerRpc(ctx, contract2, "get-todo-detail", async (input, run) => orchestrator.getTodoDetail(run, input)),
-    registerRpc(ctx, contract2, "send-topic-message", async (input, run) => orchestrator.sendTopicMessage(run, input)),
-    registerRpc(ctx, contract2, "cancel-topic-queue-item", async (input, run) => orchestrator.cancelTopicQueueItem(run, input)),
-    registerRpc(ctx, contract2, "promote-topic-queue-item", async (input, run) => orchestrator.promoteTopicQueueItem(run, input)),
-    registerRpc(ctx, contract2, "stop-topic-run", async (input, run) => orchestrator.stopTopicRun(run, input.topicId)),
-    registerRpc(ctx, contract2, "retry-merge", async (input, run) => {
+    ctx.extensions.rpc.register("get-state", withAbortRecord(orchestrator, "get-state", async (input, run) => {
+      const normalized = input === null || input === void 0 ? {} : input;
+      validateModel(contract2, contract2.rpc["get-state"].input, normalized);
+      const out = await orchestrator.getState(run, normalized);
+      if (out && out.notModified === true) {
+        validateModel(contract2, "getStateNotModifiedOutput", out);
+      } else {
+        validateModel(contract2, "stateSnapshot", out);
+      }
+      return validateModel(contract2, contract2.rpc["get-state"].output, out);
+    })),
+    registerRpc2(ctx, contract2, "get-host-capabilities", async (_input, run) => orchestrator.getHostCapabilities(run)),
+    registerRpc2(ctx, contract2, "get-retention-status", async (_input, run) => orchestrator.getRetentionStatus(run)),
+    registerRpc2(ctx, contract2, "get-model-catalog", async (input, run) => orchestrator.getModelCatalog(run, input || {})),
+    registerRpc2(ctx, contract2, "get-host-memory", async (_input, run) => orchestrator.readHostMemory(run)),
+    registerRpc2(ctx, contract2, "github-auth-status", async (input, run) => orchestrator.getGithubAuthStatus(run, input || {})),
+    registerRpc2(ctx, contract2, "github-auth-start-device", async (_input, run) => orchestrator.startGithubDeviceAuth(run)),
+    registerRpc2(ctx, contract2, "github-auth-save-token", async (input, run) => orchestrator.saveGithubToken(run, input)),
+    registerRpc2(ctx, contract2, "github-auth-logout", async (input, run) => orchestrator.logoutGithub(run, input || {})),
+    registerRpc2(ctx, contract2, "list-github-repos", async (input, run) => orchestrator.listGithubRepos(run, input || {})),
+    registerRpc2(ctx, contract2, "upload-chat-file", async (input, run) => orchestrator.uploadChatFile(run, input)),
+    registerRpc2(ctx, contract2, "complete-onboarding", async (input, run) => orchestrator.completeOnboarding(run, input || {})),
+    registerRpc2(ctx, contract2, "sync-topic-session", async (input, run) => orchestrator.syncTopicSession(run, input || {})),
+    registerRpc2(ctx, contract2, "save-local-chief-reply", async (input, run) => orchestrator.saveLocalChiefReply(run, input)),
+    registerRpc2(ctx, contract2, "get-topic-context", async (input, run) => orchestrator.getTopicContext(run, input)),
+    registerRpc2(ctx, contract2, "begin-topic-compress", async (input, run) => orchestrator.beginTopicCompress(run, input)),
+    registerRpc2(ctx, contract2, "record-topic-command", async (input, run) => orchestrator.recordTopicCommand(run, input)),
+    registerRpc2(ctx, contract2, "sync-session-isolation", async (_input, run) => orchestrator.syncSessionIsolation(run)),
+    registerRpc2(ctx, contract2, "inspect-repo", async (input) => orchestrator.inspectRepo(input.repoPath)),
+    registerRpc2(ctx, contract2, "project-branches", async (input, run) => orchestrator.browseProjectBranches(run, input)),
+    registerRpc2(ctx, contract2, "project-tree", async (input, run) => orchestrator.browseProjectTree(run, input)),
+    registerRpc2(ctx, contract2, "project-file", async (input, run) => orchestrator.browseProjectFile(run, input)),
+    registerRpc2(ctx, contract2, "project-commits", async (input, run) => orchestrator.browseProjectCommits(run, input)),
+    registerRpc2(ctx, contract2, "project-commit-diff", async (input, run) => orchestrator.browseProjectCommitDiff(run, input)),
+    registerRpc2(ctx, contract2, "save-quota-provider", async (input, run) => (await orchestrator.saveQuotaProvider(run, input)).state),
+    registerRpc2(ctx, contract2, "delete-quota-provider", async (input, run) => orchestrator.deleteQuotaProvider(run, input)),
+    registerRpc2(ctx, contract2, "refresh-quota-provider", async (input, run) => (await orchestrator.refreshQuotaProvider(run, input)).state),
+    registerRpc2(ctx, contract2, "refresh-all-quotas", async (input, run) => orchestrator.refreshAllQuotas(run, input || {})),
+    registerRpc2(ctx, contract2, "get-token-usage", async (input, run) => orchestrator.getTokenUsage(run, input || {})),
+    registerRpc2(ctx, contract2, "get-session-trace", async (input, run) => orchestrator.getSessionTrace(run, input || {})),
+    registerRpc2(ctx, contract2, "save-schedule", async (input, run) => (await orchestrator.saveSchedule(run, input, "user")).state),
+    registerRpc2(ctx, contract2, "delete-schedule", async (input, run) => orchestrator.deleteSchedule(run, input)),
+    registerRpc2(ctx, contract2, "trigger-schedule", async (input, run) => orchestrator.triggerScheduleNow(run, input)),
+    registerRpc2(ctx, contract2, "add-project", async (input, run) => (await orchestrator.addProject(run, input)).state),
+    registerRpc2(ctx, contract2, "import-github-project", async (input, run) => (await orchestrator.importGithubProject(run, input)).state),
+    registerRpc2(ctx, contract2, "update-project", async (input, run) => (await orchestrator.updateProject(run, input)).state),
+    registerRpc2(ctx, contract2, "delete-project", async (input, run) => orchestrator.deleteProject(run, input.id)),
+    registerRpc2(ctx, contract2, "save-agent", async (input, run) => (await orchestrator.saveAgent(run, input)).state),
+    registerRpc2(ctx, contract2, "clear-agent-cooldowns", async (input, run) => orchestrator.clearAgentCooldowns(run, input.id)),
+    registerRpc2(ctx, contract2, "delete-agent", async (input, run) => orchestrator.removeAgent(run, input.id)),
+    registerRpc2(ctx, contract2, "save-settings", async (input, run) => orchestrator.saveSettings(run, input)),
+    registerRpc2(ctx, contract2, "quick-configure-chief", async (input, run) => orchestrator.quickConfigureChief(run, input)),
+    registerRpc2(ctx, contract2, "save-memory", async (input, run) => (await orchestrator.saveMemory(run, input)).state),
+    registerRpc2(ctx, contract2, "delete-memory", async (input, run) => orchestrator.removeMemory(run, input.id)),
+    registerRpc2(ctx, contract2, "create-topic", async (input, run) => (await orchestrator.createTopic(run, input || {})).state),
+    registerRpc2(ctx, contract2, "update-topic", async (input, run) => orchestrator.updateTopicMeta(run, input)),
+    registerRpc2(ctx, contract2, "clear-topic-waiting", async (input, run) => orchestrator.markBriefWaitingDone(run, input)),
+    registerRpc2(ctx, contract2, "set-topic-autopilot", async (input, run) => orchestrator.setTopicAutopilot(run, input)),
+    registerRpc2(ctx, contract2, "delete-topic", async (input, run) => orchestrator.deleteTopic(run, input.id)),
+    registerRpc2(ctx, contract2, "read-local-file", async (input, run) => readLocalFile(input, { identity: run?.identity })),
+    registerRpc2(ctx, contract2, "get-todo-diffs", async (input, run) => orchestrator.getTodoDiffs(run, input)),
+    registerRpc2(ctx, contract2, "search-workspace", async (input, run) => orchestrator.searchWorkspace(run, input || {})),
+    registerRpc2(ctx, contract2, "get-todo-detail", async (input, run) => orchestrator.getTodoDetail(run, input)),
+    ctx.extensions.rpc.register("list-archived-todos", withAbortRecord(orchestrator, "list-archived-todos", async (input, run) => {
+      const normalized = input === null || input === void 0 ? {} : input;
+      validateModel(contract2, contract2.rpc["list-archived-todos"].input, normalized);
+      const out = await orchestrator.listArchivedTodos(run, normalized);
+      return validateModel(contract2, contract2.rpc["list-archived-todos"].output, out);
+    })),
+    registerRpc2(ctx, contract2, "list-topic-messages", async (input, run) => orchestrator.listTopicMessages(run, input)),
+    registerRpc2(ctx, contract2, "send-topic-message", async (input, run) => orchestrator.sendTopicMessage(run, input)),
+    registerRpc2(ctx, contract2, "cancel-topic-queue-item", async (input, run) => orchestrator.cancelTopicQueueItem(run, input)),
+    registerRpc2(ctx, contract2, "promote-topic-queue-item", async (input, run) => orchestrator.promoteTopicQueueItem(run, input)),
+    registerRpc2(ctx, contract2, "stop-topic-run", async (input, run) => orchestrator.stopTopicRun(run, input.topicId)),
+    registerRpc2(ctx, contract2, "retry-merge", async (input, run) => {
       await orchestrator.retryMerge(run, { todoId: input.todoId });
       return orchestrator.getSnapshot(run);
     }),
-    registerRpc(ctx, contract2, "repair-todo-topic", async (input, run) => (await orchestrator.repairTodoTopic(run, { todoId: input.todoId })).state),
-    registerRpc(ctx, contract2, "repair-topic-todos", (input, run) => orchestrator.repairTopicTodos(run, { topicId: input.topicId, dryRun: Boolean(input.dryRun) })),
-    registerRpc(ctx, contract2, "create-todo", async (input, run) => (await orchestrator.createTodo(run, input)).state),
-    registerRpc(ctx, contract2, "todo-action", async (input, run) => {
+    registerRpc2(ctx, contract2, "repair-todo-topic", async (input, run) => (await orchestrator.repairTodoTopic(run, { todoId: input.todoId })).state),
+    registerRpc2(ctx, contract2, "repair-topic-todos", (input, run) => orchestrator.repairTopicTodos(run, { topicId: input.topicId, dryRun: Boolean(input.dryRun) })),
+    registerRpc2(ctx, contract2, "create-todo", async (input, run) => (await orchestrator.createTodo(run, input)).state),
+    registerRpc2(ctx, contract2, "todo-action", async (input, run) => {
       switch (input.action) {
         case "start_build":
           await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, withPlan: Boolean(input.withPlan) });
@@ -25675,7 +29449,7 @@ function loadContract() {
     new URL("../../contracts/plugin.json", import.meta.url)
   ];
   for (const url of candidates) {
-    if (existsSync7(url)) {
+    if (existsSync9(url)) {
       return assertContracts(JSON.parse(readFileSync6(url, "utf8")));
     }
   }
@@ -25683,7 +29457,7 @@ function loadContract() {
 }
 var contract = loadContract();
 function apply(ctx) {
-  const dataDir = ctx.paths?.dataDir || join7(tmpdir3(), "ekko-todo-data");
+  const dataDir = ctx.paths?.dataDir || join8(tmpdir3(), "ekko-todo-data");
   const db = createDatabase(dataDir, {
     maxConcurrentBuilds: ctx.config?.maxConcurrentBuilds,
     // 0.9.70 (#85): seeds of the stall watchdog settings (a user changes them in the settings panel).
@@ -25697,11 +29471,13 @@ function apply(ctx) {
     db,
     dataDir,
     config: ctx.config || {},
-    log: ctx.log
+    log: ctx.log,
+    pluginVersion: String(ctx.plugin?.version || "")
   });
   const disposers = [];
   disposers.push(...registerAllRpcs(ctx, contract, orchestrator));
-  disposers.push(...registerMcpTools(ctx, { db, orchestrator }));
+  const toolDisposers = registerMcpTools(ctx, { db, orchestrator });
+  disposers.push(...toolDisposers);
   try {
     if (typeof ctx.host?.request === "function") {
       disposers.push(startMcpSelfHeal({ request: (path2, options) => ctx.host.request(path2, options), log: ctx.log }));
@@ -25709,11 +29485,24 @@ function apply(ctx) {
   } catch (err) {
     ctx.log?.warn?.("[mcp-selfheal] not started", { error: err?.message });
   }
+  let hookError = "";
+  const disposersBeforeHook = disposers.length;
+  try {
+    if (typeof ctx.extensions?.hooks?.register === "function") {
+      disposers.push(ctx.extensions.hooks.register("tool.before", (value, run) => orchestrator.chiefToolBefore(value, run)));
+    }
+  } catch (err) {
+    hookError = String(err?.message || err || "");
+    ctx.log?.warn?.(`[chief-memory] tool.before hook not registered: ${hookError}`);
+  }
+  const hookRegistered = disposers.length > disposersBeforeHook;
+  const deferRunEnd = ctx.config?.deferRunEnd !== false && typeof ctx.scheduler?.every === "function" && typeof ctx.extensions?.actions?.register === "function";
   if (ctx.events?.on) {
     disposers.push(
       ctx.events.on("chat.*", async (event, run) => {
         try {
-          await orchestrator.handleHostEvent(event, run);
+          if (deferRunEnd) await orchestrator.handleHostEventDeferred(event, run);
+          else await orchestrator.handleHostEvent(event, run);
         } catch (err) {
           ctx.log?.warn?.("Event reconciliation error", { type: event?.type, error: err?.message });
         }
@@ -25741,12 +29530,41 @@ function apply(ctx) {
         }
       })
     );
+    disposers.push(
+      ctx.extensions.actions.register({
+        name: "run-end",
+        description: "Settle the Chief turns and worker runs whose end the host reported (transcript, test gate, review, next turn).",
+        inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+        async execute(_input, run) {
+          return orchestrator.processRunEnds(run);
+        }
+      })
+    );
+    disposers.push(
+      ctx.extensions.actions.register({
+        name: "retention",
+        description: "Daily low-peak retention: wake_log TTL, finished-card watches, old system receipts, cold topic messages, trimmed diffs of old finished cards, incremental vacuum.",
+        inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+        async execute(_input, run) {
+          return orchestrator.runRetentionIfDue(run);
+        }
+      })
+    );
     if (ctx.scheduler?.every) {
+      disposers.push(ctx.scheduler.every("retention-loop", 9e5, "retention", {}));
       const intervalMs = Math.max(2e3, Math.min(6e4, Number(ctx.config?.reconcileIntervalMs) || 6e3));
       disposers.push(ctx.scheduler.every("reconcile-loop", intervalMs, "reconcile", {}));
       disposers.push(ctx.scheduler.every("settle-loop", 2e3, "settle", {}));
+      disposers.push(ctx.scheduler.every("run-end-loop", 2e3, "run-end", {}));
     }
   }
+  const startupCheck = runHostStartupCheck(ctx, {
+    hookRegistered,
+    hookError,
+    mcpToolCount: toolDisposers.length,
+    deferRunEnd
+  });
+  orchestrator.setStartupCheck?.(startupCheck);
   const cleanup = () => {
     for (const dispose of disposers) {
       try {

@@ -191,7 +191,8 @@ test('C: tool classification — board tools are orchestration, code work is for
   for (const n of ['delegate_task', 'mcp__magpie__delegate_task', 'Task']) assert.equal(classifyChiefTool(n), 'delegate', n)
   for (const n of ['read_file', 'search_files', 'web_search']) assert.equal(classifyChiefTool(n), 'read', n)
   assert.equal(classifyChiefTool('tool_describe'), 'meta')
-  assert.deepEqual(classifyChiefToolCall('tool_call', JSON.stringify({ calls: [{ name: 'mcp__magpie__terminal' }] })), { category: 'execute', tool: 'terminal' })
+  assert.deepEqual(classifyChiefToolCall('tool_call', JSON.stringify({ calls: [{ name: 'mcp__magpie__terminal', arguments: { command: 'rm -rf build' } }] })), { category: 'execute', tool: 'terminal' })
+  assert.deepEqual(classifyChiefToolCall('tool_call', JSON.stringify({ calls: [{ name: 'mcp__magpie__terminal', arguments: { command: 'rg -n foo src' } }] })), { category: 'read', tool: 'terminal' })
   assert.deepEqual(classifyChiefToolCall('tool_call', JSON.stringify({ calls: [{ name: 'mcp__ekko_todo__ekko_todo__create_utodo' }] })), { category: 'dispatch', tool: 'create_utodo' })
 })
 
@@ -200,7 +201,8 @@ test('C: reads are never budgeted (0.9.63); a forbidden category is reported onc
   for (let i = 0; i < 200; i += 1) assert.equal(observeChiefTool(t, i % 2 ? 'read_file' : 'search_files'), null)
   assert.deepEqual(observeChiefTool(t, 'patch'), { kind: 'forbidden', tool: 'patch', category: 'write' })
   assert.equal(observeChiefTool(t, 'write_file'), null, 'same category already reported this turn')
-  assert.deepEqual(observeChiefTool(t, 'terminal'), { kind: 'forbidden', tool: 'terminal', category: 'execute' })
+  assert.equal(observeChiefTool(t, 'terminal', { rawArgs: JSON.stringify({ command: 'rg -n foo src' }) }), null, '#138 read-only command is allowed')
+  assert.deepEqual(observeChiefTool(t, 'terminal', { rawArgs: JSON.stringify({ command: 'rm -rf build' }) }), { kind: 'forbidden', tool: 'terminal', category: 'execute' })
 })
 
 test('C: reasoning effort cap', () => {
@@ -252,13 +254,16 @@ async function chiefSetup({ strict = true } = {}) {
   return { db, orch, fake, run, topic, tool, topicNow, guardNotices, settle, cleanup: () => { try { db.close() } catch {} ; rmSync(root, { recursive: true, force: true }) } }
 }
 
-test('C: a Chief terminal/write call is reported to the user; the turn is not stopped and nothing is queued (0.9.63)', async () => {
+test('C: a Chief mutating terminal/write call is reported to the user; read-only terminal is not; turn is not stopped (0.9.63/#138)', async () => {
   const ctx = await chiefSetup()
   try {
     const { fake, tool, topicNow, guardNotices, settle } = ctx
     await tool('mcp__ekko_todo__ekko_todo__list_utodos')
     for (let i = 0; i < 30; i += 1) await tool('read_file')
-    await tool('terminal')
+    await tool('terminal', { command: 'rg -n foo src' })
+    await settle()
+    assert.equal(guardNotices().length, 0, '#138 read-only terminal produces no notice')
+    await tool('terminal', { command: 'rm -rf build' })
     await settle()
     assert.deepEqual(fake.stopped, [], 'never stopped')
     assert.equal(guardNotices().length, 1)
@@ -266,7 +271,7 @@ test('C: a Chief terminal/write call is reported to the user; the turn is not st
     assert.match(guardNotices()[0].text, /本轮没有中止/)
     assert.equal(fake.runs.length, 0, 'no correction turn is queued or launched')
     assert.equal(topicNow().isRunning, true, 'the topic is still running')
-    await tool('execute_code')
+    await tool('execute_code', { code: 'open("a.txt", "w").write("x")' })
     assert.equal(guardNotices().length, 1, 'one notice per category per turn')
     await tool('write_file')
     assert.equal(guardNotices().length, 2)
@@ -278,11 +283,11 @@ test('C: a new turn reports the same category again', async () => {
   const ctx = await chiefSetup()
   try {
     const { orch, run, tool, guardNotices, settle, fake } = ctx
-    await tool('terminal')
+    await tool('terminal', { command: 'rm -rf build' })
     await orch.handleHostEvent({ type: 'chat.run.completed', subject: { session_id: 'sess-chief' } }, run)
     await settle()
     await orch.handleHostEvent({ type: 'chat.run.started', subject: { session_id: 'sess-chief' } }, run)
-    await tool('terminal')
+    await tool('terminal', { command: 'git commit -am x' })
     await settle()
     assert.equal(guardNotices().length, 2)
     assert.deepEqual(fake.stopped, [])
@@ -329,8 +334,9 @@ test('C: the Chief run is launched with the effort cap (default medium) and the 
 test('C: the prompt states the dispatcher contract and the runtime enforcement', () => {
   const text = buildChiefInstructions({ settings: { chiefStrictOrchestration: true }, agents: [], projects: [], activeTodos: [], memories: [], chiefAgent: {}, topic: {} })
   assert.match(text, /YOU ARE A DISPATCHER, NOT A WORKER/)
-  assert.match(text, /Every such call is shown to the user/)
-  assert.match(text, /has no limit/)
+  assert.match(text, /改动执行会被提醒/)
+  assert.match(text, /读的自由/)
+  assert.doesNotMatch(text, /not even for a read-only command|every violation is reported|Every such call is shown to the user/)
   assert.doesNotMatch(text, /stops your turn|cuts a turn/)
   assert.match(text, /as soon as you can state the user's goal and how to verify it is done/)
   assert.match(text, /Keep reasoning short/)

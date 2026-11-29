@@ -105,9 +105,9 @@ async function setup() {
     watches: scalar('SELECT COUNT(*) AS n FROM todo_watches'),
     topics: scalar('SELECT COUNT(*) AS n FROM topics'),
     messages: scalar('SELECT COUNT(*) AS n FROM topic_messages'),
-    wakes: scalar('SELECT COUNT(*) AS n FROM wake_log'),
+    wakes: scalar('SELECT (SELECT COUNT(*) FROM wake_log) + (SELECT COUNT(*) FROM topic_adopt_keys) AS n') /* C3 (#157): topic-adopt rows live in topic_adopt_keys */,
   })
-  const adoptRows = topicId => scalar('SELECT COUNT(*) AS n FROM wake_log WHERE wake_key = ?', `topic-adopt:${topicId}`)
+  const adoptRows = topicId => scalar('SELECT COUNT(*) AS n FROM topic_adopt_keys WHERE wake_key = ?', `topic-adopt:${topicId}`) /* C3 (#157) */
   const topicOf = id => db.getTopic(1, 'default', id)
   const hostEvent = (type, sessionId, data = {}) => orch.handleHostEvent({ type, data: { session_id: sessionId, ...data } }, run)
   const systemTexts = topicId => topicOf(topicId).messages.filter(m => m.kind === 'system').map(m => m.text)
@@ -428,7 +428,8 @@ test('#118 two calls at once: the topic is bound once; the other card takes the 
     // The row is written by someone else between the check and the transaction: the check is repeated by the
     // write itself (INSERT OR IGNORE), nothing is bound and the card takes the usual way.
     const raced = await chiefTopic('sess-raced', { title: '被抢先的话题' })
-    sql('INSERT INTO wake_log (wake_key, todo_id, topic_id, fired_at) VALUES (?, ?, ?, ?)', `topic-adopt:${raced.id}`, '', raced.id, Date.now())
+    // C3 (#157): the sentinel's home is topic_adopt_keys (moved out of wake_log).
+    sql('INSERT INTO topic_adopt_keys (wake_key, topic_id, fired_at) VALUES (?, ?, ?)', `topic-adopt:${raced.id}`, raced.id, Date.now())
     const realHas = db.hasWakeKey
     db.hasWakeKey = key => (key === `topic-adopt:${raced.id}` ? false : realHas(key))
     const res = await call('create_todo', { project_id: alpha.id, title: '检查之后键被写入' }, runFrom('sess-raced'))

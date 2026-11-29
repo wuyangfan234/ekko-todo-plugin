@@ -1,3 +1,5 @@
+import { extractHostList } from './host-compat.mjs'
+
 /**
  * Zero-latency automatic topic title generator.
  * Uses Ekko Studio's `host.models.respond()` asynchronously with clean fallback distillation.
@@ -75,7 +77,7 @@ async function resolveFastTitleModel(run, preferredModel, preferredProvider) {
   }
   try {
     const listed = await run?.host?.models?.list?.()
-    const data = Array.isArray(listed?.data) ? listed.data : []
+    const data = extractHostList(listed, ['data', 'models', 'items'])
     if (!data.length) return ''
     // Prefer fast / flash / mini / haiku models for instant title generation
     const fast = data.find(m => /flash|mini|haiku|fast/i.test(String(m.id || '')))

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Switch from '@radix-ui/react-switch'
 import * as Collapsible from '@radix-ui/react-collapsible'
 import {
@@ -187,9 +187,19 @@ export function AgentManager({
   const [askConfirm, confirmNode] = useConfirm()
   const [chiefAssistOpen, setChiefAssistOpen] = useState(false)
   const [chiefAssistText, setChiefAssistText] = useState('')
+  const chiefAssistRef = useRef(null)
   const phone = useIsPhone()
   const [openSections, setOpenSections] = useState(() => agentSectionsDefaultOpen({ phone, isNew: false }))
   const toggleSection = id => setOpenSections(prev => ({ ...prev, [id]: !prev[id] }))
+
+  // Phone: when opening chief-create-agent inside the detail view, reset scroll so the input starts in the first viewport.
+  useEffect(() => {
+    if (!chiefAssistOpen || !phone) return
+    const el = chiefAssistRef.current
+    const scroller = el?.closest?.('.ot-agents-scroll')
+    if (scroller) scroller.scrollTop = 0
+    el?.scrollIntoView?.({ block: 'start' })
+  }, [chiefAssistOpen, phone])
 
   // Each Agent opens with the phone defaults again; a new Agent also shows its name fields.
   useEffect(() => {
@@ -428,7 +438,10 @@ export function AgentManager({
   ) : null
 
   return (
-    <div className={`ot-am-wrap ${isPage ? 'ot-am-wrap--page' : ''} ${mobileDetail ? 'is-detail' : 'is-list'}`} data-testid="agent-manager">
+    <div
+      className={`ot-am-wrap ${isPage ? 'ot-am-wrap--page' : ''} ${mobileDetail ? 'is-detail' : 'is-list'}${chiefAssistOpen ? ' is-chief-assist' : ''}`}
+      data-testid="agent-manager"
+    >
       {/* Compact Live Engines Bar */}
       <Collapsible.Root className="ot-engine-strip">
         <Collapsible.Trigger asChild>
@@ -523,7 +536,11 @@ export function AgentManager({
                 type="button"
                 className={`ot-btn ot-btn--sm ${chiefAssistOpen ? '' : 'ot-btn--primary'}`}
                 style={{ width: '100%' }}
-                onClick={() => setChiefAssistOpen(v => !v)}
+                onClick={() => {
+                  const next = !chiefAssistOpen
+                  setChiefAssistOpen(next)
+                  if (next && phone) setMobileDetail(true)
+                }}
                 data-testid="btn-chief-create-agent"
               >
                 <Sparkle size={12} weight={chiefAssistOpen ? 'duotone' : 'fill'} />
@@ -536,29 +553,39 @@ export function AgentManager({
         {/* Right Structured Detail Editor */}
         <div className="ot-am-detail-col">
           {isPage && (
-            <button type="button" className="ot-btn ot-btn--sm ot-am-mobile-back" onClick={() => setMobileDetail(false)} data-testid="btn-agent-mobile-back">
+            <button
+              type="button"
+              className="ot-btn ot-btn--sm ot-am-mobile-back"
+              onClick={() => { setMobileDetail(false); setChiefAssistOpen(false) }}
+              data-testid="btn-agent-mobile-back"
+            >
               <CaretLeft size={13} weight="bold" />
               <span>全部 Agent</span>
             </button>
           )}
           {chiefAssistOpen && onAskChiefCreateAgent && (
-            <div className="ot-chief-assist-box" data-testid="chief-create-agent-box">
+            <div className="ot-chief-assist-box" ref={chiefAssistRef} data-testid="chief-create-agent-box">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--ot-fs-sm)', fontWeight: 600 }}>
                   <Sparkle size={14} weight="duotone" style={{ color: 'var(--ot-auto-fg)' }} />
                   <span>描述需要的 Agent</span>
                 </span>
-                <button type="button" className="ot-btn ot-btn--sm" onClick={() => setChiefAssistOpen(false)}>
+                <button
+                  type="button"
+                  className="ot-btn ot-btn--sm"
+                  onClick={() => setChiefAssistOpen(false)}
+                  data-testid="btn-close-chief-create-agent"
+                >
                   收起
                 </button>
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div className="ot-chief-assist-row" style={{ display: 'flex', gap: 6 }}>
                 <input
                   className="ot-input ot-input--sm"
                   style={{ flex: 1 }}
                   value={chiefAssistText}
                   onChange={e => setChiefAssistText(e.target.value)}
-                  placeholder="例如：小红书选题与排版 Agent（留空由大总管引导）"
+                  placeholder="例如：选题排版助手（留空由总管引导）"
                   data-testid="input-chief-create-agent"
                   onKeyDown={e => { if (!isImeComposingEvent(e) && e.key === 'Enter') submitAskChiefCreate() }}
                 />

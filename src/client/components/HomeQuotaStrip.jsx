@@ -15,7 +15,7 @@ function summarizeProvider(p) {
   const shortName = SHORT_NAMES[p.providerType] || SHORT_NAMES[p.id] || p.name
   const snap = p.lastSnapshot && Object.keys(p.lastSnapshot).length > 0 ? p.lastSnapshot : null
   if (!snap) {
-    return { shortName, metric: '待检测', pct: null, tone: 'muted', tooltip: `${p.name} · 点击查看详情` }
+    return { shortName, metric: '待检测', pct: null, tone: 'muted', tooltip: `${p.name} · 查看详情` }
   }
   if (snap.status === 'ok') {
     const wins = Array.isArray(snap.windows) ? snap.windows : []
@@ -53,7 +53,7 @@ function summarizeProvider(p) {
   if (snap.status === 'error') {
     return { shortName, metric: '异常', pct: null, tone: 'danger', tooltip: `${p.name} · ${snap.error || '检测失败'}` }
   }
-  return { shortName, metric: '待配置', pct: null, tone: 'muted', tooltip: `${p.name} · ${snap.error || '点击配置'}` }
+  return { shortName, metric: '待配置', pct: null, tone: 'muted', tooltip: `${p.name} · ${snap.error || '去配置'}` }
 }
 
 export const HomeQuotaStrip = memo(function HomeQuotaStrip({

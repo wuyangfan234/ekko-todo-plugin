@@ -166,6 +166,7 @@ export function createSearchEngine(db) {
         WHEN ${HIT(B('next'))} THEN ${S.brief_next}
         WHEN ${HIT(B('waitingOnYou'))} OR ${HIT(B('waitingTitle'))} OR ${HIT(B('blocked'))} THEN ${S.brief_waiting}
         WHEN EXISTS (SELECT 1 FROM topic_messages m WHERE m.topic_id = tp.id AND ${HIT('m.text')}) THEN ${S.messages}
+        WHEN EXISTS (SELECT 1 FROM topic_messages_cold c WHERE c.user_id = tp.user_id AND c.profile = tp.profile AND c.topic_id = tp.id AND ${HIT('ekko_cold_text(c.payload)')}) THEN ${S.messages}
         ${termsClause(hay, terms, 'lower(tp.title)')}
         ELSE 0 END` : '1'
     const order = q ? 'score DESC, archived ASC, updated_at DESC' : 'archived ASC, pinned DESC, updated_at DESC'
@@ -184,9 +185,16 @@ export function createSearchEngine(db) {
           WHEN ${S.brief_next} THEN ${B('next')}
           WHEN ${S.brief_waiting} THEN coalesce(${B('waitingTitle')}, '') || ' ' || coalesce(${B('waitingOnYou')}, '') || ' ' || coalesce(${B('blocked')}, '')
           WHEN ${S.terms} THEN tp.title || ' · ' || coalesce(${B('goal')}, '')
-          WHEN ${S.messages} THEN (SELECT ${WINDOW('m.text')} FROM topic_messages m WHERE m.topic_id = tp.id AND ${HIT('m.text')}
-                                   ORDER BY m.created_at DESC LIMIT 1)
-          ELSE NULL END AS snippet_src
+          WHEN ${S.messages} THEN coalesce(
+            (SELECT ${WINDOW('m.text')} FROM topic_messages m WHERE m.topic_id = tp.id AND ${HIT('m.text')}
+             ORDER BY m.created_at DESC LIMIT 1),
+            (SELECT ${WINDOW('ekko_cold_text(c.payload)')} FROM topic_messages_cold c
+             WHERE c.user_id = tp.user_id AND c.profile = tp.profile AND c.topic_id = tp.id AND ${HIT('ekko_cold_text(c.payload)')}
+             ORDER BY c.created_at DESC LIMIT 1))
+          ELSE NULL END AS snippet_src,
+        CASE WHEN top.score = ${S.messages} THEN
+          CASE WHEN EXISTS (SELECT 1 FROM topic_messages m WHERE m.topic_id = tp.id AND ${HIT('m.text')}) THEN 'hot' ELSE 'cold' END
+        END AS message_source
       FROM top JOIN topics tp ON tp.id = top.id LEFT JOIN projects p ON p.id = top.project_id
       ORDER BY ${order.replace(/(\w+) /g, 'top.$1 ')}`
     const rows = prep(sql).all({ ...id, q, limit, pid: projectId || '', ...termParams(terms) })
@@ -200,6 +208,9 @@ export function createSearchEngine(db) {
           matchedField: field, score: q ? r.score : 0,
           projectId: r.project_id || '', topicId: r.id, projectName: r.p_alias || r.p_name || '',
           archived: Boolean(r.archived), updatedAt: r.updated_at,
+          // C3 rework: where the message hit is ('hot' = topic_messages, 'cold' = topic_messages_cold); only
+          // for matchedField 'messages'.
+          ...(r.message_source ? { messageSource: r.message_source } : {}),
         }
       }),
     }

@@ -41,7 +41,7 @@ export const COMMAND_CONFIRM_COPY = Object.freeze({
     body: Object.freeze([
       '较早的对话会被浓缩成一段摘要，历史细节会丢失。',
       '大约需要 10–30 秒，最长等 120 秒；期间发给大总管的消息会排队，完成后自动送达。',
-      '只压缩大总管会话，不影响正在执行的任务卡片（开发 / 审查会话）。',
+      '只压缩大总管会话，不影响正在执行的任务（开发 / 审查会话）。',
     ]),
     action: '压缩',
   }),
@@ -49,7 +49,7 @@ export const COMMAND_CONFIRM_COPY = Object.freeze({
     title: '清空当前显示？',
     body: Object.freeze([
       '只清空宿主当前显示的对话；数据库历史保留，大总管仍记得之前的对话。',
-      '插件的聊天记录和任务卡片保留不动。',
+      '插件的聊天记录和任务保留不动。',
     ]),
     action: '清空显示',
   }),

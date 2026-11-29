@@ -205,7 +205,10 @@ test('dist/server.mjs loads standalone without node_modules and registers all 49
     }
     assert.ok(actions.has('reconcile'))
     assert.ok(actions.has('settle'))
-    assert.equal(schedules.length, 2)
+    assert.ok(actions.has('run-end'), 'P0-1: run ends are settled by the run-end action')
+    assert.ok(actions.has('retention'), 'C3 (#157): daily low-peak retention action')
+    assert.ok(rpcs.has('get-retention-status'), 'C3 (#157): read-only retention status RPC')
+    assert.equal(schedules.length, 4, 'reconcile, settle, run-end and (C3 #157) retention loops')
     assert.equal(events[0], 'chat.*')
 
     const run = {
@@ -226,7 +229,7 @@ test('dist/server.mjs loads standalone without node_modules and registers all 49
     assert.equal(typeof toolRes.content, 'string')
     assert.ok(toolRes.content.includes('大总管'))
 
-    await assert.rejects(rpcs.get('get-state')({ extra: 1 }, run), /expected null/)
+    await assert.rejects(rpcs.get('get-state')({ extra: 1 }, run), /unknown property/)
     dispose?.()
   } finally {
     rmSync(isolated, { recursive: true, force: true })

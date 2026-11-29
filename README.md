@@ -31,7 +31,7 @@
 | Studio「Agent 管理」里至少一个能正常对话的引擎 | 总管本身就是一个 Studio 会话 |
 | GitHub CLI（`gh`），可选 | 装了能在插件里浏览自己的仓库；不装也能粘贴仓库地址或选本地目录 |
 
-插件声明的权限是 `ui`、`api.read`、`api.write`、`tools`、`events`、`automation`。这只限制它能调用哪些 Studio 接口，不是沙箱：插件后端和 Studio 以同一个系统账号运行。请只安装你信任的来源。
+插件声明的权限是 `ui`、`api.read`、`api.write`、`tools`、`events`、`hooks`、`automation`。这只限制它能调用哪些 Studio 接口，不是沙箱：插件后端和 Studio 以同一个系统账号运行。请只安装你信任的来源。
 
 ## 怎么装
 

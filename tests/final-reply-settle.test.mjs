@@ -257,19 +257,25 @@ test('two turns that end with the same text are two host messages and both are k
 })
 
 test('a settle pass copies messages but keeps the running flag when the host cannot say whether the session is idle', async () => {
+  // P0-1: the run end itself is the host's word that the turn is over, so it ends the flag at once, even when
+  // the transcript cannot be read at that instant; the reply is copied by a later settle pass. Without an end
+  // event, "unknown" is still not "idle": a reconcile pass that cannot tell keeps the flag (this case's intent).
   const ctx = setup()
   try {
     const { db, orch, fake, run } = ctx
     const { topicId, sid } = await startTurn(ctx)
     fake.push(sid, 'assistant', 'ANSWER')
-    // The sync at the finished event fails, so the flag is still set when the settle pass runs.
+    fake.flags.probeUnknown = true
+    await orch.reconcileActiveRuns(run)
+    assert.equal(db.getTopic(1, 'default', topicId).isRunning, true, 'unknown is not idle: flag kept without an end event')
+    assert.deepEqual(chiefTexts(db, topicId), ['ANSWER'], 'messages are still copied')
+    fake.push(sid, 'assistant', 'ANSWER 2')
     fake.flags.messagesFail = true
     await orch.handleHostEvent({ type: 'chat.run.completed', data: { session_id: sid } }, run)
     fake.flags.messagesFail = false
-    fake.flags.probeUnknown = true
+    assert.equal(db.getTopic(1, 'default', topicId).isRunning, false, 'the end event ends the flag even though the read failed')
     await driveSettle(orch, run)
-    assert.deepEqual(chiefTexts(db, topicId), ['ANSWER'], 'messages are still copied')
-    assert.equal(db.getTopic(1, 'default', topicId).isRunning, true, 'unknown is not idle: flag kept')
+    assert.deepEqual(chiefTexts(db, topicId), ['ANSWER', 'ANSWER 2'], 'the reply is copied by the settle pass')
   } finally { ctx.cleanup() }
 })
 

@@ -176,9 +176,9 @@ test('Todo #74 (e): every entry stays reachable on the rail (one data-testid eac
 test('Todo #74 (f): folded board lanes show a dot and a count, never vertical text', () => {
   const board = read('../src/client/components/KanbanBoard.jsx')
   assert.doesNotMatch(board, /ot-lane-vertical-title/, 'no vertical title element')
-  const folded = /className="ot-lane ot-lane--collapsed"[\s\S]*?<\/button>/.exec(board)
-  assert.ok(folded, 'folded lane button')
-  assert.match(folded[0], /aria-label=\{`[^`]*\$\{col\.label\}[^`]*`\}/, 'name goes to aria-label')
+  const folded = /className="ot-lane ot-lane--collapsed"[\s\S]*?<\/div>/.exec(board)
+  assert.ok(folded, 'folded lane container')
+  assert.match(folded[0], /aria-label=\{`[^`]*\$\{col\.label\}[^`]*`\}/, 'name goes to unfold button aria-label')
   assert.match(folded[0], /className="ot-lane-count ot-lane-rail-count"/, 'count is rendered')
   assert.match(folded[0], /ot-dot ot-dot--\$\{col\.dot\}/, 'status dot is rendered')
   assert.doesNotMatch(cssCode, /\.ot-lane-vertical-title/, 'vertical title CSS is gone')

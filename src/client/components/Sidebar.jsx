@@ -144,7 +144,7 @@ export const Sidebar = memo(function Sidebar({
                       type="button"
                       className={`ot-nav-item ${active ? 'is-active' : ''}`}
                       onClick={() => onSelectProject(p.id)}
-                      title={p.githubRepo ? `${label} · ${p.githubRepo}（点击进入项目文件与任务视图）` : `${label} · ${p.repoPath}（点击进入项目文件与任务视图）`}
+                      title={p.githubRepo ? `${label} · ${p.githubRepo}` : `${label} · ${p.repoPath}`}
                       data-testid={`project-nav-${p.id}`}
                     >
                       <span className="ot-nav-item-main">
@@ -290,7 +290,7 @@ export const Sidebar = memo(function Sidebar({
               <button
                 type="button"
                 className="ot-new-topic-btn ot-unified-new-btn"
-                title="统一新建入口：话题、任务、项目或专属 Agent"
+                title="新建话题、任务、项目或 Agent"
                 data-testid="btn-unified-new"
               >
                 <Plus size={14} weight="bold" />
@@ -345,7 +345,7 @@ export const Sidebar = memo(function Sidebar({
                   <button
                     type="button"
                     className="ot-rail-btn ot-rail-btn--primary"
-                    title={tipTitle('统一新建入口：话题、任务、项目或专属 Agent')}
+                    title={tipTitle('新建话题、任务、项目或 Agent')}
                     aria-label="新建"
                     data-testid="btn-unified-new"
                   >

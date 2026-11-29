@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Ekko ToDo v0.9.83 plugin contract covering live Chief/Todo session synchronization, idempotent non-blocking merging with merging phase, Web-UI session category/hidden isolation, agent turn budgets (default 500, 0=unlimited, 1-2000), Notion-style humanized random avatars, live running status telemetry, default Chief recommendation prefill in approvals, merge retry from a failed merge (retry-merge / retry_merge), and 34 MCP tools.",
+  "description": "Ekko ToDo v0.9.87 plugin contract covering live Chief/Todo session synchronization, idempotent non-blocking merging with merging phase, Web-UI session category/hidden isolation, agent turn budgets (default 500, 0=unlimited, 1-2000), Notion-style humanized random avatars, live running status telemetry, default Chief recommendation prefill in approvals, merge retry from a failed merge (retry-merge / retry_merge), and 34 MCP tools.",
   "models": {
     "empty": {
       "type": "null",
@@ -568,8 +568,19 @@
         "projects": { "type": "array", "description": "Registered local and GitHub Git projects.", "items": { "type": "object", "description": "Project record.", "properties": {}, "required": [], "additionalProperties": true } },
         "agents": { "type": "array", "description": "Configured Agents with primary/fallback model chains.", "items": { "type": "object", "description": "Agent record.", "properties": {}, "required": [], "additionalProperties": true } },
         "memories": { "type": "array", "description": "Structured Chief, Project, and Agent memories.", "items": { "type": "object", "description": "Memory entry.", "properties": {}, "required": [], "additionalProperties": true } },
-        "topics": { "type": "array", "description": "Chief conversation topics with auto-title, pin/archive, and Topic Brief.", "items": { "type": "object", "description": "Topic record. #97: projectId of a topic stored without a project that holds cards is set once, on the first snapshot or Chief use after the upgrade, to the project most of its cards belong to (see CONTRACTS.md, Topic / project ownership). topicScopeReason, read-only and derived on every read (never stored, not an input), is present only when the topic has no project or holds cards of other projects: { code: 'no-project' | 'foreign-todos', message: string (Chinese sentence the page can show as it is), projectId: string (the topic's project, '' for no-project), todoCount: integer (cards in the topic), foreignTodoCount: integer (cards in it that are not of its project; equals todoCount for no-project), suggestedProjectId?: string (only for foreign-todos when every card in the topic is of one and the same other existing project: the project the topic should probably be moved to with update-topic; nothing is changed automatically) }. Absent on every other topic.", "properties": {}, "required": [], "additionalProperties": true } },
-        "todos": { "type": "array", "description": "All todos across registered projects.", "items": { "type": "object", "description": "Todo record. Since 0.9.68 a card the size budget reduced to a stub carries stubbed: true and stubbedFields (names of the detail fields that had content: spec, plan, diffs, buildChat, timeline, evidence, question, fallbackHistory); it keeps id, number, title, kind, phase, gateOwner, gateKind, projectId, topicId, agentId, reviewerId, engine, withPlan, tags, lastError, revision, createdAt, updatedAt, branch, worktreePath, snapshotSha, buildSessionId, reviewSessionId, an evidence object reduced to its numbers, booleans and strings of at most 120 characters, an active question, diffCount (number of diff files) and hasPlan; spec and plan are empty strings and diffs, buildChat, timeline, fallbackHistory empty arrays. get-todo-detail loads the details. Absent on a card that was not reduced. #97: topicProjectMismatch, read-only and derived on every read (never stored, not accepted as input), is present only on a card whose topic is not a topic of its project: { todoProjectId: string (the card's project), topicProjectId: string (the project of its topic, '' when the topic has no project or no longer exists), topicId: string (todos.topic_id as stored, may be ''), topicExists: boolean, repairable: boolean (false while phase is building, reviewing or merging), reason: string ('' when repairable, else 任务正在执行（构建 / 审查 / 合并中），先等当前轮结束或停止后再修) }. Absent on every other card; a stub keeps it and get-todo-detail returns it too. Such a card wakes no Chief and no Chief tool acts on it from the wrong topic; repair-todo-topic moves it. Since #103 every todo (stub included) carries reviewedSha (string, column todos.reviewed_sha TEXT NOT NULL DEFAULT ''): the full 40-character sha of the worktree HEAD the current independent review was dispatched on, '' when the card has no review snapshot (never reviewed, reviewed before #103, or a build was dispatched since: every build dispatch clears it with the verdict). The merge takes a card with reviewedSha only when the worktree HEAD and the branch tip still equal it and git status --porcelain is empty. evidence gains reviewDrift (string, default '', at most 600 characters: why the worktree is no longer the reviewed commit, written when a review settles or a merge is refused, cleared by every review and build dispatch) and unreviewedMergeAsk (string, default '': the full HEAD sha the user was asked to confirm a merge without review snapshot for; cleared by every review and build dispatch).", "properties": {}, "required": [], "additionalProperties": true } },
+        "topics": { "type": "array", "description": "Chief conversation topics with auto-title, pin/archive, and Topic Brief. #139: each message in topics[].messages carries a per-topic monotonic integer seq (topic_messages.seq, paired with internal topic_messages.pending_bind for promoted/interrupted follow-ups) ordered by conversation sequence (numeric host_message_id order primary, insertion order for non-host rows) rather than wall-clock createdAt. C6A (#154): only active topics (topics with at least one non-terminal todo or isRunning/launching) carry at most the newest 20 messages in topics[].messages; inactive topics carry messages: [] with their full count in topics[].messageCount and topics[].messagesOmitted. Older messages and full history are fetched on demand via list-topic-messages.", "items": { "type": "object", "description": "Topic record. #97: projectId of a topic stored without a project that holds cards is set once, on the first snapshot or Chief use after the upgrade, to the project most of its cards belong to (see CONTRACTS.md, Topic / project ownership). topicScopeReason, read-only and derived on every read (never stored, not an input), is present only when the topic has no project or holds cards of other projects: { code: 'no-project' | 'foreign-todos', message: string (Chinese sentence the page can show as it is), projectId: string (the topic's project, '' for no-project), todoCount: integer (cards in the topic), foreignTodoCount: integer (cards in it that are not of its project; equals todoCount for no-project), suggestedProjectId?: string (only for foreign-todos when every card in the topic is of one and the same other existing project: the project the topic should probably be moved to with update-topic; nothing is changed automatically) }. Absent on every other topic.", "properties": {}, "required": [], "additionalProperties": true } },
+        "todos": { "type": "array", "description": "C6A (#154): Workbench shell todo slice — all non-terminal (active) todos in full plus at most the newest 50 terminal (done/closed) todos ordered by (updatedAt DESC, id DESC) in summary state (stubbed: true, full details loaded via get-todo-detail). Older terminal cards beyond the newest 50 are fetched via Keyset RPC list-archived-todos; archivedTodosTotal reports the real total number of terminal cards in storage.", "items": { "type": "object", "description": "Todo record. Since 0.9.68 a card reduced to a summary/stub (including the newest 50 terminal cards in C6A snapshots and cards returned by list-archived-todos) carries stubbed: true and stubbedFields (names of the detail fields that had content: spec, plan, diffs, buildChat, timeline, evidence, question, fallbackHistory); it keeps id, number, title, kind, createdBy, phase, gateOwner, gateKind, projectId, topicId, agentId, reviewerId, engine, withPlan, tags, lastError, revision, createdAt, updatedAt, branch, worktreePath, snapshotSha, reviewedSha, buildSessionId, reviewSessionId, an evidence object reduced to its numbers, booleans and strings of at most 120 characters, an active question, diffCount and hasPlan; spec and plan are empty strings and diffs, buildChat, timeline, fallbackHistory empty arrays. get-todo-detail loads the full details (and works for cards not present in the snapshot). Absent on a card that was not reduced. #97: topicProjectMismatch, read-only and derived on every read (never stored, not accepted as input), is present only on a card whose topic is not a topic of its project: { todoProjectId: string (the card's project), topicProjectId: string (the project of its topic, '' when the topic has no project or no longer exists), topicId: string (todos.topic_id as stored, may be ''), topicExists: boolean, repairable: boolean (false while phase is building, reviewing or merging), reason: string ('' when repairable, else 任务正在执行（构建 / 审查 / 合并中），先等当前轮结束或停止后再修) }. Absent on every other card; a stub keeps it and get-todo-detail returns it too. Such a card wakes no Chief and no Chief tool acts on it from the wrong topic; repair-todo-topic moves it. Since #103 every todo (stub included) carries reviewedSha (string, column todos.reviewed_sha TEXT NOT NULL DEFAULT ''): the full 40-character sha of the worktree HEAD the current independent review was dispatched on, '' when the card has no review snapshot (never reviewed, reviewed before #103, or a build was dispatched since); the merge gate warns before merging when reviewedSha is empty and settings.confirmUnreviewedMerge is true.", "properties": {}, "required": [], "additionalProperties": true } },
+        "archivedTodosTotal": { "type": "integer", "minimum": 0, "description": "C6A (#154): Real total number of terminal (done/closed) todos in storage for this user/profile, allowing clients to know how many older terminal cards remain unloadable via list-archived-todos." },
+        "archivedTodosNextCursor": {
+          "type": "object",
+          "description": "C6A (#154): Optional Keyset cursor { updatedAt, id } pointing to the oldest terminal card included in this snapshot; present only when archivedTodosTotal exceeds the terminal cards included in todos (50) and passed directly to list-archived-todos.",
+          "properties": {
+            "updatedAt": { "type": "integer", "minimum": 0, "description": "Unix epoch ms updatedAt of the oldest terminal card included in the snapshot." },
+            "id": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Todo ID tie-breaker of the oldest terminal card included in the snapshot." }
+          },
+          "required": ["updatedAt", "id"],
+          "additionalProperties": false
+        },
         "schedules": { "type": "array", "description": "Configured recurring and one-shot task schedules.", "items": { "type": "object", "description": "Schedule record.", "properties": {}, "required": [], "additionalProperties": true } },
         "quotaProviders": { "type": "array", "description": "Configured subscription/balance quota providers with masked credentials and cached readings. lastSnapshot.windows[] lists every vendor window in order (no cap); a window with usageReported=false means the vendor confirmed the period but sent no usage number (usedPct 0 there is not a reading). lastSnapshot.note (optional, absent when unused) states what the vendor reply covers, e.g. that Grok returns one period and excludes local chat usage.", "items": { "type": "object", "description": "Quota provider record.", "properties": {}, "required": [], "additionalProperties": true } },
         "runtime": { "type": "object", "description": "Live Studio runtime, GitHub CLI, and engine diagnostics.", "properties": { "hostMaxTurns": { "type": "integer", "description": "agent.max_turns read from $HERMES_HOME (default ~/.hermes) config.yaml, profile config first; bare or quoted integers; 0 when absent or 0. Informational only." }, "hostTurnBudget": { "type": "object", "description": "Turn cap the host really applies to plugin sessions (since 0.9.70, #84). effective = HERMES_BRIDGE_MAX_TURNS when > 0, else a positive config.yaml agent.max_turns, else the Web UI bridge default 90.", "properties": { "effective": { "type": "integer", "minimum": 1, "description": "Enforced turn cap." }, "source": { "type": "string", "enum": ["env", "config", "bridge-default"], "description": "Where effective comes from." }, "configured": { "type": "integer", "minimum": 0, "description": "Raw config.yaml agent.max_turns ($HERMES_HOME first, quoted integers accepted); omitted when the key is absent or not an integer." } }, "required": ["effective", "source"], "additionalProperties": false } }, "required": [], "additionalProperties": true },
@@ -578,9 +589,91 @@
         "overflowBytes": { "type": "integer", "minimum": 1, "description": "Only with snapshotOverflow: size in bytes of the fully trimmed board that could not be returned." },
         "topicsOmitted": { "type": "integer", "minimum": 1, "description": "Number of whole topics left out of this snapshot as the final trimming stage: archived topics first, then the least recently active; the most recently active topic always stays. In a snapshotOverflow snapshot it counts topic stubs that did not fit. Omitted when no topic was left out. Stored topics are never deleted by trimming." },
         "memoriesOmitted": { "type": "integer", "minimum": 1, "description": "Number of memories left out of this snapshot when it was over the size budget; the 100 kept are pinned ones first, then the most recently updated. Omitted when no memory was left out. Stored memories are never deleted by trimming." },
-        "todosOmitted": { "type": "integer", "minimum": 1, "description": "Number of todo cards left out of this snapshot. Since 0.9.68 finished (done/closed) and then idle (todo/queued/failed) cards are first reduced to stubs (todos[].stubbed: true; the board lists them and the drawer loads their details with get-todo-detail), and cards are left out only when even the stubs do not fit: oldest first, finished, then idle, and as a last resort confirm and then review cards. Cards that are building, reviewing or merging are never left out or stubbed. The board shows the number under the 已完成 column (还有 N 张卡未加载). In a snapshotOverflow snapshot it counts card stubs that did not fit. Omitted when no card was left out; counts.total and counts.done still describe the full board." }
+        "todosOmitted": { "type": "integer", "minimum": 1, "description": "Number of todo cards left out of this snapshot. Since 0.9.68 finished (done/closed) and then idle (todo/queued/failed) cards are first reduced to stubs (todos[].stubbed: true; the board lists them and the drawer loads their details with get-todo-detail), and cards are left out only when even the stubs do not fit: oldest first, finished, then idle, and as a last resort confirm and then review cards. Cards that are building, reviewing or merging are never left out or stubbed. The board shows the number under the 已完成 column (还有 N 张卡未加载). In a snapshotOverflow snapshot it counts card stubs that did not fit. Omitted when no card was left out; counts.total and counts.done still describe the full board." },
+        "etag": { "type": "string", "minLength": 1, "maxLength": 128, "description": "C2 (#153): Opaque SHA-256 hex fingerprint of the current user/profile workbench state. Attached to full snapshots returned by conditional get-state calls (when input.ifNoneMatch was provided and did not match); omitted when ifNoneMatch is not passed for strict backwards compatibility." }
       },
       "required": ["settings", "concurrency", "counts", "projects", "agents", "memories", "topics", "todos", "schedules", "quotaProviders", "runtime"],
+      "additionalProperties": false
+    },
+    "getStateInput": {
+      "type": "object",
+      "description": "C2 (#153): Optional conditional-fetch input for get-state. Callers may omit input (Studio passes null) or pass {} to always receive the exact full stateSnapshot without etag; passing ifNoneMatch (string, including '' on first fetch) opts into conditional etag mode.",
+      "properties": {
+        "ifNoneMatch": {
+          "type": "string",
+          "description": "Opaque hex etag from a previous get-state response (or '' on initial conditional load). When non-empty and matching the current state fingerprint, get-state short-circuits and returns { notModified: true, etag, checkedAt } without todos/topics.",
+          "maxLength": 128
+        },
+        "activeTopicId": {
+          "type": "string",
+          "description": "#154: Id of the topic the page currently has open (omit when none). That topic always carries its newest 20 messages in topics[].messages even when it has no active card and is not running; an unknown id or a topic of another user/profile is ignored. The open topic is folded into the etag: the same state read with a different activeTopicId yields a different etag, so switching topics never short-circuits to notModified. Without activeTopicId the etag equals the C2 value.",
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "getStateNotModifiedOutput": {
+      "type": "object",
+      "description": "C2 (#153): Lightweight get-state short-circuit payload returned when input.ifNoneMatch matches the current state fingerprint. Contains no todos, topics, or other snapshot fields; callers must retain their previous snapshot.",
+      "properties": {
+        "notModified": {
+          "type": "boolean",
+          "enum": [true],
+          "description": "Always true on a conditional short-circuit; indicates todos/topics and all other snapshot collections are omitted and the caller must keep its previously received snapshot."
+        },
+        "etag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Current SHA-256 hex state fingerprint matching input.ifNoneMatch."
+        },
+        "checkedAt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Server Unix epoch timestamp in milliseconds when the fingerprint was verified; excluded from etag computation."
+        }
+      },
+      "required": ["notModified", "etag", "checkedAt"],
+      "additionalProperties": false
+    },
+    "getStateOutput": {
+      "type": "object",
+      "description": "C2 (#153): Union output of get-state. When notModified is true, only { notModified, etag, checkedAt } are returned (todos/topics are omitted and callers must retain their previous snapshot). Otherwise a full stateSnapshot is returned (with etag attached when input.ifNoneMatch was provided, and omitted when ifNoneMatch was not passed).",
+      "properties": {
+        "notModified": { "type": "boolean", "description": "Present and true only on conditional short-circuit;此时不含 todos/topics 等全量字段，调用方必须保留上一次的快照。" },
+        "etag": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Opaque SHA-256 hex fingerprint of the current user/profile state snapshot. Present on conditional get-state responses (both notModified short-circuits and mismatched full snapshots); omitted when ifNoneMatch is not passed." },
+        "checkedAt": { "type": "integer", "minimum": 0, "description": "Unix epoch timestamp in milliseconds when notModified was confirmed; never included in etag." },
+        "settings": { "type": "object", "description": "Full snapshot settings object (omitted when notModified is true).", "properties": {}, "required": [], "additionalProperties": true },
+        "concurrency": { "type": "object", "description": "Full snapshot concurrency object (omitted when notModified is true).", "properties": {}, "required": [], "additionalProperties": true },
+        "counts": { "type": "object", "description": "Full snapshot counts object (omitted when notModified is true).", "properties": {}, "required": [], "additionalProperties": true },
+        "projects": { "type": "array", "description": "Full snapshot projects array (omitted when notModified is true).", "items": { "type": "object", "description": "Project record.", "properties": {}, "required": [], "additionalProperties": true } },
+        "agents": { "type": "array", "description": "Full snapshot agents array (omitted when notModified is true).", "items": { "type": "object", "description": "Agent record.", "properties": {}, "required": [], "additionalProperties": true } },
+        "memories": { "type": "array", "description": "Full snapshot memories array (omitted when notModified is true).", "items": { "type": "object", "description": "Memory entry.", "properties": {}, "required": [], "additionalProperties": true } },
+        "topics": { "type": "array", "description": "Full snapshot topics array (omitted when notModified is true).", "items": { "type": "object", "description": "Topic record.", "properties": {}, "required": [], "additionalProperties": true } },
+        "todos": { "type": "array", "description": "C6A (#154): Workbench shell todo slice (all active cards in full + at most newest 50 terminal cards in summary state; omitted when notModified is true).", "items": { "type": "object", "description": "Todo record.", "properties": {}, "required": [], "additionalProperties": true } },
+        "archivedTodosTotal": { "type": "integer", "minimum": 0, "description": "C6A (#154): Real total number of terminal (done/closed) todos in storage for this user/profile (omitted when notModified is true)." },
+        "archivedTodosNextCursor": {
+          "type": "object",
+          "description": "C6A (#154): Optional Keyset cursor { updatedAt, id } for loading older terminal cards beyond the snapshot via list-archived-todos (omitted when no older terminal cards remain or when notModified is true).",
+          "properties": {
+            "updatedAt": { "type": "integer", "minimum": 0, "description": "Unix epoch ms updatedAt cursor." },
+            "id": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Todo ID tie-breaker cursor." }
+          },
+          "required": ["updatedAt", "id"],
+          "additionalProperties": false
+        },
+        "schedules": { "type": "array", "description": "Full snapshot schedules array (omitted when notModified is true).", "items": { "type": "object", "description": "Schedule record.", "properties": {}, "required": [], "additionalProperties": true } },
+        "quotaProviders": { "type": "array", "description": "Full snapshot quotaProviders array (omitted when notModified is true).", "items": { "type": "object", "description": "Quota provider record.", "properties": {}, "required": [], "additionalProperties": true } },
+        "runtime": { "type": "object", "description": "Full snapshot runtime object (omitted when notModified is true).", "properties": {}, "required": [], "additionalProperties": true },
+        "snapshotTrimmed": { "type": "boolean", "description": "Present and true only when a returned full snapshot was trimmed to stay under the 1,500,000-byte budget." },
+        "snapshotOverflow": { "type": "boolean", "description": "Present and true only when a returned full snapshot fell back to degraded overflow stubs." },
+        "overflowBytes": { "type": "integer", "minimum": 1, "description": "Only with snapshotOverflow: byte size of the fully trimmed board that exceeded the host limit." },
+        "topicsOmitted": { "type": "integer", "minimum": 1, "description": "Number of whole topics omitted from a trimmed full snapshot." },
+        "memoriesOmitted": { "type": "integer", "minimum": 1, "description": "Number of memories omitted from a trimmed full snapshot." },
+        "todosOmitted": { "type": "integer", "minimum": 1, "description": "Number of todo cards omitted from a trimmed full snapshot." }
+      },
+      "required": [],
       "additionalProperties": false
     },
     "projectRefInput": {
@@ -809,6 +902,11 @@
                       "type": "boolean",
                       "description": "Topic is archived; topic only."
                     },
+                    "messageSource": {
+                      "type": "string",
+                      "description": "C3 (#157): where the message hit of a topic result is: 'hot' (topic_messages) or 'cold' (topic_messages_cold, gzip, moved by retention; searched as well). Present only when matchedField is 'messages'; 'hot' wins when both have a hit.",
+                      "enum": ["hot", "cold"]
+                    },
                     "memoryScope": {
                       "type": "string",
                       "description": "Memory scope (chief / project / agent); memory only."
@@ -991,9 +1089,22 @@
       "type": "object",
       "description": "Synchronize a topic's live host session working state and bidirectional messages.",
       "properties": {
-        "topicId": { "type": "string", "description": "Optional Topic ID to sync.", "maxLength": 120 }
+        "topicId": { "type": "string", "description": "Optional Topic ID to sync.", "maxLength": 120 },
+        "deep": { "type": "boolean", "description": "Optional. When true (used by manual sync/refresh), scans up to the full host tail page budget without stopping at the first already-known host message id, so orphaned older replies pushed past page 0 by dense tool rows are backfilled." }
       },
       "required": [],
+      "additionalProperties": false
+    },
+    "saveLocalChiefReplyInput": {
+      "type": "object",
+      "description": "#139: Persist an unmatched held Chief reply into the topic's local message history (topic_messages, kind='chief') when the server/host transcript does not contain it after convergence.",
+      "properties": {
+        "topicId": { "type": "string", "description": "Target topic ID.", "minLength": 1, "maxLength": 120 },
+        "text": { "type": "string", "description": "Reply text to preserve locally in this topic.", "minLength": 1, "maxLength": 60000 },
+        "createdAt": { "type": "integer", "description": "Optional Unix ms timestamp of the turn end; used to anchor the retained reply before newer messages sent afterwards.", "minimum": 0 },
+        "clientNonce": { "type": "string", "description": "Optional idempotency nonce (1-64 chars from A-Z a-z 0-9 _ . : -) preventing duplicate local saves on repeated clicks.", "maxLength": 64 }
+      },
+      "required": ["topicId", "text"],
       "additionalProperties": false
     },
     "topicContextInput": {
@@ -1116,10 +1227,273 @@
       },
       "required": ["ok", "content"],
       "additionalProperties": true
+    },
+    "hostCapabilitiesOutput": {
+      "type": "object",
+      "description": "#141: Strictly read-only self-check of Studio host capabilities and active engine differences for the Settings panel. Produces no DB writes or network mutations.",
+      "properties": {
+        "checkedAt": { "type": "integer", "description": "Unix ms timestamp when the read-only check was assembled.", "minimum": 0 },
+        "pluginVersion": { "type": "string", "description": "Plugin manifest version string; empty when unavailable.", "maxLength": 64 },
+        "profile": { "type": "string", "description": "Authoritative Hermes profile from run.identity.profile (fallback 'default').", "maxLength": 120 },
+        "chiefEngine": { "type": "string", "description": "Configured Chief agent engine ID (e.g. hermes, ekko-agent, claude-code).", "maxLength": 80 },
+        "installedEngineCount": { "type": "integer", "description": "Number of installed engines discovered in the cached host engine list.", "minimum": 0 },
+        "summary": {
+          "type": "object",
+          "description": "Counts of capability items by status.",
+          "properties": {
+            "available": { "type": "integer", "description": "Number of capabilities fully available.", "minimum": 0 },
+            "degraded": { "type": "integer", "description": "Number of capabilities running in degraded fallback mode.", "minimum": 0 },
+            "unavailable": { "type": "integer", "description": "Number of capabilities unavailable on the current host.", "minimum": 0 },
+            "total": { "type": "integer", "description": "Total number of checked capability items.", "minimum": 0 }
+          },
+          "required": ["available", "degraded", "unavailable", "total"],
+          "additionalProperties": false
+        },
+        "engineNotes": {
+          "type": "array",
+          "description": "Engine-specific capability differences for the active Chief engine (e.g. ekko-agent vs hermes).",
+          "items": {
+            "type": "object",
+            "description": "One engine capability difference entry.",
+            "properties": {
+              "id": { "type": "string", "description": "Stable identifier of the engine capability check.", "maxLength": 80 },
+              "label": { "type": "string", "description": "Short Chinese capability label.", "maxLength": 80 },
+              "status": { "type": "string", "description": "Status on the current engine.", "enum": ["available", "degraded", "unavailable"] },
+              "note": { "type": "string", "description": "Concise plain-Chinese status note (at most 25 chars).", "maxLength": 120 }
+            },
+            "required": ["id", "label", "status", "note"],
+            "additionalProperties": false
+          }
+        },
+        "items": {
+          "type": "array",
+          "description": "Ordered list of host compatibility capability items.",
+          "items": {
+            "type": "object",
+            "description": "One host capability self-check row.",
+            "properties": {
+              "id": { "type": "string", "description": "Stable capability identifier.", "maxLength": 80 },
+              "name": { "type": "string", "description": "Short Chinese capability name.", "maxLength": 80 },
+              "category": { "type": "string", "description": "Capability grouping.", "enum": ["core", "engine", "host", "local"] },
+              "status": { "type": "string", "description": "Current compatibility state.", "enum": ["available", "degraded", "unavailable"] },
+              "note": { "type": "string", "description": "Concise plain-Chinese explanation (at most 25 chars).", "maxLength": 120 }
+            },
+            "required": ["id", "name", "category", "status", "note"],
+            "additionalProperties": false
+          }
+        },
+        "recentAborts": {
+          "type": "array",
+          "description": "#158: latest aborted calls/runs of this account and profile, newest first, at most 10. Kept in memory by the running plugin instance only (empty again after a reload). Optional: older plugin builds omit it.",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "description": "One `run aborted` record.",
+            "properties": {
+              "at": { "type": "integer", "description": "Unix ms when the abort was recorded.", "minimum": 0 },
+              "stage": { "type": "string", "description": "Where it happened: launch (sessions.run), probe (liveness probe with an ended handle), stream (a running turn stopped), settle (end-of-run settlement), rpc (a page RPC call).", "enum": ["launch", "probe", "stream", "settle", "rpc"] },
+              "cause": { "type": "string", "description": "Who ended it: client-abort (the plugin call carrying the request ended), host-timeout (a timeout, e.g. the 120 s RunContext budget), host-cancel (the host refused with an abort while the call was alive), plugin-stop (the plugin stopped the turn itself, e.g. the Chief busy-poll guard).", "enum": ["client-abort", "host-timeout", "host-cancel", "plugin-stop"] },
+              "elapsedMs": { "type": "integer", "description": "Milliseconds from the start of the call (or of the turn, for stream) to the abort.", "minimum": 0 },
+              "sessionId": { "type": "string", "description": "Host session id; empty when unknown.", "maxLength": 200 },
+              "runId": { "type": "string", "description": "Host run id last seen for the session; empty when unknown.", "maxLength": 200 },
+              "topicId": { "type": "string", "description": "Ekko ToDo topic id; empty when unknown.", "maxLength": 120 },
+              "todoId": { "type": "string", "description": "Optional card id when the call named a card.", "maxLength": 120 },
+              "rpc": { "type": "string", "description": "Optional RPC name for stage=rpc.", "maxLength": 80 },
+              "detail": { "type": "string", "description": "Optional short error text (at most 200 chars).", "maxLength": 200 }
+            },
+            "required": ["at", "stage", "cause", "elapsedMs", "sessionId", "runId", "topicId"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["checkedAt", "pluginVersion", "profile", "chiefEngine", "installedEngineCount", "summary", "engineNotes", "items"],
+      "additionalProperties": false
+    },
+    "listArchivedTodosInput": {
+      "type": "object",
+      "description": "C6A (#154): Keyset-paginated input for fetching older terminal (done/closed) todo summaries ordered by (updated_at DESC, id DESC). Never uses OFFSET.",
+      "properties": {
+        "cursor": {
+          "type": "object",
+          "description": "Optional Keyset cursor { updatedAt, id } returned by get-state (archivedTodosNextCursor) or a prior list-archived-todos page (nextCursor). Fetches strictly older rows matching (updated_at, id) < (cursor.updatedAt, cursor.id).",
+          "properties": {
+            "updatedAt": { "type": "integer", "description": "Unix epoch ms updatedAt of the last returned item.", "minimum": 0 },
+            "id": { "type": "string", "description": "Todo ID tie-breaker of the last returned item.", "minLength": 1, "maxLength": 120 }
+          },
+          "required": ["updatedAt", "id"],
+          "additionalProperties": false
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum number of terminal todo summaries to return per page (default 40, range 1–100).",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "listArchivedTodosOutput": {
+      "type": "object",
+      "description": "C6A (#154): One Keyset page of summary-state terminal (done/closed) todos ordered by (updatedAt DESC, id DESC).",
+      "properties": {
+        "items": {
+          "type": "array",
+          "description": "Summary-state terminal todo records (stubbed: true, full details loaded on demand via get-todo-detail).",
+          "items": {
+            "type": "object",
+            "description": "Summary-state terminal todo record.",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true
+          }
+        },
+        "nextCursor": {
+          "type": "object",
+          "description": "Keyset cursor { updatedAt, id } for fetching the next older page; omitted when hasMore is false.",
+          "properties": {
+            "updatedAt": { "type": "integer", "description": "Unix epoch ms updatedAt of the last item in items.", "minimum": 0 },
+            "id": { "type": "string", "description": "Todo ID tie-breaker of the last item in items.", "minLength": 1, "maxLength": 120 }
+          },
+          "required": ["updatedAt", "id"],
+          "additionalProperties": false
+        },
+        "hasMore": {
+          "type": "boolean",
+          "description": "True when strictly older terminal cards remain beyond this page."
+        }
+      },
+      "required": ["items", "hasMore"],
+      "additionalProperties": false
+    },
+    "listTopicMessagesInput": {
+      "type": "object",
+      "description": "C6A (#154): Keyset-paginated input for fetching topic messages strictly older than cursor.seq / before (or the newest page when omitted). Never uses OFFSET.",
+      "properties": {
+        "topicId": {
+          "type": "string",
+          "description": "Topic ID scoped to run.identity (unknown or cross-identity throws Topic not found).",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "cursor": {
+          "type": "object",
+          "description": "Optional Keyset cursor { seq } for loading strictly older messages (WHERE seq < cursor.seq).",
+          "properties": {
+            "seq": { "type": "integer", "description": "Per-topic sequence boundary (exclusive upper bound).", "minimum": 1 }
+          },
+          "required": ["seq"],
+          "additionalProperties": false
+        },
+        "before": {
+          "type": "integer",
+          "description": "Optional shorthand exclusive upper bound on message seq (used when cursor is omitted).",
+          "minimum": 1
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum number of messages to return per page (default 40, range 1–100).",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": ["topicId"],
+      "additionalProperties": false
+    },
+    "listTopicMessagesOutput": {
+      "type": "object",
+      "description": "C6A (#154): One Keyset page of topic messages returned in ascending chronological seq order ready to prepend before newer messages.",
+      "properties": {
+        "items": {
+          "type": "array",
+          "description": "Topic message records ordered by seq ASC (oldest to newest within this page).",
+          "items": {
+            "type": "object",
+            "description": "Topic message record.",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true
+          }
+        },
+        "nextCursor": {
+          "type": "object",
+          "description": "Keyset cursor { seq } pointing to the oldest message in items for loading even older messages; omitted when hasMore is false.",
+          "properties": {
+            "seq": { "type": "integer", "description": "Smallest seq returned in items.", "minimum": 1 }
+          },
+          "required": ["seq"],
+          "additionalProperties": false
+        },
+        "hasMore": {
+          "type": "boolean",
+          "description": "True when strictly older messages with smaller seq exist in this topic."
+        }
+      },
+      "required": ["items", "hasMore"],
+      "additionalProperties": false
+    },
+    "retentionStatusOutput": {
+      "type": "object",
+      "description": "C3 (#157): read-only retention status for Settings → 运行环境. Days come from the plugin config (retention*), 0 = that table is skipped.",
+      "properties": {
+        "enabled": {"type": "boolean", "description": "retentionEnabled (default true). false = the daily run is skipped."},
+        "hourLocal": {"type": "integer", "description": "Local hour (0-23) of the low-peak window (retentionHourLocal, default 4).", "minimum": 0, "maximum": 23},
+        "wakeLogDays": {"type": "integer", "description": "wake_log TTL in days (default 30; 0 = skip).", "minimum": 0},
+        "watchesDays": {"type": "integer", "description": "Days a finished card's inactive watch is kept (default 7; 0 = skip todo_watches).", "minimum": 0},
+        "systemMessageDays": {"type": "integer", "description": "Days system receipts are kept (default 30; 0 = skip).", "minimum": 0},
+        "coldMessageDays": {"type": "integer", "description": "Days before other topic messages move to the compressed cold table (default 60; archived topics at once; 0 = skip).", "minimum": 0},
+        "todoTrimDays": {"type": "integer", "description": "Days after a card finished before its diff hunks / over-long build chat are trimmed (default 30; 0 = skip).", "minimum": 0},
+        "adoptKeys": {"type": "integer", "description": "Rows in topic_adopt_keys (topic-adopt:* sentinels, never cleaned).", "minimum": 0},
+        "running": {"type": "boolean", "description": "A retention run is in progress."},
+        "lastRun": {
+          "type": "object",
+          "description": "C3 (#157): the latest retention run (retention_runs, newest row). Absent when no run happened yet.",
+          "properties": {
+            "startedAt": {"type": "integer", "description": "Unix ms when the run started.", "minimum": 0},
+            "finishedAt": {"type": "integer", "description": "Unix ms when the run finished.", "minimum": 0},
+            "durationMs": {"type": "integer", "description": "Wall time of the whole run in ms (backup, batches, vacuum).", "minimum": 0},
+            "ok": {"type": "boolean", "description": "true = every step finished; false = the run stopped (see error); a failed backup stops it before any row is touched."},
+            "trigger": {"type": "string", "description": "'schedule' (daily low-peak action) or 'manual'.", "maxLength": 40},
+            "maxLockMs": {"type": "number", "description": "Longest single write transaction (one batch, BEGIN IMMEDIATE…COMMIT) of the run, in ms.", "minimum": 0},
+            "wakeLogDeleted": {"type": "integer", "description": "wake_log rows deleted (older than wakeLogDays, not topic-adopt:*, card not unfinished).", "minimum": 0},
+            "watchesDeactivated": {"type": "integer", "description": "Active todo_watches of finished cards set to active = 0.", "minimum": 0},
+            "watchesDeleted": {"type": "integer", "description": "todo_watches rows deleted (inactive and card finished more than watchesDays ago, or card missing).", "minimum": 0},
+            "systemMessagesDeleted": {"type": "integer", "description": "System progress receipts deleted (older than systemMessageDays; the last one per topic kept).", "minimum": 0},
+            "messagesMovedCold": {"type": "integer", "description": "Non-system topic messages moved, gzip-compressed, to topic_messages_cold (still readable); never deleted.", "minimum": 0},
+            "todosTrimmed": {"type": "integer", "description": "Finished cards whose diff hunk text / over-long build chat was trimmed; rows, metadata, spec, plan, evidence and timeline untouched.", "minimum": 0},
+            "freelistBefore": {"type": "integer", "description": "PRAGMA freelist_count before incremental_vacuum.", "minimum": 0},
+            "freelistAfter": {"type": "integer", "description": "PRAGMA freelist_count after incremental_vacuum.", "minimum": 0},
+            "fileBytesBefore": {"type": "integer", "description": "Database main file size in bytes before the run.", "minimum": 0},
+            "fileBytesAfter": {"type": "integer", "description": "Database main file size in bytes after the run.", "minimum": 0},
+            "summary": {"type": "string", "description": "The one-line log summary of the run.", "maxLength": 400},
+            "error": {"type": "string", "description": "Why the run stopped; absent when ok.", "maxLength": 500},
+            "backupPath": {"type": "string", "description": "VACUUM INTO backup made before the run (absent when none).", "maxLength": 1000},
+            "backupIntegrity": {"type": "string", "description": "PRAGMA integrity_check of the backup ('ok', or 'failed').", "maxLength": 200}
+          },
+          "required": ["startedAt", "finishedAt", "durationMs", "ok", "trigger", "maxLockMs", "wakeLogDeleted", "watchesDeactivated", "watchesDeleted", "systemMessagesDeleted", "messagesMovedCold", "todosTrimmed", "freelistBefore", "freelistAfter", "fileBytesBefore", "fileBytesAfter", "summary"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["enabled", "hourLocal", "wakeLogDays", "watchesDays", "systemMessageDays", "coldMessageDays", "todoTrimDays", "adoptKeys", "running"],
+      "additionalProperties": false
+    },
+    "retentionRunResult": {
+      "type": "object",
+      "description": "C3 (#157): result of one tick of the retention scheduler action.",
+      "properties": {
+        "ran": {"type": "boolean", "description": "A retention run was made on this tick."},
+        "reason": {"type": "string", "description": "Why not: disabled, running, not-low-peak, ran-today.", "maxLength": 40},
+        "ok": {"type": "boolean", "description": "The run finished every step."},
+        "summary": {"type": "string", "description": "One-line summary (rows per table, duration, longest lock).", "maxLength": 400}
+      },
+      "required": ["ran"],
+      "additionalProperties": false
     }
   },
   "rpc": {
-    "get-state": { "description": "Load current user/profile workbench state, agents, memories, and live host engine availability.", "input": "empty", "output": "stateSnapshot" },
+    "get-state": { "description": "C6A (#154): Load current user/profile workbench shell snapshot (O(1)-bounded): includes all active (non-terminal) todos in full, at most the newest 50 terminal (done/closed) todos in summary state (archivedTodosTotal reports the real terminal count in storage; older terminal cards load via list-archived-todos), active topics (with active todos or isRunning/launching) with at most the newest 20 messages, and inactive topics with messages: [] plus messageCount/messagesOmitted (full/older history loads via list-topic-messages). Pass optional activeTopicId (the open topic) so that topic always carries its newest 20 messages whether or not it is active; the open topic is folded into the etag. Supports optional { ifNoneMatch?: string } conditional polling (C2): omitting input (null/{}) returns stateSnapshot without etag; matching ifNoneMatch short-circuits to { notModified: true, etag, checkedAt }; empty or mismatched ifNoneMatch returns stateSnapshot with etag attached.", "input": "getStateInput", "output": "getStateOutput" },
+    "get-host-capabilities": { "description": "#141: Strictly read-only compatibility self-check reporting Studio host capabilities and active engine differences.", "input": "empty", "output": "hostCapabilitiesOutput" },
+    "get-retention-status": { "description": "C3 (#157): strictly read-only. Retention settings in force and the latest retention run (time, rows per table, longest lock, backup) for Settings → 运行环境 → 数据保留清理. No DB writes.", "input": "empty", "output": "retentionStatusOutput" },
     "get-model-catalog": { "description": "Query live engine models and supported reasoning effort levels.", "input": "modelCatalogInput", "output": "modelCatalogOutput" },
     "get-host-memory": { "description": "Read host Hermes memory sections for reference/import.", "input": "empty", "output": "hostMemoryOutput" },
     "github-auth-status": { "description": "Query live GitHub CLI / PAT auth state and active device-login progress.", "input": "githubAuthStatusInput", "output": "githubAuthStatusOutput" },
@@ -1129,7 +1503,8 @@
     "list-github-repos": { "description": "List or filter repositories accessible via GitHub PAT or local gh CLI.", "input": "listGithubReposInput", "output": "listGithubReposOutput" },
     "upload-chat-file": { "description": "Upload any mainstream file (up to 50MB) for multimodal Chief chat.", "input": "uploadChatFileInput", "output": "uploadChatFileOutput" },
     "complete-onboarding": { "description": "Apply first-run Onboarding Wizard configuration (any primary Chief engine & team preset).", "input": "completeOnboardingInput", "output": "stateSnapshot" },
-    "sync-topic-session": { "description": "Probe live host isWorking status and bidirectionally sync Chief session messages into Ekko ToDo.", "input": "syncTopicSessionInput", "output": "stateSnapshot" },
+    "sync-topic-session": { "description": "Probe live host isWorking status and bidirectionally sync Chief session messages into Ekko ToDo. Optional deep=true scans up to the full tail page budget without stopping at the first known host message id.", "input": "syncTopicSessionInput", "output": "stateSnapshot" },
+    "save-local-chief-reply": { "description": "#139: Save an unmatched held Chief reply into topic_messages (kind='chief') as a local record of the topic, anchored before newer messages sent after createdAt when provided.", "input": "saveLocalChiefReplyInput", "output": "stateSnapshot" },
     "get-topic-context": { "description": "0.9.43: read the Chief session's context window, model and whether the host dispatches slash commands for it. Read-only, answers within about 6 s.", "input": "topicContextInput", "output": "topicContextOutput" },
     "begin-topic-compress": { "description": "0.9.43: take the manual compression lock before the page sends the host's /compress. Refused with a Chinese reason while the Chief runs, is being started or already compresses (the host only compresses an idle session).", "input": "topicContextInput", "output": "beginTopicCompressOutput" },
     "record-topic-command": { "description": "0.9.43: write the outcome of a slash command into the topic as a system message; releases the compression lock for compress/compact.", "input": "recordTopicCommandInput", "output": "stateSnapshot" },
@@ -1148,8 +1523,10 @@
     "read-local-file": { "description": "Read metadata, a UTF-8 preview or a base64 chunk of a host file for in-chat image rendering and file preview.", "input": "readLocalFileInput", "output": "genericObjectOutput" },
     "get-todo-diffs": { "description": "Load the size-clamped diff bodies of one todo (the board snapshot omits them when it would exceed the host JSON limit).", "input": "todoDiffsInput", "output": "genericObjectOutput" },
     "search-workspace": { "description": "Todo #98. One search for the command palette (⌘K/⌘P/⌘J), the board filter, the project workspace and the memory search. Todos match title, #number, branch, tags, builder/reviewer agent name, project name/alias, topic title, spec, last error, timeline events and worker chat; topics match title, brief (goal / progress / next / waiting / blocked) and chat messages; projects match name, alias, GitHub repo, path and description; memories match title and content. Ranked exact title > title prefix > title substring > number > other fields > spec > timeline > chat, ties newest first; SQL-side LIMIT and snippets cut around the hit, so long bodies are never returned. Read-only.", "input": "searchWorkspaceInput", "output": "searchWorkspaceOutput" },
-    "get-todo-detail": { "description": "Since 0.9.68. Load the detail bodies of one todo the board snapshot reduced to a stub (todos[].stubbed): { todoId, spec, plan, diffs, buildChat, timeline, fallbackHistory, evidence, question } read from storage under run.identity (an unknown id or another user/profile throws Todo not found). The value is at most about 400,000 bytes of JSON: when larger it is cut least valuable first (long evidence text to 20,000 characters, worker chat to the newest 12 and then 4 entries, timeline to the newest 20, diff bodies from the first file on marked hunkOmitted, plan to 20,000 bytes, spec to 4,000 characters, evidence text to 2,000 characters) and trimmed lists the cut field names; trimmed is absent when nothing was cut. get-todo-diffs is unchanged and still loads only diff bodies.", "input": "todoDiffsInput", "output": "genericObjectOutput" },
-    "get-session-trace": { "description": "List owned sessions and read the detailed model call, tool call and reasoning timeline of one session.", "input": "sessionTraceInput", "output": "genericObjectOutput" },
+    "get-todo-detail": { "description": "Since 0.9.68 (extended in C6A #154): Load full detail bodies and scalar card metadata of one todo directly from storage under run.identity, working both for stubbed cards in the snapshot and for older terminal cards not present in the snapshot: { todoId, todo, spec, plan, diffs, buildChat, timeline, fallbackHistory, evidence, question, trimmed?, topicProjectMismatch? } (an unknown id or another user/profile throws Todo not found). Bounded to <= 400,000 bytes of JSON.", "input": "todoDiffsInput", "output": "genericObjectOutput" },
+    "list-archived-todos": { "description": "C6A (#154): Keyset-paginated list of summary-state terminal (done/closed) todos ordered by (updated_at DESC, id DESC) using partial index idx_todos_scope_terminal_updated_id without OFFSET. Accepts { cursor?: { updatedAt, id }, limit?: number (default 40, max 100) } and returns { items, nextCursor?, hasMore }.", "input": "listArchivedTodosInput", "output": "listArchivedTodosOutput" },
+    "list-topic-messages": { "description": "C6A (#154): Keyset-paginated list of topic conversation messages ordered by seq DESC in SQL (index idx_topic_msgs_topic_seq_desc, no OFFSET) and returned chronologically (seq ASC) ready to prepend before newer messages. Accepts { topicId, cursor?: { seq }, before?: number, limit?: number (default 40, max 100) } and returns { items, nextCursor?, hasMore }.", "input": "listTopicMessagesInput", "output": "listTopicMessagesOutput" },
+    "get-session-trace": { "description": "List owned sessions (including archived topics' Chief sessions, marked archived) and read the detailed model call, tool call and reasoning timeline of one session via adaptive paginated host reads (<2 MB per request and RPC budget). Since #146, each sessions[] item carries topicTitle (string; the topic's own title for chief sessions, or the managing topic title resolved from td.topicId for build/review sessions, '' when unbound), sessions is capped to the newest 1000 entries, and calls without sessionId also include sessionsTotal (true integer count) and sessionsTruncated (boolean, true when >1000). Trace includes hostStatus ('ok'|'not_found'|'error'|'unsupported'; #141 adds 'unsupported' when the host exposes neither sessions.messages nor sessions.get), optional latestSessionId jump target when not_found, and omittedOversizedCount when any single host row exceeds 2 MB.", "input": "sessionTraceInput", "output": "genericObjectOutput" },
     "save-schedule": { "description": "Create or update a recurring or one-shot wall-clock task schedule.", "input": "saveScheduleInput", "output": "stateSnapshot" },
     "delete-schedule": { "description": "Delete a task schedule rule.", "input": "idInput", "output": "stateSnapshot" },
     "trigger-schedule": { "description": "Manually trigger a scheduled task run immediately.", "input": "idInput", "output": "stateSnapshot" },
@@ -1177,7 +1554,7 @@
     "repair-topic-todos": { "description": "#97. Batch form of repair-todo-topic for one topic: every card with todos.topic_id = topicId whose project is not the topic's project (all of its cards when the topic has no project) is moved to a non-archived topic of its own project, chosen as in repair-todo-topic (Chief topic updated last, else one without a Chief session, else a new topic titled with the project name, autopilot false; one target per project). Per moved card: todos.topic_id (revision + 1), watches from topics that do not own its project ended, a watch from the new topic unless it is done or closed, and the timeline line 归属修复：从话题「<old>」（…）转到项目 <name> 的话题「<new>」. Topic messages: one system message starting with 归属修复：本话题有 <N> 张 in the topic and one starting with 归属修复：<N> 张卡片 in each target topic (not one per card). Cards in phase building, reviewing or merging and cards whose project no longer exists are not moved and are listed in skipped with the reason. dryRun: true stores nothing and answers the same lists (newTopicId and topics[].id are '' for a topic that would be created). Idempotent: a second call moves nothing more (moved and topics empty; cards still in flight stay in skipped). Nothing else is written: messages, sessions, branches, worktrees, diffs, evidence and phases stay. A topic stored without a project that was never adopted is adopted first by a run (project of most of its cards, as on first load), and dryRun judges it as if it had been, storing nothing, so only the cards that are not of the adopted project are moved; a topic the user detached is not adopted and all its cards are moved. A project that was set is never changed by this call. A run (not dryRun) is one transaction (#120, since 0.9.76): the topics created for projects that have none, every moved card with its watches and timeline line, and the topic messages; when a write fails nothing is stored (no card stays moved without the messages that name it, no empty topic), the call throws the error of that write and can be repeated. Throws 话题不存在：<id> for an unknown topic.", "input": "repairTopicTodosInput", "output": "repairTopicTodosOutput" },
     "repair-todo-topic": { "description": "#97. Repair one card whose topic is not a topic of its project (a card stored before the ownership rule, a topic later moved to another project, detached from its project, or deleted). Picks a non-archived topic of the card's project: the most recently updated one with a Chief session, else one without, else a new topic titled with the first 32 characters of the card title, autopilot false. Writes todos.topic_id (revision + 1), ends the card's active watches from topics that are not of its project, adds a watch from the new topic unless the card is done or closed, appends the timeline line 归属修复：从话题「<old>」（属于项目 <name> | 未归属任何项目）转到项目 <name> 的话题「<new>」, and stores one system message starting with 归属修复：#<number> in the old topic (when it still exists) and one in the new topic. Nothing else is written or removed: topic messages, build and review sessions, branch, worktree, diffs, evidence and phase stay. Idempotent: a card that is in a topic of its project is returned unchanged and nothing is written. Throws Todo not found for an unknown id or another user/profile, #<number> 任务正在执行（构建 / 审查 / 合并中），先等当前轮结束或停止后再修 while phase is building, reviewing or merging, and #<number> 所属项目 <id> 已不存在，无法修复话题归属 when the project was removed. The topic that is created when the project has none and every write of the call (todos.topic_id, watches, timeline line, both topic messages) are one transaction (#120, since 0.9.76): when a write fails nothing is stored (no empty topic, no card moved without its messages), the call throws the error of that write and can be repeated. Only this call moves a card; there is no automatic or batch migration.", "input": "repairTodoTopicInput", "output": "stateSnapshot" },
     "retry-merge": { "description": "Since 0.9.48. Put a todo whose merge failed back at the merge gate: phase failed -> review (state event RETRY_MERGE), lastError cleared, gateKind merge (deploy for a deploy card), gateOwner recomputed from the settings as they are now (human for a deploy card, a topic without AUTO, a project without autoMergeAfterReview, a configured test gate whose evidence.testRc is not 0, a non-empty evidence.gateSkipped or an open question; chief otherwise). evidence, branch, worktreePath, snapshotSha and diffs are not written. Only for a card in phase failed with gateKind failed whose lastError starts with 合并失败, with a branch and a worktree directory that exists; otherwise it throws, writes the reason on the card timeline and changes nothing else. A missing worktree is never recreated. Does not merge: todo-action approve_merge / merge_build runs every check again. Refused while another write on the same card is running.", "input": "retryMergeInput", "output": "stateSnapshot" },
-    "todo-action": { "description": "Run a todo lifecycle transition including continue/fresh retries, plan confirm, review, and merge. Since #104 complete is checked on the server like the tool complete_todo: it is rejected with a Chinese reason, and nothing is written, while the card waits for the user's answer or plan approval, and for a code card (kind feature, bug or deploy with a branch or snapshot) in phase review whose worktree has uncommitted entries or whose snapshot, branch tip or worktree HEAD is not an ancestor of the default branch (#N 有未合并改动，请走合并或先取消); question and content cards, and cards in todo or failed, are not checked. An accepted complete writes 标记完成 with actor user. complete, close, a proven merge and a cancel_build that puts the card back to todo end every active watch of the card (todo_watches.active = 0); a done or closed card that is dispatched again or reopened first ends the watches it still has. Since #103 approve_merge checks the review binding as the first step of the merge (see the tool merge_build): a card whose branch is not todo.reviewedSha, or has uncommitted changes, goes back to the merge gate with the reason on lastError and the timeline; a card without reviewedSha is refused once with 再点一次合并即确认 and merged by the second approve_merge on the same HEAD (setting confirmUnreviewedMerge, default true). Since 0.9.49 cancel_build, close and reopen take the per-card write lock like the other actions (a second write on the same card is refused, not queued), and close is refused with 任务正在合并，完成后再操作 while the card is merging. Also since 0.9.49: cancel_build on a card that is done or closed is refused with a Chinese reason and changes nothing (it used to write the card back to todo), close on a done card is refused with a Chinese reason instead of the state machine error, and review writes the card as reviewing before the review run is launched (a launch that fails puts the card back). Instructions to the worker (message_todo, request_changes, answer_question, confirm_plan) answer within about 1500 ms: the same instruction inside 60 s is not dispatched again, one to a busy worker session waits in todo_queue until its turn ends, one refused by the host as already running fails with a readable lastError, and one sent while the card is still starting is refused with a reason. Since Todo #107 an instruction is never dropped by a full build queue: it is stored in todo_queue with the card (phase queued) and sent with the task prompt when the card is started, and message_todo / request_changes to a card that is not building are sent as a follow-up prompt (instruction + report of the round before + task prompt). Since #109 approve_merge never commits uncommitted changes of a card that has a snapshot or a reviewed commit: they refuse the merge (file names in the reason), see the tool merge_build and docs/CONTRACTS.md, Merge atomicity.", "input": "todoActionInput", "output": "stateSnapshot" }
+    "todo-action": { "description": "Run a todo lifecycle transition including continue/fresh retries, plan confirm, review, and merge. Since #134 (0.9.85) answer_question on a card whose question was asked at the merge gate (question.askedFrom.phase review with gateKind merge, deploy, changes or none) only records the answer: the card goes back to that gate (phase review), no worker run is started, kind, spec and evidence (review verdict, test result) are not written; a question asked in any other phase is answered to the worker as before. Since #104 complete is checked on the server like the tool complete_todo: it is rejected with a Chinese reason, and nothing is written, while the card waits for the user's answer or plan approval, and for a code card (kind feature, bug or deploy with a branch or snapshot) in phase review whose worktree has uncommitted entries or whose snapshot, branch tip or worktree HEAD is not an ancestor of the default branch (#N 有未合并改动，请走合并或先取消); question and content cards, and cards in todo or failed, are not checked. An accepted complete writes 标记完成 with actor user. complete, close, a proven merge and a cancel_build that puts the card back to todo end every active watch of the card (todo_watches.active = 0); a done or closed card that is dispatched again or reopened first ends the watches it still has. Since #103 approve_merge checks the review binding as the first step of the merge (see the tool merge_build): a card whose branch is not todo.reviewedSha, or has uncommitted changes, goes back to the merge gate with the reason on lastError and the timeline; a card without reviewedSha is refused once with 再点一次合并即确认 and merged by the second approve_merge on the same HEAD (setting confirmUnreviewedMerge, default true). Since 0.9.49 cancel_build, close and reopen take the per-card write lock like the other actions (a second write on the same card is refused, not queued), and close is refused with 任务正在合并，完成后再操作 while the card is merging. Also since 0.9.49: cancel_build on a card that is done or closed is refused with a Chinese reason and changes nothing (it used to write the card back to todo), close on a done card is refused with a Chinese reason instead of the state machine error, and review writes the card as reviewing before the review run is launched (a launch that fails puts the card back). Instructions to the worker (message_todo, request_changes, answer_question, confirm_plan) answer within about 1500 ms: the same instruction inside 60 s is not dispatched again, one to a busy worker session waits in todo_queue until its turn ends, one refused by the host as already running fails with a readable lastError, and one sent while the card is still starting is refused with a reason. Since Todo #107 an instruction is never dropped by a full build queue: it is stored in todo_queue with the card (phase queued) and sent with the task prompt when the card is started, and message_todo / request_changes to a card that is not building are sent as a follow-up prompt (instruction + report of the round before + task prompt). Since #109 approve_merge never commits uncommitted changes of a card that has a snapshot or a reviewed commit: they refuse the merge (file names in the reason), see the tool merge_build and docs/CONTRACTS.md, Merge atomicity.", "input": "todoActionInput", "output": "stateSnapshot" }
   },
   "tools": {
     "list_projects": { "description": "List registered Git/GitHub projects and policies.", "input": "toolGenericInput", "output": "toolGenericOutput" },
@@ -1191,7 +1568,7 @@
     "get_todo_diff": { "description": "Read size-bounded shadow-index worktree diff and test evidence; long lines/files are truncated and giant generated bundles become stats-only entries. #97: called by a Chief session, the card must belong to the project of the calling topic (own project only); otherwise nothing is done and the tool answers ok: false, error: TOPIC_PROJECT_MISMATCH with the topic to use. Callers that are not a Chief session are not restricted. When the call carries no session identity and several sessions may be making it, it is let through only if every Chief that may be calling owns the card's project; otherwise it answers ok: false, error: CALLER_AMBIGUOUS (无法确定调用方话题，请显式传 topic_id…) and nothing is done, until the Chief repeats it with caller_topic_id (optional string, the id of its own topic). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate keep or cause the CALLER_AMBIGUOUS refusal. #117: read-only, so it stays open to every Chief topic of the card's project, also to one that does not manage the card.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "get_todo_detail": { "description": "#125, since 0.9.81. Read-only detail of one card, for a Chief that is about to take a card of another topic over (watch_todos with take_over): what the card asks for and what happened to it. Tool only: there is no RPC of this name (the page reads the card from the snapshot). It writes nothing: no row of any table, no timeline entry, no message, no wake, no session. Input: todo_id (string, required); caller_topic_id (optional string) as for every tool that names a card. Scope: the same as get_todo_conversation and get_todo_diff. Called by a Chief session, the card must belong to the project of the calling topic, whichever topic of that project manages the card (#117: read-only, so it stays open to every Chief topic of the card's project and is never refused with TODO_TOPIC_NOT_MANAGER); a Chief of another project, or of a topic without a project, gets ok: false, error: TOPIC_PROJECT_MISMATCH with the existing text and no data; a caller that cannot be identified gets CALLER_AMBIGUOUS as for the other tools. Callers that are not a Chief session are not restricted. An unknown or empty todo_id answers ok: false, error: NOT_FOUND, content Todo not found: <id>. Output data: id, number, title, kind, phase, gateOwner, gateKind, projectId, projectName ('' when the project is gone), agentId, reviewerId, tags (string[]), withPlan (boolean), createdAt, updatedAt (ms); spec (string, at most 20,000 characters: the limit of create_todo), specLength (integer, the stored length in characters), specTruncated (boolean, true only when the stored spec is longer than 20,000 characters, which a row written before the write cap can be; spec is then its first 20,000 characters); managingTopic ({ id, title, archived } of todos.topic_id, or null when the card has no topic or the topic no longer exists); timeline (array of { time (ms), event, actor }, oldest first, the latest 50 at most), timelineTotal (integer, the events stored on the card, itself at most 80), timelineTruncated (boolean); topicMessages (array of { id, topicId, topicTitle ('' when that topic is gone), kind (human, chief or system, as stored), text (at most 2,000 characters), textLength (integer, stored length), textTruncated (boolean), createdAt (ms) }, ascending by createdAt, the latest 40 at most), topicMessagesTotal (integer, the real count), topicMessagesTruncated (boolean). topicMessages holds only the rows of topic_messages whose todo_id is this card, of every topic of the account and profile (after a take-over the messages of the previous topic are still returned); a message with todo_id '' (ordinary chat) or with the id of another card is never returned. question ({ title, why, options: [{ label, recommended }] }) is present only while the card waits for the user's answer (question.active); lastError (string) only when not empty; both are left out otherwise. content is a readable summary of the same, not JSON: a head line #<number> <title>（<id>）[<phase> | wait=<gateOwner>/<gateKind> | <projectName>], 管理话题：…, 在等用户答复：… and 最近错误：… when present, Spec: followed by the returned spec (Spec: （空） when empty; a cut spec is followed by （任务书共 <n> 字，已截断，只显示前 20000 字）), 时间线（<n> 条）： or 时间线（共 <total> 条，显示最近 50 条）： with one line per event (MM-DD HH:mm in server local time, the event cut to 200 characters), and 话题里针对本卡的对话（<n> 条）： or （共 <total> 条，显示最近 40 条）： with one line per message ([kind] and the text cut to 300 characters). Which messages carry a card id: the notices the plugin writes for a card, and the user messages marked by create_todo and message_todo (topic_messages.todo_id, see those tools); a user message of ordinary chat, a user message stored by an earlier version and every Chief reply have todo_id '' and are not returned. No stored structure changes and nothing is migrated; earlier versions do not have the tool.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "run_review": { "description": "Dispatch a cross-engine independent read-only review. Since #103 the dispatch first commits what the worktree holds uncommitted (git add -A + commit, as the merge did before) and writes todo.reviewedSha = the full sha of the worktree HEAD; when the review settles with the worktree no longer on that commit (HEAD moved or uncommitted changes), evidence.reviewDrift says why, the timeline gets a warning and the card is handed to the user: the verdict cannot be merged on. Since #103 only VERDICT: APPROVED alone on the last line approves (see docs/CONTRACTS.md, Review integrity): a verdict in a sentence, in quotes, in code, followed by a condition, or the bare word APPROVED is inconclusive; VERDICT: NOT APPROVED, 不通过, 驳回, 需修改, 需要修改 and 不可合并 on that line reject like CHANGES_REQUESTED. The result is written to todo.evidence.reviewVerdict when the review turn ends: approved, changes_requested (read from the last VERDICT: APPROVED / VERDICT: CHANGES_REQUESTED line of the reviewer's last message, ASCII or full-width colon; since 0.9.52 the rejection line may also be written VERDICT: CHANGES REQUESTED or VERDICT: CHANGES-REQUESTED), and since 0.9.49 inconclusive (the turn ended without a VERDICT line, its last VERDICT line names both verdicts, or it ends with VERDICT: APPROVED while a VERDICT: CHANGES_REQUESTED line is also in the message; the reviewer is first asked once for it in the same session, evidence.reviewInconclusiveRetries counts that request and is reset to 0 by every review and build dispatch) or review_failed (the review run failed). inconclusive and review_failed park the card at phase review with gateOwner human and gateKind review_inconclusive / review_failed; they are not a rejection, no rework is due and the Chief is not run for them: call run_review again or leave the decision to the user. #97: called by a Chief session, the card must belong to the project of the calling topic (own project only); otherwise nothing is done and the tool answers ok: false, error: TOPIC_PROJECT_MISMATCH with the topic to use. Callers that are not a Chief session are not restricted. When the call carries no session identity and several sessions may be making it, it is let through only if every Chief that may be calling owns the card's project; otherwise it answers ok: false, error: CALLER_AMBIGUOUS (无法确定调用方话题，请显式传 topic_id…) and nothing is done, until the Chief repeats it with caller_topic_id (optional string, the id of its own topic). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate keep or cause the CALLER_AMBIGUOUS refusal. #117: a card has exactly one managing topic (todos.topic_id). Called by a Chief session of another topic of the card's project the tool does nothing and answers ok: false, error: TODO_TOPIC_NOT_MANAGER with the managing topic to use and how to take the card over (watch_todos with take_over: true, on the user's request only); when the caller cannot be told apart, the call passes only if every Chief that may be calling manages the card, else CALLER_AMBIGUOUS.", "input": "toolGenericInput", "output": "toolGenericOutput" },
-    "ask_user": { "description": "Post a structured question card and park at human gate. #97: called by a Chief session, the card must belong to the project of the calling topic (own project only); otherwise nothing is done and the tool answers ok: false, error: TOPIC_PROJECT_MISMATCH with the topic to use. Callers that are not a Chief session are not restricted. When the call carries no session identity and several sessions may be making it, it is let through only if every Chief that may be calling owns the card's project; otherwise it answers ok: false, error: CALLER_AMBIGUOUS (无法确定调用方话题，请显式传 topic_id…) and nothing is done, until the Chief repeats it with caller_topic_id (optional string, the id of its own topic). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate keep or cause the CALLER_AMBIGUOUS refusal. #117: a card has exactly one managing topic (todos.topic_id). Called by a Chief session of another topic of the card's project the tool does nothing and answers ok: false, error: TODO_TOPIC_NOT_MANAGER with the managing topic to use and how to take the card over (watch_todos with take_over: true, on the user's request only); when the caller cannot be told apart, the call passes only if every Chief that may be calling manages the card, else CALLER_AMBIGUOUS.", "input": "toolGenericInput", "output": "toolGenericOutput" },
+    "ask_user": { "description": "Post a structured question card and park at human gate. Since #134 (0.9.85) the card keeps its kind (before, it was stored as question and came back as feature); the open question is question.active with gateKind question, and question.askedFrom { phase, gateKind, gateOwner } records where the card stood when it asked. #97: called by a Chief session, the card must belong to the project of the calling topic (own project only); otherwise nothing is done and the tool answers ok: false, error: TOPIC_PROJECT_MISMATCH with the topic to use. Callers that are not a Chief session are not restricted. When the call carries no session identity and several sessions may be making it, it is let through only if every Chief that may be calling owns the card's project; otherwise it answers ok: false, error: CALLER_AMBIGUOUS (无法确定调用方话题，请显式传 topic_id…) and nothing is done, until the Chief repeats it with caller_topic_id (optional string, the id of its own topic). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate keep or cause the CALLER_AMBIGUOUS refusal. #117: a card has exactly one managing topic (todos.topic_id). Called by a Chief session of another topic of the card's project the tool does nothing and answers ok: false, error: TODO_TOPIC_NOT_MANAGER with the managing topic to use and how to take the card over (watch_todos with take_over: true, on the user's request only); when the caller cannot be told apart, the call passes only if every Chief that may be calling manages the card, else CALLER_AMBIGUOUS.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "confirm_plan": { "description": "Approve a plan and start implementation. Same rules as message_todo: data.queued when the worker session is busy, data.duplicate for a repeat inside 60 s, data.starting when the launch continues in the background. #97: called by a Chief session, the card must belong to the project of the calling topic (own project only); otherwise nothing is done and the tool answers ok: false, error: TOPIC_PROJECT_MISMATCH with the topic to use. Callers that are not a Chief session are not restricted. When the call carries no session identity and several sessions may be making it, it is let through only if every Chief that may be calling owns the card's project; otherwise it answers ok: false, error: CALLER_AMBIGUOUS (无法确定调用方话题，请显式传 topic_id…) and nothing is done, until the Chief repeats it with caller_topic_id (optional string, the id of its own topic). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate keep or cause the CALLER_AMBIGUOUS refusal. #117: a card has exactly one managing topic (todos.topic_id). Called by a Chief session of another topic of the card's project the tool does nothing and answers ok: false, error: TODO_TOPIC_NOT_MANAGER with the managing topic to use and how to take the card over (watch_todos with take_over: true, on the user's request only); when the caller cannot be told apart, the call passes only if every Chief that may be calling manages the card, else CALLER_AMBIGUOUS.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "message_todo": { "description": "Send follow-up context to a todo worker. Waits for the host to accept the worker run for at most 1500 ms; after that it answers with data.accepted=true and data.starting=true while the launch continues, and the outcome is written to the card timeline. data.queued=true: the worker session was busy and the message waits in todo_queue until its turn ends (no run sent). data.duplicate=true: the same message was accepted less than 60 s ago and was not sent again. Since Todo #107: a message to a card that is not building (review, failed, todo, confirm) starts a new round whose prompt holds three parts, the message under the heading 本轮追加要求（必须逐条完成）, the report of the round before and the full task prompt; a card that is building gets the bare message in its session. data.parked=true: every build slot was taken, the card went to phase queued, no run was sent and the message is stored in todo_queue; it goes out with the task prompt when the card is started (it used to be dropped). An empty message and one longer than 20000 characters are refused with an error and a timeline line (补充指令没有发出), nothing is sent or cut; a message longer than 12000 characters that would have to wait in todo_queue is refused the same way (没有送达). An accepted launch writes the timeline line 本轮由 message_todo 触发，追加要求 N 字 with the first 300 characters of the message. #97: called by a Chief session, the card must belong to the project of the calling topic (own project only); otherwise nothing is done and the tool answers ok: false, error: TOPIC_PROJECT_MISMATCH with the topic to use. Callers that are not a Chief session are not restricted. When the call carries no session identity and several sessions may be making it, it is let through only if every Chief that may be calling owns the card's project; otherwise it answers ok: false, error: CALLER_AMBIGUOUS (无法确定调用方话题，请显式传 topic_id…) and nothing is done, until the Chief repeats it with caller_topic_id (optional string, the id of its own topic). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate keep or cause the CALLER_AMBIGUOUS refusal. #117: a card has exactly one managing topic (todos.topic_id). Called by a Chief session of another topic of the card's project the tool does nothing and answers ok: false, error: TODO_TOPIC_NOT_MANAGER with the managing topic to use and how to take the card over (watch_todos with take_over: true, on the user's request only); when the caller cannot be told apart, the call passes only if every Chief that may be calling manages the card, else CALLER_AMBIGUOUS. #125 (since 0.9.81): after the message is accepted, the user message that started the calling Chief's turn is marked as being about this card (topic_messages.todo_id), under the same conditions as for create_todo: a known caller (identity.sessionId, or exactly one Chief session with message_todo open under its own tool name, also when named by caller_topic_id), a turn started by a user message, a card managed by the caller's own topic, and a message of kind human whose todo_id is still empty (a message already about another card stays with it). Otherwise nothing is linked. The tool output is unchanged.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "merge_build": { "description": "Merge a todo parked at the review gate into the project base branch. Refused unless topic AUTO, project autoMergeAfterReview, an APPROVED review of the current build, a passing test gate, and no deploy redline. Since #103 also refused (for the Chief and the user alike, card back at the merge gate with gateOwner human, reason on lastError and the timeline) when the branch is not the commit that was reviewed: the worktree HEAD or the branch tip differs from todo.reviewedSha (both full shas are in the text), or git status --porcelain is not empty; run_review again to bind the new HEAD. A card without reviewedSha is refused for the Chief while the setting confirmUnreviewedMerge is on (default); the user confirms it on the board. This check runs before, and independently of, the merge proof of #102. Since Todo #102 the merge is proven: before it, the worktree must exist with HEAD on the card's branch and equal to (or containing) the card's snapshotSha; after it, that commit must be an ancestor of the base branch. A failed proof leaves the card failed (lastError starts with 合并失败（merge_verify_failed), keeps the worktree and the branch, and is answered ok: false. The answer follows the returned card: 'Merged #n (...) and marked done.' with data.commitSha, data.merged: true and data.mergeKind (merge_commit, fast_forward, already_merged) only for a done card with evidence.mergeVerify: passed; a card still in merging or taken over by another write is reported as not marked done (data.merged: false, data.commitSha: ''). #97: called by a Chief session, the card must belong to the project of the calling topic (own project only); otherwise nothing is done and the tool answers ok: false, error: TOPIC_PROJECT_MISMATCH with the topic to use. Callers that are not a Chief session are not restricted. When the call carries no session identity and several sessions may be making it, it is let through only if every Chief that may be calling owns the card's project; otherwise it answers ok: false, error: CALLER_AMBIGUOUS (无法确定调用方话题，请显式传 topic_id…) and nothing is done, until the Chief repeats it with caller_topic_id (optional string, the id of its own topic). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate keep or cause the CALLER_AMBIGUOUS refusal. Since #109 the reviewed commit is handed to the merge as its expected HEAD (for a card without reviewedSha: the HEAD that was confirmed), and the merge never commits what a card with a snapshot or a reviewed commit holds uncommitted: a worktree that changed after the check fails the merge with merge_verify_failed (工作树在审查/快照之后有 N 项未提交改动, the first 5 paths listed, or 不是期望合并的提交 with both shas; worktree and branch kept, retry_merge applies), and a card without reviewedSha that has a snapshot and uncommitted changes is refused at the gate (请先提交或清理再合并, or run_review, which commits them). Only a card with neither reviewedSha nor snapshotSha still has uncommitted files committed by the merge, with the timeline line 为无审查快照的卡自动提交了 N 个文件. See docs/CONTRACTS.md, Merge atomicity. #117: a card has exactly one managing topic (todos.topic_id). Called by a Chief session of another topic of the card's project the tool does nothing and answers ok: false, error: TODO_TOPIC_NOT_MANAGER with the managing topic to use and how to take the card over (watch_todos with take_over: true, on the user's request only); when the caller cannot be told apart, the call passes only if every Chief that may be calling manages the card, else CALLER_AMBIGUOUS.", "input": "toolGenericInput", "output": "toolGenericOutput" },
@@ -1218,7 +1595,8 @@
   "commands": {},
   "actions": {
     "reconcile": { "description": "Reconcile active Chief, build, and review sessions and trigger idempotent wakes. Since 0.9.49 a review turn found finished without a VERDICT line is not settled as a rejection: the reviewer is asked once for the verdict in the same session, then the card parks at a human gate (gateKind review_inconclusive).", "input": "emptyObject", "output": "reconcileResult" },
-    "settle": { "description": "Follow-up syncs after a Chief turn ends: first pass about 1s after the turn was seen finished, then up to 3 retries about 2s apart, until a pass adds nothing and the host message tail stopped changing. Repeatable without duplicates (one row per host message id). A successful pass clears the topic's isRunning and activeRunId unless a new turn has started.", "input": "emptyObject", "output": "settleResult" }
+    "settle": { "description": "Follow-up syncs after a Chief turn ends: first pass about 1s after the turn was seen finished, then up to 3 retries about 2s apart, until a pass adds nothing and the host message tail stopped changing. Repeatable without duplicates (one row per host message id). A successful pass clears the topic's isRunning and activeRunId unless a new turn has started.", "input": "emptyObject", "output": "settleResult" },
+    "retention": { "description": "C3 (#157): daily low-peak retention on the plugin scheduler (tick every 15 min; runs inside retentionHourLocal, at most once per 20 h). Order: VACUUM INTO backup + integrity_check (failure aborts before any write) → one-time auto_vacuum=INCREMENTAL + VACUUM → wake_log TTL (topic-adopt:* and keys of unfinished cards kept) → todo_watches zombies off + old dead rows deleted → system receipts past N days deleted (last per topic kept) → other messages past N days / of archived topics gzip-moved to topic_messages_cold (human/chief never deleted) → diff hunks and over-long build chat of cards finished N days ago trimmed (rows kept) → incremental_vacuum(200) steps → wal_checkpoint(TRUNCATE). Batches ≤ 500 rows, each its own short transaction, event loop yielded between batches. synchronous is never changed.", "input": "emptyObject", "output": "retentionRunResult" }
   },
   "events": {
     "board.updated": { "description": "Broadcast state updates to all mounted Ekko ToDo views.", "model": "boardUpdatedEvent", "audience": "plugin" }

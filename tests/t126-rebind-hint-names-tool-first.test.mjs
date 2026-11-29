@@ -97,7 +97,7 @@ async function setup() {
     watches: scalar('SELECT COUNT(*) AS n FROM todo_watches'),
     topics: scalar('SELECT COUNT(*) AS n FROM topics'),
     messages: scalar('SELECT COUNT(*) AS n FROM topic_messages'),
-    wakes: scalar('SELECT COUNT(*) AS n FROM wake_log'),
+    wakes: scalar('SELECT (SELECT COUNT(*) FROM wake_log) + (SELECT COUNT(*) FROM topic_adopt_keys) AS n') /* C3 (#157): topic-adopt rows live in topic_adopt_keys */,
   })
   // Stored state from before #97, written straight into the tables: the card sits in `topic` and is watched by it.
   const moveRaw = (todo, topic) => {

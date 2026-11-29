@@ -782,7 +782,7 @@ export function ProjectWorkspace({
                       </pre>
                     )}
                     {filePreview.truncated && (
-                      <div className="ot-preview-trunc">文件超过 512 KB，当前仅展示前 512 KB 内容。</div>
+                      <div className="ot-preview-trunc">文件超 512 KB，仅示前 512 KB。</div>
                     )}
                   </div>
                 </div>
@@ -806,7 +806,7 @@ export function ProjectWorkspace({
               <MagnifyingGlass size={14} style={{ color: 'var(--ot-muted)', flex: 'none' }} />
               <input
                 className="ot-proj-search-input"
-                placeholder="搜索标题、#编号、任务书、时间线、分支、标签、Agent…"
+                placeholder="搜标题、#编号、分支、标签、Agent…"
                 value={taskQuery}
                 onChange={e => setTaskQuery(e.target.value)}
                 onCompositionStart={() => { searchComposingRef.current = true; setTaskComposing(true) }}

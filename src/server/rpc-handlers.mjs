@@ -1,9 +1,37 @@
-import { registerRpc } from '../../sdk/harness/contracts.mjs'
+import { registerRpc as registerContractRpc, validateModel } from '../../sdk/harness/contracts.mjs'
 import { readLocalFile } from './local-file.mjs'
 
+// #158: an RPC that ends with an abort is logged by the host as a bare "This operation was aborted" (no RPC
+// name, topic, session or run). Each handler is wrapped so the plugin records it with those ids first; the
+// error itself is rethrown unchanged.
+export function withAbortRecord(orchestrator, name, handler) {
+  return async (input, run) => {
+    const startedAt = Date.now()
+    try {
+      return await handler(input, run)
+    } catch (err) {
+      try { orchestrator?.recordRpcAbort?.(run, name, input, err, Date.now() - startedAt) } catch {}
+      throw err
+    }
+  }
+}
+
 export function registerAllRpcs(ctx, contract, orchestrator) {
+  const registerRpc = (c, k, name, handler) => registerContractRpc(c, k, name, withAbortRecord(orchestrator, name, handler))
   return [
-    registerRpc(ctx, contract, 'get-state', async (_input, run) => orchestrator.getSnapshot(run)),
+    ctx.extensions.rpc.register('get-state', withAbortRecord(orchestrator, 'get-state', async (input, run) => {
+      const normalized = input === null || input === undefined ? {} : input
+      validateModel(contract, contract.rpc['get-state'].input, normalized)
+      const out = await orchestrator.getState(run, normalized)
+      if (out && out.notModified === true) {
+        validateModel(contract, 'getStateNotModifiedOutput', out)
+      } else {
+        validateModel(contract, 'stateSnapshot', out)
+      }
+      return validateModel(contract, contract.rpc['get-state'].output, out)
+    })),
+    registerRpc(ctx, contract, 'get-host-capabilities', async (_input, run) => orchestrator.getHostCapabilities(run)),
+    registerRpc(ctx, contract, 'get-retention-status', async (_input, run) => orchestrator.getRetentionStatus(run)),
     registerRpc(ctx, contract, 'get-model-catalog', async (input, run) => orchestrator.getModelCatalog(run, input || {})),
     registerRpc(ctx, contract, 'get-host-memory', async (_input, run) => orchestrator.readHostMemory(run)),
     registerRpc(ctx, contract, 'github-auth-status', async (input, run) => orchestrator.getGithubAuthStatus(run, input || {})),
@@ -14,6 +42,7 @@ export function registerAllRpcs(ctx, contract, orchestrator) {
     registerRpc(ctx, contract, 'upload-chat-file', async (input, run) => orchestrator.uploadChatFile(run, input)),
     registerRpc(ctx, contract, 'complete-onboarding', async (input, run) => orchestrator.completeOnboarding(run, input || {})),
     registerRpc(ctx, contract, 'sync-topic-session', async (input, run) => orchestrator.syncTopicSession(run, input || {})),
+    registerRpc(ctx, contract, 'save-local-chief-reply', async (input, run) => orchestrator.saveLocalChiefReply(run, input)),
     registerRpc(ctx, contract, 'get-topic-context', async (input, run) => orchestrator.getTopicContext(run, input)),
     registerRpc(ctx, contract, 'begin-topic-compress', async (input, run) => orchestrator.beginTopicCompress(run, input)),
     registerRpc(ctx, contract, 'record-topic-command', async (input, run) => orchestrator.recordTopicCommand(run, input)),
@@ -53,6 +82,13 @@ export function registerAllRpcs(ctx, contract, orchestrator) {
     registerRpc(ctx, contract, 'get-todo-diffs', async (input, run) => orchestrator.getTodoDiffs(run, input)),
     registerRpc(ctx, contract, 'search-workspace', async (input, run) => orchestrator.searchWorkspace(run, input || {})),
     registerRpc(ctx, contract, 'get-todo-detail', async (input, run) => orchestrator.getTodoDetail(run, input)),
+    ctx.extensions.rpc.register('list-archived-todos', withAbortRecord(orchestrator, 'list-archived-todos', async (input, run) => {
+      const normalized = input === null || input === undefined ? {} : input
+      validateModel(contract, contract.rpc['list-archived-todos'].input, normalized)
+      const out = await orchestrator.listArchivedTodos(run, normalized)
+      return validateModel(contract, contract.rpc['list-archived-todos'].output, out)
+    })),
+    registerRpc(ctx, contract, 'list-topic-messages', async (input, run) => orchestrator.listTopicMessages(run, input)),
     registerRpc(ctx, contract, 'send-topic-message', async (input, run) => orchestrator.sendTopicMessage(run, input)),
     registerRpc(ctx, contract, 'cancel-topic-queue-item', async (input, run) => orchestrator.cancelTopicQueueItem(run, input)),
     registerRpc(ctx, contract, 'promote-topic-queue-item', async (input, run) => orchestrator.promoteTopicQueueItem(run, input)),

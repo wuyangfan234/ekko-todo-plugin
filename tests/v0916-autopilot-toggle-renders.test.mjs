@@ -21,7 +21,7 @@ test('v0.9.16: a background read that started before a write cannot overwrite th
   const { readFileSync } = await import('node:fs')
   const app = readFileSync(new URL('../src/client/App.jsx', import.meta.url), 'utf8')
   assert.match(app, /const stateEpochRef = useRef\(0\)/)
-  assert.match(app, /const epoch = stateEpochRef\.current\s*\n\s*const next = await ctx\.rpc\.call\('get-state'\)\s*\n\s*if \(epoch !== stateEpochRef\.current\) gate\.queued = true\s*\n\s*else applyNextState\(next\)/)
+  assert.match(app, /const epoch = stateEpochRef\.current\s*\n\s*const next = await ctx\.rpc\.call\('get-state', \{ ifNoneMatch: lastEtagRef\.current(?:, \.\.\.\(openTopicId \? \{ activeTopicId: openTopicId \} : \{\}\))? \}\)\s*\n\s*if \(epoch !== stateEpochRef\.current\) \{\s*\n\s*gate\.queued = true\s*\n\s*\} else if \(next && next\.notModified === true\) \{[\s\S]*?\} else \{\s*\n\s*applyNextState\(next\)\s*\n\s*\}/)
   assert.match(app, /if \(epoch === stateEpochRef\.current\) applyNextState\(next\)/, 'topic sync is guarded too')
   assert.equal((app.match(/stateEpochRef\.current \+= 1/g) || []).length, 4, 'both write paths bump before and after')
 })

@@ -27,6 +27,7 @@ export function computeStateFingerprint(s) {
     s.runtime?.githubCli?.authenticated,
     s.runtime?.githubCli?.username,
     s.counts,
+    s.archivedTodosTotal,
     s.projects?.map(p => `${p.id}:${p.updatedAt}:${p.displayName || ''}:${(p.avatar || '').length}:${p.accent}`),
     s.agents?.map(a => `${a.id}:${a.updatedAt}:${a.roleLabel || ''}:${a.avatar || ''}:${a.maxTurns}:${a.modelConfigs?.length}:${a.cooldowns?.length || 0}`),
     s.memories?.map(m => `${m.id}:${m.updatedAt}:${m.enabled}:${m.pinned}`),
@@ -35,9 +36,11 @@ export function computeStateFingerprint(s) {
     s.topics?.map(t => [
       topicScalarKey(t),
       t.queuedItems?.length || 0,
+      t.queuedItems?.map(q => q?.id || '').join(',') || '',
       t.liveActivity?.activeTool || '',
       t.liveActivity?.toolCount || 0,
       t.messages?.length,
+      t.messages?.map(m => `${m?.id || ''}@${m?.seq || 0}`).join(',') || '',
       // 0.9.42: a launch that fails after the send call answered writes its reason on a message that is
       // already in the list, so the length alone does not change.
       t.messages?.reduce((n, m) => n + (m?.sendError ? 1 : 0), 0) || 0,

@@ -4,7 +4,7 @@ import * as Tabs from '@radix-ui/react-tabs'
 import { X, ListMagnifyingGlass, ArrowLeft, ArrowRight, GitBranch, TerminalWindow, ArrowsClockwise, Stop, GithubLogo, ArrowsLeftRight, CircleNotch, Wrench, Clock, Trash, ChatCircle } from '@phosphor-icons/react'
 import { AgentAvatar, ProjectAvatar } from './AvatarKit.jsx'
 import { DiffViewer } from './DiffViewer.jsx'
-import { LocalAwareText } from './LocalFilePreview.jsx'
+import { LocalAwareHtml, LocalAwareText, renderChatMarkdown } from './LocalFilePreview.jsx'
 import { ENGINE_LABEL, KIND_LABEL, formatModelShort, formatRelativeTime, formatLiveClock, getProjectLabel, getTodoCardStateMeta, isImeComposingEvent, managingTopicOf } from '../utils.js'
 
 // Todo #63: the client-side part of retryMerge's preconditions (orchestrator.mjs): phase failed, gateKind failed,
@@ -18,7 +18,7 @@ export function canRetryMerge(todo) {
 export function RetryMergeAction({ todo, actionsDisabled, pendingAction, onRetryMerge }) {
   if (!onRetryMerge || !canRetryMerge(todo)) return null
   return (
-    <button type="button" className="ot-btn" disabled={actionsDisabled} data-testid="btn-retry-merge" title="不重新构建、不重新审查：保留分支、工作树与上次审查结论，回到合并关口；处理好冲突后再批准合并，合并检查会全部重跑" onClick={onRetryMerge}>
+    <button type="button" className="ot-btn" disabled={actionsDisabled} data-testid="btn-retry-merge" title="保留分支与审查结论，直接重试合并。" onClick={onRetryMerge}>
       {pendingAction === 'retry_merge' ? '回到合并关口中…' : '回到合并关口（保留审查结论）'}
     </button>
   )
@@ -75,33 +75,68 @@ export function ManagingTopicTag({ todo, topics }) {
   )
 }
 
-export function TodoDrawer({ todo: snapTodo, project, topics = [], agents = [], busy, onClose, onAction, onRetryMerge, onOpenSchedule, onOpenTrace, onLoadDiffs, onLoadDetail }) {
+export function TodoDrawer({ todo: snapTodo, todoId = '', project: propProject, projects = [], topics = [], agents = [], busy, onClose, onAction, onRetryMerge, onOpenSchedule, onOpenTrace, onLoadDiffs, onLoadDetail }) {
   const [detail, setDetail] = useState(null)
   const [detailError, setDetailError] = useState('')
   const [detailReload, setDetailReload] = useState(0)
-  const stubbed = Boolean(snapTodo?.stubbed)
-  // A card the board snapshot reduced to a stub carries no spec / chat / diff / timeline; load them on open.
+  const targetTodoId = snapTodo?.id || todoId || ''
+  const stubbed = Boolean(snapTodo ? snapTodo.stubbed : targetTodoId)
+  // Load full details on open both for stubbed cards in the snapshot and for off-snapshot cards (#73, #154).
   useEffect(() => {
     setDetail(null)
     setDetailError('')
-    if (!snapTodo?.id || !stubbed) return
+    if (!targetTodoId || !stubbed) return
     if (!onLoadDetail) { setDetailError('当前页面无法加载卡片详情'); return }
     let alive = true
     Promise.resolve()
-      .then(() => onLoadDetail(snapTodo.id))
+      .then(() => onLoadDetail(targetTodoId))
       .then(res => {
         if (!alive) return
-        if (res && typeof res === 'object' && res.todoId === snapTodo.id) setDetail(res)
+        if (res && typeof res === 'object' && res.todoId === targetTodoId) setDetail(res)
         else setDetailError('服务端没有返回这张卡的详情')
       })
       .catch(err => { if (alive) setDetailError(err?.message || String(err)) })
     return () => { alive = false }
-  }, [snapTodo?.id, snapTodo?.revision, snapTodo?.updatedAt, stubbed, detailReload])
+  }, [targetTodoId, snapTodo?.revision, snapTodo?.updatedAt, stubbed, detailReload])
   const todo = useMemo(() => {
-    if (!snapTodo || !stubbed || !detail || detail.todoId !== snapTodo.id) return snapTodo
-    const { todoId: _id, trimmed, ...fields } = detail
-    return { ...snapTodo, ...fields, evidence: { ...(snapTodo.evidence || {}), ...(fields.evidence || {}) }, stubbed: false, detailTrimmed: Array.isArray(trimmed) ? trimmed : [] }
-  }, [snapTodo, stubbed, detail])
+    if (!targetTodoId) return null
+    if (snapTodo && !stubbed) return snapTodo
+    if (detail && detail.todoId === targetTodoId) {
+      const { todoId: _id, todo: scalarMeta, trimmed, ...fields } = detail
+      const base = snapTodo || scalarMeta || { id: targetTodoId, number: 0, title: targetTodoId, phase: 'done', kind: 'feature', gateOwner: 'none', gateKind: 'none' }
+      return {
+        ...base,
+        ...(scalarMeta || {}),
+        ...fields,
+        evidence: { ...(base.evidence || {}), ...(fields.evidence || {}) },
+        stubbed: false,
+        detailTrimmed: Array.isArray(trimmed) ? trimmed : [],
+      }
+    }
+    if (snapTodo) return snapTodo
+    return {
+      id: targetTodoId,
+      number: '…',
+      title: '正在加载任务详情…',
+      phase: 'done',
+      kind: 'feature',
+      gateOwner: 'none',
+      gateKind: 'none',
+      projectId: '',
+      topicId: '',
+      engine: '',
+      spec: '',
+      plan: '',
+      diffs: [],
+      buildChat: [],
+      timeline: [],
+      fallbackHistory: [],
+      evidence: {},
+      question: { active: false, options: [] },
+      stubbed: true,
+    }
+  }, [targetTodoId, snapTodo, stubbed, detail])
+  const project = propProject || (todo?.projectId ? projects.find(p => p.id === todo.projectId) : null) || null
   const detailState = !todo?.stubbed ? 'ready' : detailError ? 'error' : 'loading'
   const detailNotice = detailState === 'ready' ? null : <TodoDetailNotice state={detailState} error={detailError} onRetry={() => setDetailReload(n => n + 1)} />
   const [tab, setTab] = useState('spec')
@@ -186,7 +221,7 @@ export function TodoDrawer({ todo: snapTodo, project, topics = [], agents = [], 
     <Dialog.Root open={open} onOpenChange={v => { if (!v) onClose() }}>
       <Dialog.Portal>
         <Dialog.Overlay className="ot-overlay" />
-        <Dialog.Content className="ot-drawer ot-drawer--task" data-testid="todo-drawer" onOpenAutoFocus={e => e.preventDefault()}>
+        <Dialog.Content className="ot-drawer ot-drawer--task" data-testid="todo-drawer" data-gate={todo?.gateKind || ''} onOpenAutoFocus={e => e.preventDefault()}>
           {todo && (
             <>
               <div className="ot-dialog-head ot-task-head">
@@ -260,6 +295,7 @@ export function TodoDrawer({ todo: snapTodo, project, topics = [], agents = [], 
                   >
                     <Trash size={16} weight="regular" />
                   </button>
+                  <span className="ot-head-close-sep ot-desktop-only" aria-hidden="true" />
                   <Dialog.Close asChild>
                     <button type="button" className="ot-icon-btn ot-desktop-only" aria-label="关闭">
                       <X size={16} weight="regular" />
@@ -304,7 +340,7 @@ export function TodoDrawer({ todo: snapTodo, project, topics = [], agents = [], 
                       <span className="ot-run-bar-tool">已执行 {todo.liveActivity.toolCount} 次工具调用</span>
                     ) : (
                       <span className="ot-run-bar-sub">
-                        {todo.phase === 'merging' ? '正在执行 Git 合并并清理工作树，卡片已移至「执行中」…' : '正在后台隔离环境持续推进…'}
+                        {todo.phase === 'merging' ? '正在合并分支，卡片已移至执行中…' : '正在后台持续推进…'}
                       </span>
                     )}
                   </div>
@@ -417,19 +453,19 @@ export function TodoDrawer({ todo: snapTodo, project, topics = [], agents = [], 
                   {detailState === 'ready' && (
                     <div>
                       <div style={{ fontSize: 'var(--ot-fs-xs)', fontWeight: 600, color: 'var(--ot-text-2)', marginBottom: 6 }}>任务规格</div>
-                      <LocalAwareText className="ot-pre" text={todo.spec || '（无详细规格说明）'} thumbnails={false} />
+                      <LocalAwareHtml className="ot-pre ot-md ot-drawer-md" html={renderChatMarkdown(todo.spec || '（无详细规格说明）')} thumbnails={false} />
                     </div>
                   )}
                   {todo.evidence?.deliverable && (
                     <div data-testid="todo-deliverable">
                       <div style={{ fontSize: 'var(--ot-fs-xs)', fontWeight: 600, color: 'var(--ot-text-2)', marginBottom: 6 }}>交付成果（文字报告）</div>
-                      <LocalAwareText className="ot-pre" text={todo.evidence.deliverable} thumbnails={false} />
+                      <LocalAwareHtml className="ot-pre ot-md ot-drawer-md" html={renderChatMarkdown(todo.evidence.deliverable)} thumbnails={false} />
                     </div>
                   )}
                   {todo.plan && (
                     <div>
                       <div style={{ fontSize: 'var(--ot-fs-xs)', fontWeight: 600, color: 'var(--ot-text-2)', marginBottom: 6 }}>实施方案</div>
-                      <LocalAwareText className="ot-pre" text={todo.plan} thumbnails={false} />
+                      <LocalAwareHtml className="ot-pre ot-md ot-drawer-md" html={renderChatMarkdown(todo.plan)} thumbnails={false} />
                     </div>
                   )}
                 </Tabs.Content>
@@ -587,7 +623,7 @@ export function TodoDrawer({ todo: snapTodo, project, topics = [], agents = [], 
 
                 {todo.phase === 'failed' && (
                   <>
-                    <button type="button" className="ot-btn" style={{ marginRight: 'auto' }} disabled={actionsDisabled} data-testid="btn-failed-complete" title="工作其实已完成（例如已合并）时，直接把卡片移入已完成" onClick={() => triggerAction('complete', '', '')}>
+                    <button type="button" className="ot-btn" style={{ marginRight: 'auto' }} disabled={actionsDisabled} data-testid="btn-failed-complete" title="已合并或已完成时，直接移入已完成。" onClick={() => triggerAction('complete', '', '')}>
                       {pendingAction === 'complete' ? '提交中…' : '标记完成'}
                     </button>
                     <button type="button" className="ot-btn" disabled={actionsDisabled} onClick={() => triggerAction('retry_fresh', '', '', false, selectedConfigId)}>
@@ -611,7 +647,7 @@ export function TodoDrawer({ todo: snapTodo, project, topics = [], agents = [], 
                 {todo.phase === 'merging' && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-dot-confirm)', fontWeight: 500 }} data-testid="drawer-merging-footer">
                     <CircleNotch size={13} className="ot-spin" />
-                    <span>正在合并分支至 {project?.defaultBranch || 'main'}，完成后将自动移入「已完成」…</span>
+                    <span>正在合并至 {project?.defaultBranch || 'main'}，随后自动完成…</span>
                   </div>
                 )}
 

@@ -90,7 +90,7 @@ export function todoDetailToolResult(db, identity, todo) {
   const projectName = project?.name || ''
   const titles = new Map()
   const topicOf = id => {
-    if (!titles.has(id)) titles.set(id, id ? db.getTopic(userId, profile, id) : null)
+    if (!titles.has(id)) titles.set(id, id ? (typeof db.getTopicMeta === 'function' ? db.getTopicMeta(userId, profile, id) : db.getTopic(userId, profile, id)) : null)
     return titles.get(id)
   }
   const manager = topicOf(todo.topicId || '')
@@ -254,12 +254,12 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     readOnly: true,
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
-      const snap = await orchestrator.getSnapshot(run)
-      const lines = snap.agents.map(a => {
+      const { agents, liveEngines } = orchestrator.listAgentsView(run)
+      const lines = agents.map(a => {
         const fbCount = Math.max(0, (a.modelConfigs?.length || 1) - 1)
         return `${a.id} | ${a.name} | 职责=${a.roleLabel || a.role}(${a.role}) | engine=${a.engine}/${a.mode} | model=${a.provider ? `${a.provider}/` : ''}${a.model || 'default'} | effort=${a.reasoningEffort || 'default'} | fallbacks=${fbCount}(auto=${a.autoFallback}) | sandbox=${a.sandboxMode}`
       })
-      return { ok: true, content: lines.join('\n'), data: { agents: snap.agents, liveEngines: snap.runtime.liveEngines } }
+      return { ok: true, content: lines.join('\n'), data: { agents, liveEngines } }
     },
   })
 
@@ -287,7 +287,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       // A refusal and an empty list always say why: data.topicScopeReason is the structured reason of the topic.
       if (scope.error) return { ok: false, content: scope.error, error: scope.code || 'TOPIC_PROJECT_MISMATCH', ...(scope.topicScopeReason ? { data: { topicScopeReason: scope.topicScopeReason } } : {}) }
       const scopeNote = scope.chief && scope.topicScopeReason ? `\n（${scope.topicScopeReason.message}）` : ''
-      const rows = db.listTodos(run.identity.userId, run.identity.profile, {
+      const rows = db.listTodosLight(run.identity.userId, run.identity.profile, {
         projectId: scope.filter.projectId || undefined,
         topicId: scope.filter.topicId || undefined,
         phase: scope.filter.phase || undefined,
@@ -295,7 +295,12 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       // #117: a Chief is shown which topic manages each card; cards of another topic are read-only for it.
       const titles = new Map()
       const topicTitle = id => {
-        if (!titles.has(id)) titles.set(id, db.getTopic(run.identity.userId, run.identity.profile, id)?.title || '')
+        if (!titles.has(id)) {
+          const meta = typeof db.getTopicMeta === 'function'
+            ? db.getTopicMeta(run.identity.userId, run.identity.profile, id)
+            : db.getTopic(run.identity.userId, run.identity.profile, id)
+          titles.set(id, meta?.title || '')
+        }
         return titles.get(id)
       }
       const managedBy = t => {
@@ -860,26 +865,26 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     readOnly: true,
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
-      const snap = await orchestrator.getSnapshot(run)
-      const chief = snap.agents.find(a => a.id === snap.settings.chiefAgentId) || snap.agents[0]
+      const cfg = orchestrator.getSystemConfigView(run)
+      const chief = cfg.agents.find(a => a.id === cfg.settings.chiefAgentId) || cfg.agents[0]
       const lines = [
         `Chief: ${chief?.name || 'none'} (${chief?.id || ''}) · engine=${chief?.engine || ''} · model=${chief?.model || 'default'} · effort=${chief?.reasoningEffort || 'default'} · fallbacks=${Math.max(0, (chief?.modelConfigs?.length || 1) - 1)}`,
-        `Concurrency: ${snap.concurrency.active}/${snap.concurrency.limit}`,
-        `Charter: ${snap.settings.charter ? `${snap.settings.charter.length} chars` : 'empty'}`,
-        `Authority: ${JSON.stringify(snap.settings.chiefAuthority)}`,
-        `Agents (${snap.agents.length}): ${snap.agents.map(a => `${a.name}[${a.id}:${a.engine}/${a.model || 'default'}/${a.reasoningEffort || 'default'}+${Math.max(0, (a.modelConfigs?.length || 1) - 1)}fb]`).join(', ')}`,
-        `Projects (${snap.projects.length}): ${snap.projects.map(p => `${p.name}[${p.id}${p.githubRepo ? `:${p.githubRepo}` : ''}]`).join(', ') || 'none'}`,
-        `Memories (${snap.memories.length}, enabled=${snap.counts.memories})`,
+        `Concurrency: ${cfg.concurrency.active}/${cfg.concurrency.limit}`,
+        `Charter: ${cfg.settings.charter ? `${cfg.settings.charter.length} chars` : 'empty'}`,
+        `Authority: ${JSON.stringify(cfg.settings.chiefAuthority)}`,
+        `Agents (${cfg.agents.length}): ${cfg.agents.map(a => `${a.name}[${a.id}:${a.engine}/${a.model || 'default'}/${a.reasoningEffort || 'default'}+${Math.max(0, (a.modelConfigs?.length || 1) - 1)}fb]`).join(', ')}`,
+        `Projects (${cfg.projects.length}): ${cfg.projects.map(p => `${p.name}[${p.id}${p.githubRepo ? `:${p.githubRepo}` : ''}]`).join(', ') || 'none'}`,
+        `Memories (${cfg.memories.length}, enabled=${cfg.enabledMemoriesCount})`,
       ]
       return {
         ok: true,
         content: lines.join('\n'),
         data: {
-          settings: snap.settings,
-          agents: snap.agents,
-          projects: snap.projects,
-          memories: snap.memories,
-          liveEngines: snap.runtime.liveEngines,
+          settings: cfg.settings,
+          agents: cfg.agents,
+          projects: cfg.projects,
+          memories: cfg.memories,
+          liveEngines: cfg.liveEngines,
         },
       }
     },
@@ -1210,7 +1215,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     },
     async execute(input, run) {
       const schedules = db.listSchedules(run.identity.userId, run.identity.profile, input?.project_id || '')
-      const todos = db.listTodos(run.identity.userId, run.identity.profile)
+      const todos = db.listTodosLight(run.identity.userId, run.identity.profile)
       const todoById = new Map(todos.map(t => [t.id, t]))
       const lines = schedules.map(s => {
         const td = todoById.get(s.todoId)

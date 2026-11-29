@@ -316,23 +316,31 @@ const unescape = s => s.replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(
 const thinkingTextOf = html => { const m = html.match(/<pre class="ot-thinking-pre">([\s\S]*?)<\/pre>/); return m ? unescape(m[1]) : null }
 const statusBarOf = html => { const m = html.match(/<div class="ot-streaming-bar">([\s\S]*?)<\/div>/); return m ? unescape(m[1].replace(/<[^>]+>/g, '')) : null }
 
-test('rendered: silent retry shows the reasoning once; a status.update retry line shows in the status bar only', async () => {
+test('rendered: silent retry keeps reasoning once in a default-folded thinking box (#140); a status.update retry line empties it and shows in the status bar only', async () => {
   const render = await loadRenderer()
   const buf = newBuf()
   feed(buf, [...chunksOf(BASE, 4).map(reasoning), ...chunksOf(BASE, 5).map(reasoning)])
   let html = render(paneProps({ ...buf, tools: [] }))
-  assert.equal(thinkingTextOf(html), BASE, 'thinking box holds one copy')
-  assert.equal(html.split(BASE).length - 1, 1)
+  assert.equal(buf.reasoning, BASE, 'the buffer holds one copy')
+  assert.ok(html.includes('data-testid="thinking-box"'), 'thinking box rendered (#140)')
+  assert.ok(html.includes('aria-expanded="false"'), 'thinking box defaults to collapsed (#140)')
+  assert.ok(unescape(html).includes(`${BASE.length} 字`), 'character count reflects deduplicated reasoning once')
+  assert.equal(thinkingTextOf(html), null, 'collapsed box does not paint reasoning text')
+  assert.equal(html.split(BASE).length - 1, 0, 'reasoning text stays hidden while collapsed')
 
   const line = '⚠️ Empty response from model — retrying (1/3) in 5.8s'
   feed(buf, [statusUpdate('status', line)])
   html = render(paneProps({ ...buf, tools: [] }))
   assert.ok(statusBarOf(html).includes(line), 'status bar shows the latest status.update')
-  assert.equal(html.split(BASE).length - 1, 0, 'the superseded attempt left the thinking box')
+  assert.equal(buf.reasoning, '', 'the superseded attempt left the buffer')
+  assert.ok(!html.includes('data-testid="thinking-box"'), 'empty reasoning hides the thinking box')
 
   const b2 = newBuf()
   feed(b2, [reasoning(BASE), statusUpdate('compacting', 'Compressing context (42 messages)...')])
   html = render(paneProps({ ...b2, tools: [] }))
-  assert.equal(thinkingTextOf(html), BASE, 'compaction progress keeps the thinking box')
+  assert.equal(b2.reasoning, BASE, 'compaction progress keeps the reasoning in the buffer')
+  assert.ok(html.includes('data-testid="thinking-box"'), 'compaction progress keeps the default-folded thinking box')
+  assert.ok(html.includes('aria-expanded="false"'))
+  assert.equal(thinkingTextOf(html), null)
   assert.ok(statusBarOf(html).includes('Compressing context (42 messages)...'))
 })

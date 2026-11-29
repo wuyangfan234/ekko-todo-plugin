@@ -41,7 +41,7 @@ import {
 import { resolveLaneModes, pickInitialLane, laneIndexFromScroll, PHONE_MAX_WIDTH } from '../layout.js'
 import { matchesQuery, normalizeSearchQuery, todoSearchFields } from '../../shared/search-text.mjs'
 import { groupItems, useWorkspaceSearch } from '../workspace-search.jsx'
-import { LANE_LABEL, confirmLaneCounts, laneEmptyHint, laneEmptyView } from '../trust-view.js'
+import { LANE_LABEL, confirmLaneCounts, doneLaneWindow, laneEmptyHint, laneEmptyView } from '../trust-view.js'
 import { CARD_MOTION, cardMotionProps, diffBoardTransitions, pickBurstOrigin, planCelebration, planLaneEntrance } from '../motion.js'
 import { useCardMotion } from '../use-card-motion.js'
 import { ConfettiLayer } from './ConfettiBurst.jsx'
@@ -215,7 +215,7 @@ const TopicDecisionCard = memo(function TopicDecisionCard({ topic, proj, isCurre
       type="button"
       className={`ot-card ot-decision-card ${isCurrentTopic ? 'is-current-topic' : ''}`}
       onClick={() => onOpenDecision?.(topic.id)}
-      title="点击打开批复确认窗口，选择或填写决定并通知大总管"
+      title="打开批复确认窗口"
       data-testid={`waiting-topic-card-${topic.id}`}
     >
       <div className="ot-decision-card-top">
@@ -272,12 +272,12 @@ export const KanbanCard = memo(function KanbanCard({
   const liveDetailText = td.liveActivity?.activeTool
     ? `执行 ${td.liveActivity.activeTool}${td.liveActivity.toolCount > 0 ? ` · #${td.liveActivity.toolCount}` : ''}`
     : td.liveActivity?.toolCount > 0
-      ? `运行中 · 已调 ${td.liveActivity.toolCount} 次工具`
+      ? `已调 ${td.liveActivity.toolCount} 次工具`
       : td.phase === 'merging'
         ? '正在合并并清理工作树…'
         : td.phase === 'reviewing'
           ? '独立只读审计 Diff 中…'
-          : '隔离工作树持续执行中…'
+          : '持续执行中…'
   void liveTick
 
   const cardClasses = [
@@ -291,26 +291,30 @@ export const KanbanCard = memo(function KanbanCard({
   ].filter(Boolean).join(' ')
 
   return (
-    <m.button
-      layout
+    <m.div
+      layout="position"
       layoutId={`todo-card-${td.id}`}
-      {...cardMotion.motionProps}
-      onAnimationComplete={cardMotion.onAnimationComplete}
-      type="button"
-      draggable
-      onDragStart={e => {
-        e.dataTransfer?.setData('application/x-ekko-todo-card', JSON.stringify({ id: td.id, number: td.number, title: td.title }))
-        if (e.dataTransfer) e.dataTransfer.effectAllowed = 'copy'
-        cardMotion.onDragStart(e)
-      }}
-      onDragEnd={cardMotion.onDragEnd}
-      className={cardClasses}
-      onClick={() => onOpenTodo(td.id)}
-      title="点击查看详情/审批，或直接拖入左侧对话输入框引用给总管"
-      data-testid={`card-${td.id}`}
-      data-phase={td.phase}
-      data-col={colId}
+      transition={cardMotion.layoutTransition}
+      className="ot-card-slot"
     >
+      <m.button
+        {...cardMotion.motionProps}
+        onAnimationComplete={cardMotion.onAnimationComplete}
+        type="button"
+        draggable
+        onDragStart={e => {
+          e.dataTransfer?.setData('application/x-ekko-todo-card', JSON.stringify({ id: td.id, number: td.number, title: td.title }))
+          if (e.dataTransfer) e.dataTransfer.effectAllowed = 'copy'
+          cardMotion.onDragStart(e)
+        }}
+        onDragEnd={cardMotion.onDragEnd}
+        className={cardClasses}
+        onClick={() => onOpenTodo(td.id)}
+        title="打开详情，或拖入左侧输入框引用"
+        data-testid={`card-${td.id}`}
+        data-phase={td.phase}
+        data-col={colId}
+      >
       {isRunning && (
         <span
           className={`ot-card-shimmer ${td.phase === 'reviewing' ? 'is-reviewing' : td.phase === 'merging' ? 'is-merging' : ''}`}
@@ -387,7 +391,8 @@ export const KanbanCard = memo(function KanbanCard({
         </span>
         <ProjectAvatar project={proj} size={18} title={getProjectLabel(proj)} />
       </div>
-    </m.button>
+      </m.button>
+    </m.div>
   )
 })
 
@@ -532,7 +537,7 @@ function TodosFilterPopover({
             <input
               className="ot-input ot-input--sm"
               style={{ paddingLeft: 28 }}
-              placeholder="搜索标题、#编号、任务书、时间线、分支、标签、Agent…"
+              placeholder="搜标题、#编号、分支、标签、Agent…"
               value={filters.search}
               onChange={e => onUpdateFilter('search', e.target.value)}
               onCompositionStart={() => onSearchComposingChange?.(true)}
@@ -552,7 +557,7 @@ function TodosFilterPopover({
               )}
               {(searchStatus.status === 'ready' || searchStatus.status === 'local' || searchStatus.status === 'idle') && (
                 <span>
-                  {searchStatus.shown > 0 ? `看板显示 ${searchStatus.shown} 张命中` : '没有命中的卡片（已搜标题、#编号、任务书、时间线、对话、分支、标签、Agent、项目、话题）'}
+                  {searchStatus.shown > 0 ? `看板显示 ${searchStatus.shown} 张命中` : '没有命中的任务卡片。'}
                   {searchStatus.unloaded > 0 ? `；另有 ${searchStatus.unloaded} 张命中卡未加载到看板，可用 ⌘P 搜索打开` : ''}
                 </span>
               )}
@@ -667,10 +672,18 @@ export const KanbanBoard = memo(function KanbanBoard({
   onRefreshQuotas,
   // Todo #73: cards the board snapshot left out because even their stubs did not fit (state.todosOmitted).
   todosOmitted = 0,
+  // C6A (#154): real total of terminal (done/closed) todos in storage and on-demand pagination callback.
+  archivedTodosTotal = 0,
+  archivedHasMore = false,
+  loadingMoreArchived = false,
+  onLoadMoreArchived,
   // Todo #98: search-workspace (input => Promise). Without it the board filters loaded cards only.
   onSearch,
+  // Optional clock override (ms) for deterministic 7-day done window rendering in tests.
+  now: nowProp,
 }) {
   const [collapsedCols, setCollapsedCols] = useState({})
+  const [showAllDone, setShowAllDone] = useState(false)
   const [searchComposing, setSearchComposing] = useState(false)
   const [recentMoves, setRecentMoves] = useState({})
   const [liveTick, setLiveTick] = useState(0)
@@ -820,14 +833,6 @@ export const KanbanBoard = memo(function KanbanBoard({
     const loaded = new Set(todos.map(td => td.id))
     return serverHits.filter(h => !loaded.has(h.id)).length
   }, [serverHits, todos])
-  const searchStatus = !searchQuery ? null : {
-    status: onSearch ? boardSearch.status : 'local',
-    shown: filtered.length,
-    total: serverHits ? Math.max(boardSearch.result?.groups?.[0]?.total || 0, filtered.length) : filtered.length,
-    unloaded: unloadedSearchHits,
-    error: boardSearch.error,
-    retry: boardSearch.retry,
-  }
 
   // Actionable Topic-level decisions (`waitingOnYou`) surfaced directly in the 待处理 lane
   const waitingTopics = useMemo(() => {
@@ -980,11 +985,31 @@ export const KanbanBoard = memo(function KanbanBoard({
     }
   })
 
-  const doneCount = filtered.filter(td => mapPhaseToColumn(td) === 'done').length
-  const totalRingCount = filtered.length + waitingTopics.length
-
+  const clockNow = Number.isFinite(nowProp) ? nowProp : Date.now()
+  const hasActiveFilters = activeFilterChips.length > 0
+  const bypassDoneWindow = Boolean(filters.search.trim())
+  const loadedTerminalTotal = useMemo(
+    () => (Array.isArray(todos) ? todos.filter(td => td.phase === 'done' || td.phase === 'closed').length : 0),
+    [todos],
+  )
+  const remainingArchivedCount = Math.max(0, Number(archivedTodosTotal || 0) - loadedTerminalTotal)
+  const canLoadMoreArchived = Boolean(onLoadMoreArchived) && !bypassDoneWindow && (remainingArchivedCount > 0 || Boolean(archivedHasMore))
+  const handleLoadMoreArchived = async () => {
+    if (!onLoadMoreArchived || loadingMoreArchived) return
+    const added = await onLoadMoreArchived()
+    if (Array.isArray(added) && added.length > 0 && !showAllDone && !bypassDoneWindow) {
+      const win = doneLaneWindow({ cards: added, now: clockNow })
+      if (win.hidden.length > 0) setShowAllDone(true)
+    }
+  }
   const lanes = COLUMNS.map(col => {
     let cards = sortLaneCards(filtered.filter(td => mapPhaseToColumn(td) === col.id), col.id)
+    let hiddenDoneCount = 0
+    if (col.id === 'done' && !bypassDoneWindow) {
+      const win = doneLaneWindow({ cards, now: clockNow })
+      hiddenDoneCount = win.hidden.length
+      if (!showAllDone) cards = win.shown
+    }
     const laneWaitingTopics = col.id === 'confirm' ? waitingTopics : []
     let humanCount = cards.length
     if (col.id === 'confirm') {
@@ -996,14 +1021,26 @@ export const KanbanBoard = memo(function KanbanBoard({
     return {
       col,
       cards,
+      hiddenDoneCount,
       laneWaitingTopics,
       humanCount,
       totalInLane,
-      // The number next to a lane name is always the number of cards in that lane.
+      // The number next to a lane name is always the number of cards rendered in that lane.
       shownCount: totalInLane,
       hasRunningInLane: col.id === 'doing' && cards.length > 0,
     }
   })
+  const doneCount = lanes.find(l => l.col.id === 'done')?.totalInLane || 0
+  const renderedCardCount = lanes.reduce((sum, l) => sum + l.cards.length, 0)
+  const totalRingCount = lanes.reduce((sum, l) => sum + l.totalInLane, 0)
+  const searchStatus = !searchQuery ? null : {
+    status: onSearch ? boardSearch.status : 'local',
+    shown: renderedCardCount,
+    total: serverHits ? Math.max(boardSearch.result?.groups?.[0]?.total || 0, renderedCardCount) : renderedCardCount,
+    unloaded: unloadedSearchHits,
+    error: boardSearch.error,
+    retry: boardSearch.retry,
+  }
   const laneCounts = Object.fromEntries(lanes.map(l => [l.col.id, l.totalInLane]))
   const attentionCounts = { ...laneCounts, confirm: lanes.find(l => l.col.id === 'confirm')?.humanCount || 0 }
 
@@ -1056,7 +1093,7 @@ export const KanbanBoard = memo(function KanbanBoard({
 
   return (
     <section ref={paneRef} className={`ot-board-pane ${boardExpanded ? 'is-expanded' : ''}`} data-testid="todos-board">
-      <header className="ot-col-bar">
+      <header className={`ot-col-bar ot-board-head ${hasActiveFilters ? 'has-filter-chips' : ''}`}>
         <div className="ot-board-head-left">
           {boardExpanded && (
             <button
@@ -1072,25 +1109,31 @@ export const KanbanBoard = memo(function KanbanBoard({
           )}
           <ProgressRing done={doneCount} total={totalRingCount} />
           <span className="ot-board-title">看板</span>
-          <div className="ot-board-chips-scroll">
-            {activeFilterChips.map(ch => (
-              <button key={ch.key} type="button" className="ot-board-filter-chip" onClick={ch.onClear} title={`清除筛选：${ch.label}`}>
-                {ch.hasGh && <GithubLogo size={11} />}
-                <span>{ch.label}</span>
-                <X size={10.5} />
-              </button>
-            ))}
-          </div>
+          {!isPhone && attentionCounts.confirm > 0 && boardWidth > 0 && boardWidth < 880 && (
+            <button
+              type="button"
+              className="ot-board-jump-btn"
+              onClick={() => {
+                const target = gridRef.current?.querySelector?.('[data-testid="lane-confirm"]')
+                target?.scrollIntoView?.({ behavior: 'smooth', inline: 'start', block: 'nearest' })
+              }}
+              title="滚动到「待处理」列"
+              data-testid="btn-board-jump-confirm"
+            >
+              <span>待处理 {attentionCounts.confirm}</span>
+              <CaretRight size={11} weight="bold" />
+            </button>
+          )}
         </div>
 
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flex: 'none' }}>
+        <div className="ot-board-head-actions">
           {/* Always in the board head. It drives the same `filters.search` (search-workspace fields since #98). */}
           <label className="ot-board-search" data-testid="board-search">
             <MagnifyingGlass size={13} />
             <input
               className="ot-input ot-input--sm"
               type="search"
-              placeholder="搜索标题、#编号、任务书、时间线…"
+              placeholder="搜索任务、#编号…"
               aria-label="搜索看板任务"
               value={filters.search}
               onChange={e => updateFilter('search', e.target.value)}
@@ -1144,6 +1187,18 @@ export const KanbanBoard = memo(function KanbanBoard({
             {boardExpanded ? <ArrowsInSimple size={15} weight="regular" /> : <ArrowsOutSimple size={15} weight="regular" />}
           </button>
         </div>
+
+        {activeFilterChips.length > 0 && (
+          <div className="ot-board-chips-scroll" data-testid="board-filter-chips">
+            {activeFilterChips.map(ch => (
+              <button key={ch.key} type="button" className="ot-board-filter-chip" onClick={ch.onClear} title={`清除筛选：${ch.label}`}>
+                {ch.hasGh && <GithubLogo size={11} />}
+                <span>{ch.label}</span>
+                <X size={10.5} />
+              </button>
+            ))}
+          </div>
+        )}
       </header>
 
       <HomeQuotaStrip
@@ -1182,10 +1237,9 @@ export const KanbanBoard = memo(function KanbanBoard({
           onScroll={handleLaneScroll}
           data-testid="kanban-scroll-container"
         >
-          {lanes.map(({ col, cards, laneWaitingTopics, humanCount, totalInLane, hasRunningInLane }) => {
+          {lanes.map(({ col, cards, hiddenDoneCount, laneWaitingTopics, humanCount, totalInLane, hasRunningInLane }) => {
             const isCollapsed = laneModes[col.id] === 'rail'
             const EmptyIcon = col.emptyIcon
-            const waitNote = col.id === 'confirm' && humanCount > 0 ? '，其中 ' + humanCount + ' 项等你' : ''
             const entrance = isCollapsed ? null : planLaneEntrance({
               ids: cards.map(td => td.id),
               seen: seenCardsRef.current,
@@ -1193,19 +1247,28 @@ export const KanbanBoard = memo(function KanbanBoard({
             })
 
             if (isCollapsed) {
+              const railCountTitle = col.id === 'confirm' && humanCount > 0
+                ? `${col.label} ${totalInLane} 项，其中 ${humanCount} 项等你`
+                : `${col.label} ${totalInLane} 项`
               return (
-                <button
+                <div
                   key={col.id}
-                  type="button"
                   className="ot-lane ot-lane--collapsed"
-                  onClick={() => toggleCol(col.id)}
-                  title={`${col.label} · ${totalInLane}${waitNote}（点击展开）`}
-                  aria-label={`展开「${col.label}」列，${totalInLane} 项${waitNote}`}
                   data-testid={`lane-${col.id}`}
                 >
+                  <button
+                    type="button"
+                    className="ot-lane-fold-btn"
+                    onClick={() => toggleCol(col.id)}
+                    aria-label={`展开「${col.label}」列`}
+                    title={`展开「${col.label}」列`}
+                    data-testid={`lane-unfold-${col.id}`}
+                  >
+                    <CaretRight size={12} weight="bold" />
+                  </button>
                   <span className={`ot-dot ot-dot--${col.dot} ${hasRunningInLane ? 'is-pulsing' : ''}`} />
-                  <span className="ot-lane-count ot-lane-rail-count">{totalInLane}</span>
-                </button>
+                  <span className="ot-lane-count ot-lane-rail-count" data-testid={`lane-count-${col.id}`} title={railCountTitle} aria-label={railCountTitle}>{totalInLane}</span>
+                </div>
               )
             }
 
@@ -1215,12 +1278,7 @@ export const KanbanBoard = memo(function KanbanBoard({
                 className={`ot-lane ${col.id === 'confirm' && humanCount > 0 ? 'ot-lane--attention' : ''} ${hasRunningInLane ? 'ot-lane--active' : ''}`}
                 data-testid={`lane-${col.id}`}
               >
-                <button
-                  type="button"
-                  className="ot-lane-head"
-                  onClick={() => toggleCol(col.id)}
-                  title={`点击折叠「${col.label}」列`}
-                >
+                <div className="ot-lane-head">
                   <span className="ot-lane-title">
                     <span className={`ot-dot ot-dot--${col.dot} ${hasRunningInLane ? 'is-pulsing' : ''}`} />
                     <span>{col.label}</span>
@@ -1240,7 +1298,31 @@ export const KanbanBoard = memo(function KanbanBoard({
                       </span>
                     )}
                   </span>
-                </button>
+                  <span className="ot-lane-head-actions">
+                    {col.id === 'done' && hiddenDoneCount > 0 && (
+                      <button
+                        type="button"
+                        className="ot-lane-window-btn"
+                        onClick={() => setShowAllDone(v => !v)}
+                        title={`还有 ${hiddenDoneCount} 张更早完成的任务`}
+                        aria-pressed={showAllDone}
+                        data-testid="lane-done-window-toggle"
+                      >
+                        {showAllDone ? '近 7 天' : '全部'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ot-lane-fold-btn"
+                      onClick={() => toggleCol(col.id)}
+                      aria-label={`折叠「${col.label}」列`}
+                      title={`折叠「${col.label}」列`}
+                      data-testid={`lane-fold-${col.id}`}
+                    >
+                      <CaretLeft size={12} weight="bold" />
+                    </button>
+                  </span>
+                </div>
 
                 <div className="ot-lane-body">
                   {totalInLane === 0 ? (
@@ -1287,13 +1369,58 @@ export const KanbanBoard = memo(function KanbanBoard({
                       })}
                     </>
                   )}
+                  {col.id === 'done' && (totalInLane > 0 || hiddenDoneCount > 0 || canLoadMoreArchived) && (
+                    <div className="ot-lane-window-body-wrap">
+                      {(totalInLane > 0 || hiddenDoneCount > 0) && (
+                        <div className={`ot-lane-window-row${!(totalInLane > 0 && hiddenDoneCount > 0) ? ' ot-lane-window-row--centered' : ''}`}>
+                          {totalInLane > 0 && (
+                            <span className="ot-lane-window-note">
+                              {bypassDoneWindow
+                                ? '搜索时不受七天限制。'
+                                : showAllDone && hiddenDoneCount > 0
+                                  ? '已显示全部完成的任务。'
+                                  : '已完成仅显示最近七天的。'}
+                            </span>
+                          )}
+                          {hiddenDoneCount > 0 && (
+                            <button
+                              type="button"
+                              className="ot-lane-window-btn ot-lane-window-btn--body"
+                              onClick={() => setShowAllDone(v => !v)}
+                              title={`还有 ${hiddenDoneCount} 张更早完成的任务`}
+                              aria-pressed={showAllDone}
+                              data-testid="lane-done-window-toggle-body"
+                            >
+                              {showAllDone ? '近 7 天' : '全部'}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {canLoadMoreArchived && (
+                        <div className="ot-lane-window-row ot-lane-window-row--archived" data-testid="lane-done-archived-row">
+                          <span className="ot-lane-archived-note" data-testid="lane-done-archived-note">
+                            {remainingArchivedCount > 0 ? `还有 ${remainingArchivedCount} 张更早完成的任务` : '还有更早完成的任务'}
+                          </span>
+                          <button
+                            type="button"
+                            className="ot-lane-window-btn ot-lane-window-btn--body ot-lane-load-more-btn"
+                            disabled={loadingMoreArchived}
+                            onClick={handleLoadMoreArchived}
+                            data-testid="lane-done-load-more"
+                          >
+                            {loadingMoreArchived ? '加载中…' : '加载更多'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {col.id === 'done' && todosOmitted > 0 && (
                     <div
                       className="ot-lane-empty"
                       role="note"
                       data-testid="lane-todos-omitted"
                       data-unloaded-hits={unloadedSearchHits}
-                      title="看板数据超出宿主单次传输上限，最早的卡片未随本次刷新载入；卡片本身仍保存在库里，没有被删除"
+                      title="卡片较多，较早记录未随本次载入，原数据仍保留。"
                     >
                       <span>还有 {todosOmitted} 张卡未加载（超出快照预算）{searchQuery && unloadedSearchHits > 0 ? `，其中 ${unloadedSearchHits} 张命中“${searchQuery}”，可用 ⌘P 搜索打开` : ''}</span>
                     </div>

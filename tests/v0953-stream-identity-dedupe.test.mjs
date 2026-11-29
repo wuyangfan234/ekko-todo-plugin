@@ -416,21 +416,29 @@ const statusBarOf = html => {
   return m ? unescape(m[1].replace(/<[^>]+>/g, '')) : null
 }
 
-test('rendered: after a retry and a duplicated reply stream the pane shows the reasoning once and the reply once', async () => {
+test('rendered: after a retry and a duplicated reply stream the pane shows a default-folded thinking box once (#140) and the reply once', async () => {
   const render = await loadRenderer()
   const buf = newBuf()
   feed(buf, [...charsOf(BASE).map(reasoning), status(RETRY), ...charsOf(BASE).map(reasoning)])
   const retryHtml = render(paneProps({ ...buf, tools: [] }))
-  assert.equal(thinkingTextOf(retryHtml), BASE)
+  assert.equal(buf.reasoning, BASE)
+  assert.ok(retryHtml.includes('data-testid="thinking-box"'), 'thinking box rendered (#140)')
+  assert.ok(retryHtml.includes('aria-expanded="false"'), 'thinking box defaults to collapsed (#140)')
+  assert.ok(unescape(retryHtml).includes(`${BASE.length} 字`), 'character count reflects deduplicated reasoning once')
+  assert.equal(thinkingTextOf(retryHtml), null, 'collapsed box hides reasoning text')
   feed(buf, [status(RETRY)])
   const boundaryHtml = render(paneProps({ ...buf, tools: [] }))
   assert.equal(statusBarOf(boundaryHtml)?.startsWith(RETRY), true, `status bar: ${statusBarOf(boundaryHtml)}`)
+  assert.ok(!boundaryHtml.includes('data-testid="thinking-box"'), 'retry boundary empties reasoning so no thinking box renders')
   assert.equal(thinkingTextOf(boundaryHtml), null, 'the status line is not drawn as a thinking box')
   feed(buf, [...charsOf(BASE).map(reasoning), ...stamped('t1', 0, ['答复一次。']), ...stamped('t1', 0, ['答复一次。'])])
   const html = unescape(render(paneProps({ ...buf, tools: [] })))
-  assert.equal(thinkingTextOf(render(paneProps({ ...buf, tools: [] }))), BASE)
+  assert.equal(buf.reasoning, BASE)
+  assert.ok(html.includes('data-testid="thinking-box"'), 'thinking box remains present when reply arrives')
+  assert.ok(html.includes('aria-expanded="false"'), 'thinking box remains collapsed by default')
+  assert.equal(thinkingTextOf(render(paneProps({ ...buf, tools: [] }))), null)
   assert.equal(html.split('答复一次。').length - 1, 1, 'the reply is on screen once')
-  assert.equal(html.split(BASE).length - 1, 1, 'the reasoning is on screen once')
+  assert.equal(html.split(BASE).length - 1, 0, 'the reasoning stays hidden while collapsed')
 })
 
 // ---------- 7. wiring ----------

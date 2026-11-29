@@ -787,10 +787,10 @@ export function CreateTaskDialog({ open, projects, agents, topics, defaultProjec
     setTopicChoice(pickTaskTopic({ topics, projectId: nextId, preferredTopicId: defaultTopicId }))
   }
 
-  const submit = async e => {
-    e.preventDefault()
+  const submitWith = async (immediateOverride = null) => {
     if (!effectiveProjectId || !title.trim() || busy || submitting) return
     const target = resolveTaskTopic({ topics, projectId: effectiveProjectId, topicChoice: effectiveTopicChoice })
+    const shouldStart = immediateOverride === null ? startImmediately : Boolean(immediateOverride)
     setSubmitting(true)
     setCreateError('')
     // #100 + #101: nothing is cleared or closed until the card exists. A topic that could not be created, a
@@ -804,14 +804,19 @@ export function CreateTaskDialog({ open, projects, agents, topics, defaultProjec
       kind,
       agentId: agentId || '',
       spec: spec.trim(),
-      withPlan,
-      startImmediately,
+      withPlan: shouldStart ? withPlan : false,
+      startImmediately: shouldStart,
     }, { onTopicCreated: setTopicChoice }), '任务没有创建成功，请重试。')
     setSubmitting(false)
     if (!out.ok) { setCreateError(out.error); return }
     setTitle('')
     setSpec('')
     onClose()
+  }
+
+  const submit = async e => {
+    e.preventDefault()
+    await submitWith(null)
   }
 
   return (
@@ -827,7 +832,7 @@ export function CreateTaskDialog({ open, projects, agents, topics, defaultProjec
           </div>
           {projects.length === 0 ? (
             <div className="ot-dialog-body" style={{ alignItems: 'center', textAlign: 'center', padding: '24px 18px' }}>
-              <div style={{ fontSize: 'var(--ot-fs-sm)' }}>创建任务前请先导入 GitHub 仓库或添加本地 Git 项目。</div>
+              <div style={{ fontSize: 'var(--ot-fs-sm)' }}>请先导入仓库或添加本地项目。</div>
               <button type="button" className="ot-btn ot-btn--primary" onClick={() => { onClose(); onNeedProject() }}>
                 去导入项目
               </button>
@@ -869,7 +874,7 @@ export function CreateTaskDialog({ open, projects, agents, topics, defaultProjec
 
                 <label className="ot-check-row" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--ot-fs-sm)', cursor: 'pointer' }}>
                   <input type="checkbox" checked={startImmediately} onChange={e => setStartImmediately(e.target.checked)} />
-                  <span>创建后立即在隔离 Worktree 启动执行</span>
+                  <span>创建后立即派工执行</span>
                 </label>
                 {startImmediately && (
                   <label className="ot-check-row" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--ot-fs-sm)', cursor: 'pointer' }}>
@@ -885,6 +890,17 @@ export function CreateTaskDialog({ open, projects, agents, topics, defaultProjec
               </div>
               <div className="ot-dialog-foot">
                 <button type="button" className="ot-btn" onClick={onClose}>取消</button>
+                {!startImmediately && (
+                  <button
+                    type="button"
+                    className="ot-btn"
+                    disabled={busy || submitting || title.trim().length < 2}
+                    onClick={() => { void submitWith(true) }}
+                    data-testid="btn-submit-and-start"
+                  >
+                    创建并派工
+                  </button>
+                )}
                 <button type="submit" className="ot-btn ot-btn--primary" disabled={busy || submitting || title.trim().length < 2} data-testid="btn-submit-task">{submitting ? '创建中…' : '创建'}</button>
               </div>
             </form>

@@ -49,7 +49,7 @@ export const AVATAR_SPEC = Object.freeze({
   targetSizePx: 128,
   maxDataUrlBytes: 120000,
   acceptAttr: 'image/png,image/jpeg,image/webp',
-  ruleHint: '支持 PNG / JPG / WebP · ≤ 2 MB · 自动居中裁切为 1:1（128×128）',
+  ruleHint: '支持 PNG/JPG/WebP，2 MB 内。',
 })
 
 function hashString(str) {
@@ -152,7 +152,7 @@ export function processAvatarFile(file) {
     }
     const mime = String(file.type || '').toLowerCase()
     if (!AVATAR_SPEC.allowedMimes.includes(mime)) {
-      reject(new Error('仅支持 PNG、JPG、WebP 格式的静态图片（不支持 SVG/GIF）'))
+      reject(new Error('仅支持 PNG/JPG/WebP 静态图。'))
       return
     }
     if (file.size > AVATAR_SPEC.maxInputBytes) {
@@ -432,7 +432,7 @@ export function AvatarPicker({
             type="button"
             className="ot-avatar-trigger-btn"
             onClick={() => setModalOpen(true)}
-            title="点击打开「更换头像」"
+            title="更换头像"
             data-testid="btn-open-avatar-gallery"
           >
             <AgentAvatar avatar={value} role={role} size={compact ? 40 : 48} />

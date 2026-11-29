@@ -18,24 +18,29 @@ export const CARD_MOTION = Object.freeze({
   /** Source card while it is dragged (the rotation stays under 1deg). */
   dragScale: 1.02,
   dragRotateDeg: 0.8,
-  /** Landing after a phase change: starts this many px low, springs to 0 with a small overshoot. */
-  landFromPx: 6,
-  /** First render of a lane: the first `enterStaggerMax` cards come in one after another. */
+  /** Landing after a phase change: tilted hop-in from low + slight shrink, springing past rest once. */
+  landFromPx: 10,
+  landFromScale: 0.96,
+  landFromRotateDeg: -2.6,
+  /** Landing ring pulse duration. Mirrors `--ot-dur-card-land`. */
+  landPulseMs: 820,
+  /** First render of a lane: the first `enterStaggerMax` cards come in one after another, sharing the tilted language. */
   enterStaggerMs: 32,
   enterStaggerMax: 12,
   enterMs: 220,
   enterFromPx: 8,
-  enterFromScale: 0.98,
-  /** How long `is-just-moved` stays on a card. */
-  landedClassMs: 1700,
+  enterFromScale: 0.97,
+  enterFromRotateDeg: -2,
+  /** How long `is-just-moved` stays on a card (clears right after the ring pulse). */
+  landedClassMs: 900,
   /** Reduced motion: the completed card is highlighted this long instead of confetti. */
   doneFlashMs: 150,
 })
 
 /** Release after a press / drag: back to rest on a spring. */
 export const CARD_RELEASE_SPRING = { type: 'spring', stiffness: 520, damping: 26, mass: 0.7 }
-/** Landing spring (damping ratio about 0.47, so it passes 0 by roughly 1px once). */
-export const CARD_LAND_SPRING = { type: 'spring', stiffness: 520, damping: 18, mass: 0.7 }
+/** Landing spring (damping ratio ~0.52: one crisp overshoot across y/scale/rotate, settles under 400ms). */
+export const CARD_LAND_SPRING = { type: 'spring', stiffness: 540, damping: 20, mass: 0.68 }
 
 // Handed to motion/react as they are, so they are plain (unfrozen) objects with a stable identity.
 const HOVER_TWEEN = { duration: CARD_MOTION.hoverMs / 1000, ease: CARD_EASE }
@@ -43,8 +48,18 @@ const PRESS_TWEEN = { duration: CARD_MOTION.pressMs / 1000, ease: CARD_EASE }
 
 const REST = { opacity: 1, y: 0, scale: 1, rotate: 0 }
 const DRAG = { opacity: 1, y: 0, scale: CARD_MOTION.dragScale, rotate: CARD_MOTION.dragRotateDeg }
-const LAND = { opacity: 1, y: [CARD_MOTION.landFromPx, 0], scale: 1, rotate: 0 }
-const ENTER_FROM = { opacity: 0, y: CARD_MOTION.enterFromPx, scale: CARD_MOTION.enterFromScale }
+const LAND = {
+  opacity: 1,
+  y: [CARD_MOTION.landFromPx, 0],
+  scale: [CARD_MOTION.landFromScale, 1],
+  rotate: [CARD_MOTION.landFromRotateDeg, 0],
+}
+const ENTER_FROM = {
+  opacity: 0,
+  y: CARD_MOTION.enterFromPx,
+  scale: CARD_MOTION.enterFromScale,
+  rotate: CARD_MOTION.enterFromRotateDeg,
+}
 const HOVER = { y: CARD_MOTION.hoverLiftPx, transition: HOVER_TWEEN }
 const PRESS = { scale: CARD_MOTION.pressScale, transition: PRESS_TWEEN }
 
@@ -55,17 +70,28 @@ const REST_TRANSITION = {
   scale: CARD_RELEASE_SPRING,
   rotate: CARD_RELEASE_SPRING,
 }
-const LAND_TRANSITION = { ...REST_TRANSITION, y: CARD_LAND_SPRING }
+const LAND_TRANSITION = {
+  ...REST_TRANSITION,
+  y: CARD_LAND_SPRING,
+  scale: CARD_LAND_SPRING,
+  rotate: CARD_LAND_SPRING,
+}
 const STILL_TRANSITION = { duration: 0 }
+const LAYOUT_TRANSITION = { layout: CARD_SPRING }
 const enterTransitions = new Map()
 function enterTransition(delayMs) {
   let t = enterTransitions.get(delayMs)
   if (!t) {
     const tween = { duration: CARD_MOTION.enterMs / 1000, ease: CARD_EASE, delay: delayMs / 1000 }
-    t = { layout: CARD_SPRING, opacity: tween, y: tween, scale: tween, rotate: CARD_RELEASE_SPRING }
+    t = { layout: CARD_SPRING, opacity: tween, y: tween, scale: tween, rotate: tween }
     enterTransitions.set(delayMs, t)
   }
   return t
+}
+
+/** Outer slot transition for cross-lane / sibling layout FLIP, decoupled from inner landing tilt/scale/hop. */
+export function cardLayoutTransition(reduced = false) {
+  return reduced ? STILL_TRANSITION : LAYOUT_TRANSITION
 }
 
 /**

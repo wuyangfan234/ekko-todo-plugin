@@ -36,9 +36,9 @@ export class PluginErrorBoundary extends React.Component {
     const { error, resetKey } = this.state
     if (!error) return <React.Fragment key={resetKey}>{this.props.children}</React.Fragment>
     return (
-      <div role="alert" data-testid="plugin-error-boundary" style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 640 }}>
+      <div role="alert" data-testid="plugin-error-boundary" style={{ padding: 'var(--ot-sp-6)', display: 'flex', flexDirection: 'column', gap: 'var(--ot-sp-2)', maxWidth: 640 }}>
         <strong>Ekko ToDo 界面出错了，数据没有丢失。</strong>
-        <code style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12, opacity: 0.8 }}>
+        <code style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-text-2)' }}>
           {String(error?.message || error).slice(0, 600)}
         </code>
         <div>

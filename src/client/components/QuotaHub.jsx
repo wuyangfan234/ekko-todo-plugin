@@ -476,7 +476,7 @@ export function QuotaHub({
           <div className="ot-hub-empty">
             <Gauge size={26} style={{ color: 'var(--ot-muted)' }} />
             <strong>尚未启用监控源</strong>
-            <p>点击「管理订阅源」按需开启。</p>
+            <p>打开「管理订阅源」按需开启。</p>
             <button type="button" className="ot-btn ot-btn--primary ot-btn--sm" onClick={() => setManagerOpen(true)}>
               管理订阅源
             </button>
@@ -534,7 +534,7 @@ export function QuotaHub({
                     {!snap ? (
                       <div className="ot-quota-status-msg">
                         <Sparkle size={14} />
-                        <span>等待检测，点击刷新或配置密钥</span>
+                        <span>等待检测，请刷新或配置密钥</span>
                       </div>
                     ) : status === 'ok' ? (
                       <>

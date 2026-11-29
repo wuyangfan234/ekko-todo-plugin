@@ -1,7 +1,8 @@
-// 0.9.42: the user's bubble is drawn the moment "send" is pressed, before the server answers.
+// 0.9.42 + #139: the user's bubble is drawn the moment "send" is pressed, before the server answers.
 // Every send gets a nonce made here. The server stores it on the message (or on the queued follow-up) and
-// returns it as `clientNonce`; that is how the bubble drawn here is replaced by the stored one, never
-// shown twice. Pure functions only, so the rules can be tested without a browser.
+// returns it as `clientNonce`; that is how the bubble drawn here is replaced by the stored or queued one,
+// never shown twice and never disappearing while queued. Pure functions only, so the rules can be tested
+// without a browser.
 
 const NONCE_RE = /^[A-Za-z0-9_.:-]{1,64}$/
 
@@ -40,10 +41,14 @@ export function createPendingSend({ nonce, topicId, text, attachments = [], now 
   }
 }
 
+function isQueuedUserItem(q) {
+  return Boolean(q && (!q.kind || q.kind === 'user'))
+}
+
 function serverNonces(topic) {
   const set = new Set()
   for (const m of topic?.messages || []) if (m?.clientNonce) set.add(m.clientNonce)
-  for (const q of topic?.queuedItems || []) if (q?.clientNonce) set.add(q.clientNonce)
+  for (const q of topic?.queuedItems || []) if (isQueuedUserItem(q) && q?.clientNonce) set.add(q.clientNonce)
   return set
 }
 
@@ -70,13 +75,15 @@ export function addPendingSend(pending, entry) {
 }
 
 /**
- * The list the chat draws: stored messages in the server's order, then the unconfirmed sends of this topic.
- * - A stored message appears once, even if the list carries the same id or the same nonce twice.
- * - A send whose nonce the server already holds is not drawn again.
- * - Unconfirmed sends keep the order they were made in (time, then sequence number).
+ * The list the chat draws:
+ * 1. Stored messages in the server's order (`seq ASC, rowid ASC`), deduplicated by id and nonce.
+ * 2. Queued user follow-ups from `topic.queuedItems` (marked `queued: true`, showing "等待发送"),
+ *    so a message sent while Chief is running stays visible in the timeline instead of vanishing.
+ * 3. Unconfirmed sends of this topic not yet present in stored messages or queued items.
  */
 export function mergeOptimisticMessages(topic, pending) {
   const stored = Array.isArray(topic?.messages) ? topic.messages : []
+  const queuedUsers = (Array.isArray(topic?.queuedItems) ? topic.queuedItems : []).filter(isQueuedUserItem)
   const mine = (Array.isArray(pending) ? pending : []).filter(p => p.topicId === topic?.id)
   const seenIds = new Set()
   const seenNonces = new Set()
@@ -86,7 +93,7 @@ export function mergeOptimisticMessages(topic, pending) {
     if (m?.id) seenIds.add(m.id)
     if (m?.clientNonce) seenNonces.add(m.clientNonce)
   }
-  if (!mine.length && !duplicate) return stored
+  if (!mine.length && !queuedUsers.length && !duplicate) return stored
 
   const out = []
   seenIds.clear()
@@ -97,7 +104,25 @@ export function mergeOptimisticMessages(topic, pending) {
     if (m?.clientNonce) seenNonces.add(m.clientNonce)
     out.push(m)
   }
-  for (const q of topic?.queuedItems || []) if (q?.clientNonce) seenNonces.add(q.clientNonce)
+  for (const q of queuedUsers) {
+    const qNonce = q?.clientNonce || ''
+    if (qNonce && seenNonces.has(qNonce)) continue
+    const qId = `queued-${q.id || qNonce || out.length}`
+    if (seenIds.has(qId)) continue
+    seenIds.add(qId)
+    if (qNonce) seenNonces.add(qNonce)
+    out.push({
+      id: qId,
+      queueItemId: q.id || '',
+      topicId: topic?.id || '',
+      kind: 'human',
+      text: optimisticText(q.text, q.attachments),
+      attachments: Array.isArray(q.attachments) ? q.attachments : [],
+      createdAt: Number(q.createdAt || 0),
+      ...(qNonce ? { clientNonce: qNonce } : {}),
+      queued: true,
+    })
+  }
   const waiting = mine
     .filter(p => !seenNonces.has(p.nonce))
     .sort((a, b) => (a.createdAt - b.createdAt) || (a.seq - b.seq))
@@ -122,6 +147,7 @@ export function mergeOptimisticMessages(topic, pending) {
 /**
  * What the bubble shows under it.
  * - 'failed': the message carries a reason (`sendError`).
+ * - 'queued': accepted by the server into `topic_queue` while Chief is busy ("等待发送").
  * - 'sending': drawn by the page, the server has not confirmed it.
  * - 'starting': stored, and the server is still starting the Chief turn for this very message
  *   (`topic.launchingMessageId`).
@@ -129,12 +155,13 @@ export function mergeOptimisticMessages(topic, pending) {
  */
 export function sendStateOf(msg, launchingMessageId = '') {
   if (msg?.sendError) return 'failed'
+  if (msg?.queued) return 'queued'
   if (msg?.pending) return 'sending'
   if (launchingMessageId && msg?.id === launchingMessageId) return 'starting'
   return 'stored'
 }
 
-/** React key that stays the same when the drawn bubble is replaced by the stored message. */
+/** React key that stays the same when the drawn bubble transitions sending -> queued -> stored. */
 export function messageKey(msg) {
   return msg?.clientNonce ? `n-${msg.clientNonce}` : msg?.id
 }

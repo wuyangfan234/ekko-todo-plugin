@@ -259,7 +259,7 @@ export function ScheduleModal({
 
             {projectTodos.length === 0 && onOpenCreateTask && (
               <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span>该项目下还没有任务卡片。</span>
+                <span>该项目下还没有任务。</span>
                 <button
                   type="button"
                   className="ot-link-btn"

@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { normalizeModelConfigs } from './failover.mjs'
 import { createSearchEngine } from './search.mjs'
+import { coldPayloadText, countHumanChief, decodeColdRow, ensureRetentionSchema, isTopicAdoptKey, migrateTopicAdoptKeys, readLastRetentionRun, runRetention as runRetentionOnDb } from './retention.mjs'
 import { matchesQuery, normalizeSearchQuery } from '../shared/search-text.mjs'
 import { DEFAULT_QUOTA_PROVIDERS, maskSecret } from './quota-engine.mjs'
 import { MAX_SCHEDULES, computeNextRunAt, normalizeScheduleInput } from './schedule-engine.mjs'
@@ -200,6 +201,8 @@ export function createDatabase(dataDir, options = {}) {
   }
   const db = new DatabaseSync(dbPath)
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
+  // C1 (#152): read-only-safe SQLite PRAGMA tuning (WAL + NORMAL; auto_vacuum intentionally untouched).
+  db.exec('PRAGMA synchronous = NORMAL; PRAGMA cache_size = -32768; PRAGMA mmap_size = 67108864; PRAGMA temp_store = MEMORY;')
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (
@@ -326,6 +329,8 @@ export function createDatabase(dataDir, options = {}) {
       tools_json TEXT NOT NULL DEFAULT '[]',
       host_message_id TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 0,
+      pending_bind INTEGER NOT NULL DEFAULT 0,
       FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE
     );
 
@@ -461,6 +466,10 @@ export function createDatabase(dataDir, options = {}) {
     // The insert below also checks for an existing row, so a missing index does not bring duplicates back.
     options.log?.warn?.('Could not add the unique host message index', { error: err?.message })
   }
+  // #139: conversation timeline sequence per topic (replaces pure wall-clock ordering).
+  ensureColumn(db, 'topic_messages', 'seq', 'INTEGER NOT NULL DEFAULT 0')
+  ensureColumn(db, 'topic_messages', 'pending_bind', 'INTEGER NOT NULL DEFAULT 0')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_topic_msgs_seq ON topic_messages(topic_id, seq ASC)')
   ensureColumn(db, 'todos', 'created_by', "TEXT NOT NULL DEFAULT 'chief'")
   ensureColumn(db, 'todos', 'tags_json', "TEXT NOT NULL DEFAULT '[]'")
   // #103: full sha of the worktree HEAD the current review was dispatched on (additive; '' on existing rows =
@@ -492,6 +501,24 @@ export function createDatabase(dataDir, options = {}) {
   // #103: a merge of a card without a review snapshot (todos.reviewed_sha empty) asks the user first
   // (additive; existing rows get 1 = ask).
   ensureColumn(db, 'settings', 'confirm_unreviewed_merge', 'INTEGER NOT NULL DEFAULT 1')
+  // C1 (#152): idempotent composite indexes for common filter/sort paths on todos & topic_messages.
+  // C2 (#153): covering/partial indexes so getSnapshotFingerprint stays <= 2 ms without touching overflow pages.
+  // C6A (#154): partial/keyset indexes so shell get-state, list-archived-todos, and list-topic-messages avoid TEMP B-TREE.
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_phase_updated ON todos(user_id, profile, phase, updated_at DESC, number DESC);
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_project_updated ON todos(user_id, profile, project_id, updated_at DESC, number DESC);
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_topic_updated ON todos(user_id, profile, topic_id, updated_at DESC, number DESC);
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_terminal_updated_id ON todos(user_id, profile, updated_at DESC, id DESC) WHERE phase IN ('done', 'closed');
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_active_updated ON todos(user_id, profile, updated_at DESC, number DESC) WHERE phase NOT IN ('done', 'closed');
+    CREATE INDEX IF NOT EXISTS idx_todos_scope_topic_proj_upd ON todos(user_id, profile, topic_id, project_id, updated_at) WHERE topic_id != '';
+    CREATE INDEX IF NOT EXISTS idx_todos_rev_scope ON todos(user_id, profile, revision, updated_at) WHERE revision >= 0;
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_todo ON topic_messages(user_id, profile, todo_id, created_at DESC) WHERE todo_id != '';
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_scope_seq ON topic_messages(user_id, profile, seq, host_message_id);
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_topic_seq_desc ON topic_messages(user_id, profile, topic_id, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_send_err ON topic_messages(user_id, profile, id, send_error) WHERE send_error != '';
+    CREATE INDEX IF NOT EXISTS idx_topic_msgs_qtodo ON topic_messages(user_id, profile, id, question_todo_id) WHERE question_todo_id != '';
+    CREATE INDEX IF NOT EXISTS idx_todo_watches_scope_active ON todo_watches(user_id, profile, topic_id, todo_id) WHERE active = 1;
+  `)
   db.exec(`
     CREATE TABLE IF NOT EXISTS todo_counters (
       user_id INTEGER NOT NULL,
@@ -513,6 +540,7 @@ export function createDatabase(dataDir, options = {}) {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_topic_queue_topic ON topic_queue(topic_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_topic_queue_scope ON topic_queue(user_id, profile, created_at);
 
     -- 0.9.42: worker instructions that arrived while the todo's build session was busy; drained in order
     -- when that run finishes (see orchestrator settleWorkerRunInner).
@@ -640,6 +668,28 @@ export function createDatabase(dataDir, options = {}) {
     // bring a second managing topic back.
     watchConvergence = { deactivate: [], repoint: [], error: err?.message || String(err) }
     options.log?.warn?.('Could not store the one-managing-topic rule for card watches', { error: err?.message })
+  }
+
+  // C3 (#157): retention tables, then the topic-adopt sentinels leave wake_log for topic_adopt_keys (one
+  // transaction, every key checked in the new table before the commit; a failed check keeps them in wake_log,
+  // where hasWakeKey still reads them). Space reclamation and the retention run itself happen later, in the
+  // daily `retention` scheduler action, never at open.
+  let adoptMigration = { found: 0, moved: 0, missing: 0, verified: true, adoptKeysTotal: 0, error: '' }
+  // The C3 tables are part of the schema (paging and seq allocation read topic_messages_cold): created outside
+  // the try, so a failure stops the open instead of leaving later statements without their table.
+  ensureRetentionSchema(db)
+  // C3 rework: SQL access to the text of a cold (gzip) row, for search-workspace. Deterministic: same payload,
+  // same text. Registered on this connection only (search runs on it).
+  db.function('ekko_cold_text', { deterministic: true }, coldPayloadText)
+  try {
+    adoptMigration = { ...migrateTopicAdoptKeys(db), error: '' }
+    if (adoptMigration.found) {
+      const level = adoptMigration.verified ? 'info' : 'warn'
+      options.log?.[level]?.('[retention] topic-adopt sentinels moved out of wake_log', adoptMigration)
+    }
+  } catch (err) {
+    adoptMigration = { ...adoptMigration, verified: false, error: err?.message || String(err) }
+    options.log?.warn?.('[retention] could not move the topic-adopt sentinels; wake_log keeps them', { error: err?.message })
   }
 
   // Clean up legacy Magpie / external CodexBar entries on startup (v0.9.0 native quota migration)
@@ -876,10 +926,128 @@ export function createDatabase(dataDir, options = {}) {
       tools: safeJsonParse(row.tools_json, []),
       hostMessageId: row.host_message_id,
       createdAt: row.created_at,
+      seq: Number(row.seq || 0),
       // Present only when set, so rows stored before 0.9.42 look exactly as they did.
       ...(row.client_nonce ? { clientNonce: row.client_nonce } : {}),
       ...(row.send_error ? { sendError: row.send_error } : {}),
     }
+  }
+
+  // C1 (#152): explicit column projections to prevent SELECT * read amplification on large TEXT/JSON columns.
+  const TOPIC_COLUMNS = [
+    'id', 'project_id', 'title', 'is_user_named', 'pinned', 'archived', 'brief_json',
+    'last_error', 'active_config_id', 'autopilot', 'chief_session_id', 'active_run_id',
+    'is_running', 'last_digest_at', 'chief_idle_json', 'created_at', 'updated_at',
+  ].join(', ')
+
+  const TOPIC_MESSAGE_COLUMNS = [
+    'id', 'topic_id', 'kind', 'text', 'attachments_json', 'duration_ms', 'todo_id',
+    'question_todo_id', 'progress_notice', 'tools_json', 'host_message_id',
+    'created_at', 'seq', 'client_nonce', 'send_error',
+  ].join(', ')
+
+  const TODO_SCALAR_COLUMNS = [
+    'id', 'project_id', 'topic_id', 'number', 'title', 'kind', 'created_by', 'tags_json',
+    'phase', 'gate_owner', 'gate_kind', 'with_plan', 'agent_id', 'reviewer_id', 'engine',
+    'active_config_id', 'branch', 'worktree_path', 'base_commit', 'snapshot_sha',
+    'reviewed_sha', 'build_session_id', 'build_run_id', 'review_session_id', 'review_run_id',
+    'last_error', 'revision', 'created_at', 'updated_at',
+  ].join(', ')
+
+  const TODO_DETAIL_COLUMNS = [
+    'spec', 'plan', 'evidence_json', 'question_json',
+    'diffs_json', 'build_chat_json', 'timeline_json', 'fallback_history_json',
+  ].join(', ')
+
+  const TODO_FULL_COLUMNS = `${TODO_SCALAR_COLUMNS}, ${TODO_DETAIL_COLUMNS}`
+
+  // OCTET_LENGTH reads byte sizes straight from SQLite's record header without traversing overflow pages.
+  const TODO_LIGHT_BYTE_EXPRS = [
+    'OCTET_LENGTH(diffs_json) AS diffs_bytes',
+    'OCTET_LENGTH(build_chat_json) AS build_chat_bytes',
+    'OCTET_LENGTH(spec) AS spec_bytes',
+    'OCTET_LENGTH(plan) AS plan_bytes',
+    'OCTET_LENGTH(evidence_json) AS evidence_bytes',
+    'OCTET_LENGTH(timeline_json) AS timeline_bytes',
+    'OCTET_LENGTH(question_json) AS question_bytes',
+    'OCTET_LENGTH(fallback_history_json) AS fallback_history_bytes',
+  ].join(', ')
+
+  const TODO_LIGHT_COUNT_EXPRS = [
+    "CASE WHEN diffs_json = '[]' OR diffs_json = '' THEN 0 WHEN json_valid(diffs_json) AND json_type(diffs_json) = 'array' THEN json_array_length(diffs_json) ELSE 0 END AS diff_count",
+    "CASE WHEN build_chat_json = '[]' OR build_chat_json = '' THEN 0 WHEN json_valid(build_chat_json) AND json_type(build_chat_json) = 'array' THEN json_array_length(build_chat_json) ELSE 0 END AS build_chat_count",
+    "CASE WHEN timeline_json = '[]' OR timeline_json = '' THEN 0 WHEN json_valid(timeline_json) AND json_type(timeline_json) = 'array' THEN json_array_length(timeline_json) ELSE 0 END AS timeline_count",
+  ].join(', ')
+
+  function mapTodoScalars(row) {
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      topicId: row.topic_id,
+      number: row.number,
+      title: row.title,
+      kind: row.kind,
+      createdBy: row.created_by || 'chief',
+      tags: safeJsonParse(row.tags_json, []),
+      phase: row.phase,
+      gateOwner: row.gate_owner,
+      gateKind: row.gate_kind,
+      withPlan: Boolean(row.with_plan),
+      agentId: row.agent_id,
+      reviewerId: row.reviewer_id,
+      engine: row.engine,
+      activeConfigId: row.active_config_id || '',
+      branch: row.branch,
+      worktreePath: row.worktree_path,
+      baseCommit: row.base_commit,
+      snapshotSha: row.snapshot_sha,
+      reviewedSha: row.reviewed_sha || '',
+      buildSessionId: row.build_session_id,
+      buildRunId: row.build_run_id,
+      reviewSessionId: row.review_session_id,
+      reviewRunId: row.review_run_id,
+      lastError: row.last_error,
+      revision: row.revision,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }
+  }
+
+  function mapTodoLight(row, { includeCounts = false } = {}) {
+    if (!row) return null
+    const diffsBytes = Number(row.diffs_bytes || 0)
+    const buildChatBytes = Number(row.build_chat_bytes || 0)
+    const specBytes = Number(row.spec_bytes || 0)
+    const planBytes = Number(row.plan_bytes || 0)
+    const evidenceBytes = Number(row.evidence_bytes || 0)
+    const timelineBytes = Number(row.timeline_bytes || 0)
+    const questionBytes = Number(row.question_bytes || 0)
+    const fallbackHistoryBytes = Number(row.fallback_history_bytes || 0)
+    const out = {
+      ...mapTodoScalars(row),
+      hasDiffs: includeCounts ? Number(row.diff_count || 0) > 0 : diffsBytes > 2,
+      hasBuildChat: includeCounts ? Number(row.build_chat_count || 0) > 0 : buildChatBytes > 2,
+      hasPlan: planBytes > 0,
+      hasSpec: specBytes > 0,
+      hasTimeline: includeCounts ? Number(row.timeline_count || 0) > 0 : timelineBytes > 2,
+      hasFallbackHistory: fallbackHistoryBytes > 2,
+      detailBytes: {
+        diffs: diffsBytes,
+        buildChat: buildChatBytes,
+        spec: specBytes,
+        plan: planBytes,
+        evidence: evidenceBytes,
+        timeline: timelineBytes,
+        question: questionBytes,
+        fallbackHistory: fallbackHistoryBytes,
+      },
+    }
+    if (includeCounts) {
+      out.diffCount = Number(row.diff_count || 0)
+      out.buildChatCount = Number(row.build_chat_count || 0)
+      out.timelineCount = Number(row.timeline_count || 0)
+    }
+    return out
   }
 
   function mapTodo(row) {
@@ -923,6 +1091,12 @@ export function createDatabase(dataDir, options = {}) {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }
+  }
+
+  /** Strictly read-only settings lookup (returns null when no row exists, never inserts). */
+  function peekSettings(userId, profile) {
+    const row = db.prepare('SELECT * FROM settings WHERE user_id = ? AND profile = ?').get(userId, profile)
+    return row ? mapSettings(row) : null
   }
 
   function getSettings(userId, profile, defaults = {}) {
@@ -1708,24 +1882,137 @@ export function createDatabase(dataDir, options = {}) {
     }
   }
 
-  function listTopics(userId, profile, { includeArchived = true } = {}) {
+  function listTopics(userId, profile, { includeArchived = true, includeMessages = true, maxMessages = 0 } = {}) {
     const sql = includeArchived
-      ? 'SELECT * FROM topics WHERE user_id = ? AND profile = ? ORDER BY archived ASC, pinned DESC, updated_at DESC'
-      : 'SELECT * FROM topics WHERE user_id = ? AND profile = ? AND archived = 0 ORDER BY pinned DESC, updated_at DESC'
+      ? `SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? ORDER BY archived ASC, pinned DESC, updated_at DESC`
+      : `SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? AND archived = 0 ORDER BY pinned DESC, updated_at DESC`
     const rows = db.prepare(sql).all(userId, profile)
-    const msgStmt = db.prepare('SELECT * FROM topic_messages WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC')
     const watchStmt = db.prepare('SELECT todo_id FROM todo_watches WHERE topic_id = ? AND active = 1 ORDER BY created_at DESC')
-    return rows.map(r => mapTopicRow(
-      r,
-      msgStmt.all(r.id).map(mapMessage),
-      watchStmt.all(r.id).map(w => w.todo_id),
-    ))
+    if (!includeMessages) {
+      return rows.map(r => mapTopicRow(r, [], watchStmt.all(r.id).map(w => w.todo_id)))
+    }
+    const cap = Math.max(0, Math.floor(Number(maxMessages) || 0))
+    const msgStmt = cap > 0
+      ? db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE topic_id = ? ORDER BY seq DESC, rowid DESC LIMIT ?`)
+      : db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE topic_id = ? ORDER BY seq ASC, rowid ASC`)
+    return rows.map(r => {
+      const msgs = cap > 0
+        ? msgStmt.all(r.id, cap).reverse().map(mapMessage)
+        : msgStmt.all(r.id).map(mapMessage)
+      return mapTopicRow(r, msgs, watchStmt.all(r.id).map(w => w.todo_id))
+    })
+  }
+
+  function listTopicsForSnapshot(userId, profile, { includeArchived = true, maxMessages = 20, activeTopicIds = null, runningSessionIds = null } = {}) {
+    const sql = includeArchived
+      ? `SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? ORDER BY archived ASC, pinned DESC, updated_at DESC`
+      : `SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? AND archived = 0 ORDER BY pinned DESC, updated_at DESC`
+    const rows = db.prepare(sql).all(userId, profile)
+    const cap = Math.max(0, Math.floor(Number(maxMessages) || 0))
+    const activeSet = activeTopicIds instanceof Set ? activeTopicIds : null
+    const runningSet = runningSessionIds instanceof Set ? runningSessionIds : null
+
+    // Batch message counts, active watches, and topic queues in O(1) queries (no N+1 per-topic scans).
+    const messageCounts = new Map()
+    for (const c of db.prepare('SELECT topic_id, COUNT(*) AS n FROM topic_messages WHERE user_id = ? AND profile = ? GROUP BY topic_id').all(userId, profile)) {
+      messageCounts.set(c.topic_id, Number(c.n || 0))
+    }
+    const watchesByTopic = new Map()
+    for (const w of db.prepare('SELECT topic_id, todo_id FROM todo_watches WHERE user_id = ? AND profile = ? AND active = 1 ORDER BY created_at DESC').all(userId, profile)) {
+      let list = watchesByTopic.get(w.topic_id)
+      if (!list) { list = []; watchesByTopic.set(w.topic_id, list) }
+      list.push(w.todo_id)
+    }
+    const queuesByTopic = new Map()
+    for (const q of db.prepare('SELECT * FROM topic_queue WHERE user_id = ? AND profile = ? ORDER BY created_at ASC, rowid ASC').all(userId, profile)) {
+      let list = queuesByTopic.get(q.topic_id)
+      if (!list) { list = []; queuesByTopic.set(q.topic_id, list) }
+      list.push(mapQueueRow(q))
+    }
+
+    const msgStmt = db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE user_id = ? AND profile = ? AND topic_id = ? ORDER BY seq DESC LIMIT ?`)
+    const topics = rows.map(r => {
+      const total = messageCounts.get(r.id) || 0
+      const isActive = activeSet === null
+        ? true
+        : (Boolean(r.is_running) || activeSet.has(r.id) || Boolean(runningSet && r.chief_session_id && runningSet.has(r.chief_session_id)))
+      const msgs = (isActive && cap > 0 && total > 0)
+        ? msgStmt.all(userId, profile, r.id, cap).reverse().map(mapMessage)
+        : []
+      return mapTopicRow(r, msgs, watchesByTopic.get(r.id) || [])
+    })
+    return { topics, messageCounts, queuesByTopic }
+  }
+
+  /**
+   * C6A (#154): Keyset-paginated topic messages ordered by seq DESC in SQL (ZERO OFFSET),
+   * returned in ascending chronological seq order ready to prepend before newer messages.
+   */
+  const coldPageStmt = db.prepare('SELECT seq, payload FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND topic_id = ? ORDER BY seq DESC LIMIT ?')
+  const coldPageBeforeStmt = db.prepare('SELECT seq, payload FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND topic_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?')
+  function listTopicMessagesPage(userId, profile, topicId, { cursor = null, before = null, limit = 40 } = {}) {
+    const owned = db.prepare('SELECT 1 AS hit FROM topics WHERE user_id = ? AND profile = ? AND id = ?').get(userId, profile, topicId)
+    if (!owned) throw new Error(`Topic not found: ${topicId}`)
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 40)))
+    const cursorSeq = cursor && typeof cursor === 'object' && Number.isInteger(cursor.seq) && cursor.seq > 0 ? cursor.seq : null
+    const beforeSeq = cursorSeq !== null
+      ? cursorSeq
+      : (Number.isInteger(before) && before > 0 ? before : null)
+    const rows = beforeSeq !== null
+      ? db.prepare(`
+          SELECT ${TOPIC_MESSAGE_COLUMNS}
+          FROM topic_messages
+          WHERE user_id = ? AND profile = ? AND topic_id = ? AND seq < ?
+          ORDER BY seq DESC
+          LIMIT ?
+        `).all(userId, profile, topicId, beforeSeq, safeLimit + 1)
+      : db.prepare(`
+          SELECT ${TOPIC_MESSAGE_COLUMNS}
+          FROM topic_messages
+          WHERE user_id = ? AND profile = ? AND topic_id = ?
+          ORDER BY seq DESC
+          LIMIT ?
+        `).all(userId, profile, topicId, safeLimit + 1)
+    // C3 (#157): messages moved to topic_messages_cold (gzip) are read on the same keyset EVERY time, also when
+    // the hot page is full: hot and cold rows interleave by seq (an archived topic keeps its system receipts hot
+    // and moves human/chief cold), so both sides give their newest safeLimit + 1 below the cursor, merged by
+    // seq DESC and cut to safeLimit + 1. The cold column `seq` is authoritative (seq shifts update it, not the
+    // payload). Index: idx_topic_msgs_cold_seq(user_id, profile, topic_id, seq DESC).
+    const cold = (beforeSeq !== null
+      ? coldPageBeforeStmt.all(userId, profile, topicId, beforeSeq, safeLimit + 1)
+      : coldPageStmt.all(userId, profile, topicId, safeLimit + 1))
+      .map(r => { try { return decodeColdRow(r) } catch { return null } })
+      .filter(Boolean)
+    const merged = [...rows, ...cold]
+      .sort((a, b) => Number(b.seq || 0) - Number(a.seq || 0))
+      .slice(0, safeLimit + 1)
+    const hasMore = merged.length > safeLimit
+    const pageRows = hasMore ? merged.slice(0, safeLimit) : merged
+    const items = pageRows.reverse().map(mapMessage)
+    const nextCursor = hasMore && items.length > 0 ? { seq: items[0].seq } : null
+    return { items, nextCursor, hasMore }
+  }
+
+  function getTopicMeta(userId, profile, id) {
+    const r = db.prepare('SELECT id, project_id, title, archived, is_user_named, chief_session_id, is_running, last_digest_at, updated_at FROM topics WHERE user_id = ? AND profile = ? AND id = ?').get(userId, profile, id)
+    if (!r) return null
+    return {
+      id: r.id,
+      projectId: r.project_id,
+      title: r.title,
+      archived: Boolean(r.archived),
+      isUserNamed: Boolean(r.is_user_named),
+      chiefSessionId: r.chief_session_id,
+      isRunning: Boolean(r.is_running),
+      lastDigestAt: r.last_digest_at,
+      updatedAt: r.updated_at,
+    }
   }
 
   function getTopic(userId, profile, id) {
-    const r = db.prepare('SELECT * FROM topics WHERE user_id = ? AND profile = ? AND id = ?').get(userId, profile, id)
+    const r = db.prepare(`SELECT ${TOPIC_COLUMNS} FROM topics WHERE user_id = ? AND profile = ? AND id = ?`).get(userId, profile, id)
     if (!r) return null
-    const messages = db.prepare('SELECT * FROM topic_messages WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC').all(r.id).map(mapMessage)
+    const messages = db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE topic_id = ? ORDER BY seq ASC, rowid ASC`).all(r.id).map(mapMessage)
     const watchedTodoIds = db.prepare('SELECT todo_id FROM todo_watches WHERE topic_id = ? AND active = 1 ORDER BY created_at DESC').all(r.id).map(w => w.todo_id)
     return mapTopicRow(r, messages, watchedTodoIds)
   }
@@ -1919,27 +2206,314 @@ export function createDatabase(dataDir, options = {}) {
     db.prepare('DELETE FROM topic_queue WHERE topic_id = ? AND user_id = ? AND profile = ?').run(topicId, userId, profile)
   }
 
+  function parseNumericHostId(value) {
+    const raw = String(value || '')
+    return /^\d+$/.test(raw) ? Number(raw) : 0
+  }
+
+  /**
+   * #139: Canonicalize a topic's legacy rows (seq <= 0) into conversation order:
+   * 1. Start from legacy (created_at ASC, rowid ASC).
+   * 2. Repair same-second .000 truncation inversions where a host-backed row (whole-second timestamp *1000)
+   *    inserted after a plugin row in the same second sorted before it.
+   * 3. Enforce ascending numeric host_message_id order across host-backed rows.
+   */
+  function canonicalizeLegacyRows(rows) {
+    const list = [...rows]
+    let swapped = true
+    while (swapped) {
+      swapped = false
+      for (let i = 0; i < list.length - 1; i += 1) {
+        const a = list[i]
+        const b = list[i + 1]
+        const aHid = parseNumericHostId(a.host_message_id)
+        const bHid = parseNumericHostId(b.host_message_id)
+        if (
+          aHid > 0 && bHid === 0
+          && Number(a.rowid) > Number(b.rowid)
+          && Number(a.created_at) % 1000 === 0
+          && Number(b.created_at) >= Number(a.created_at)
+          && (Number(b.created_at) - Number(a.created_at)) < 1000
+        ) {
+          list[i] = b
+          list[i + 1] = a
+          swapped = true
+        }
+      }
+    }
+    const hostSlots = []
+    const hostRows = []
+    for (let i = 0; i < list.length; i += 1) {
+      if (parseNumericHostId(list[i].host_message_id) > 0) {
+        hostSlots.push(i)
+        hostRows.push(list[i])
+      }
+    }
+    hostRows.sort((a, b) => (parseNumericHostId(a.host_message_id) - parseNumericHostId(b.host_message_id)) || (Number(a.rowid) - Number(b.rowid)))
+    for (let k = 0; k < hostSlots.length; k += 1) {
+      list[hostSlots[k]] = hostRows[k]
+    }
+    return list
+  }
+
+  /**
+   * #139: Idempotent backfill of topic_messages.seq for legacy rows (seq <= 0).
+   * Topics whose rows all have seq > 0 are untouched, so repeated calls are strict no-ops.
+   */
+  function backfillTopicMessageSeq() {
+    const topicRows = db.prepare('SELECT DISTINCT topic_id FROM topic_messages WHERE seq <= 0').all()
+    if (!topicRows.length) return { topicsUpdated: 0, rowsUpdated: 0 }
+    let rowsUpdated = 0
+    // C3 (#157): a topic's cold rows share its seq space, so they are renumbered with it (written back to the
+    // cold table). Cold rows get a rowid above every hot rowid for the tie-breaks of canonicalizeLegacyRows:
+    // they are never the same-second plugin/host pair that rule repairs (cold rows are old and always seq > 0).
+    const readStmt = db.prepare(`SELECT rowid, id, kind, host_message_id, created_at, seq, cold FROM (
+        SELECT rowid AS rowid, id, kind, host_message_id, created_at, seq, 0 AS cold FROM topic_messages WHERE topic_id = ?
+        UNION ALL
+        SELECT rowid + 1099511627776 AS rowid, id, kind, host_message_id, created_at, seq, 1 AS cold FROM topic_messages_cold WHERE topic_id = ?
+      ) ORDER BY created_at ASC, rowid ASC`)
+    const writeStmt = db.prepare('UPDATE topic_messages SET seq = ? WHERE id = ?')
+    const writeColdStmt = db.prepare('UPDATE topic_messages_cold SET seq = ? WHERE id = ?')
+    const sp = `sp_seq_bf_${randomUUID().slice(0, 8)}`
+    db.exec(`SAVEPOINT ${sp}`)
+    try {
+      for (const tr of topicRows) {
+        const rows = readStmt.all(tr.topic_id, tr.topic_id)
+        const ordered = canonicalizeLegacyRows(rows)
+        for (let i = 0; i < ordered.length; i += 1) {
+          const nextSeq = i + 1
+          if (Number(ordered[i].seq || 0) !== nextSeq) {
+            (ordered[i].cold ? writeColdStmt : writeStmt).run(nextSeq, ordered[i].id)
+            rowsUpdated += 1
+          }
+        }
+      }
+      db.exec(`RELEASE SAVEPOINT ${sp}`)
+    } catch (err) {
+      try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); db.exec(`RELEASE SAVEPOINT ${sp}`) } catch {}
+      throw err
+    }
+    return { topicsUpdated: topicRows.length, rowsUpdated }
+  }
+
+  // C3 (#157): one topic's seq space is topic_messages ∪ topic_messages_cold. Every read that decides a seq
+  // (max, last human / chief, host order, anchor) and every write that moves seqs covers both tables, so a
+  // message never gets a seq a cold message already holds and the merged page keeps one strict order.
+  // Cold rows only ever have send_error = '', pending_bind = 0, seq > 0 (retention moves no other row).
+  function maxSeqForTopic(topicId) {
+    const hot = db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM topic_messages WHERE topic_id = ?').get(topicId)
+    const cold = db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM topic_messages_cold WHERE topic_id = ?').get(topicId)
+    return Math.max(Number(hot?.m || 0), Number(cold?.m || 0))
+  }
+  function shiftTopicSeqsFrom(topicId, fromSeq) {
+    db.prepare('UPDATE topic_messages SET seq = seq + 1 WHERE topic_id = ? AND seq >= ?').run(topicId, fromSeq)
+    db.prepare('UPDATE topic_messages_cold SET seq = seq + 1 WHERE topic_id = ? AND seq >= ?').run(topicId, fromSeq)
+  }
+  function lastSeqOfKind(topicId, kind, beforeSeq) {
+    const sendOk = kind === 'human' ? " AND send_error = ''" : ''
+    const hot = beforeSeq > 0
+      ? db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM topic_messages WHERE topic_id = ? AND kind = ?${sendOk} AND seq > 0 AND seq < ?`).get(topicId, kind, beforeSeq)
+      : db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM topic_messages WHERE topic_id = ? AND kind = ?${sendOk} AND seq > 0`).get(topicId, kind)
+    const cold = beforeSeq > 0
+      ? db.prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM topic_messages_cold WHERE topic_id = ? AND kind = ? AND seq > 0 AND seq < ?').get(topicId, kind, beforeSeq)
+      : db.prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM topic_messages_cold WHERE topic_id = ? AND kind = ? AND seq > 0').get(topicId, kind)
+    return Math.max(Number(hot?.s || 0), Number(cold?.s || 0))
+  }
+
+  function hasUnansweredPriorTurn(topicId, beforeSeq = 0) {
+    const lastHuman = lastSeqOfKind(topicId, 'human', beforeSeq)
+    const lastChief = lastSeqOfKind(topicId, 'chief', beforeSeq)
+    return lastHuman > 0 && lastHuman > lastChief
+  }
+
+  function allocateTopicMessageSeq(topicId, { kind = 'chief', hostMessageId = '', anchorBeforeTs = 0 } = {}) {
+    const hidNum = parseNumericHostId(hostMessageId)
+    let targetSeq = 0
+    let consumedPendingId = ''
+    if (hidNum > 0) {
+      const hostRows = db.prepare(`SELECT seq, host_message_id FROM (
+          SELECT seq, host_message_id, 0 AS c, rowid AS r FROM topic_messages WHERE topic_id = ? AND host_message_id != '' AND seq > 0
+          UNION ALL
+          SELECT seq, host_message_id, 1 AS c, rowid AS r FROM topic_messages_cold WHERE topic_id = ? AND host_message_id != '' AND seq > 0
+        ) ORDER BY seq ASC, c ASC, r ASC`).all(topicId, topicId)
+      let floorSeq = 0
+      for (const r of hostRows) {
+        const existingHid = parseNumericHostId(r.host_message_id)
+        if (existingHid > hidNum) {
+          targetSeq = Number(r.seq || 0)
+          break
+        }
+        if (existingHid > 0 && existingHid < hidNum) {
+          floorSeq = Math.max(floorSeq, Number(r.seq || 0))
+        }
+      }
+      // #139: Late host chief replies may insert ahead of an unbound promoted human (pending_bind = 1)
+      // ONLY when that pending human sits strictly after floorSeq (preserving numeric host_message_id order)
+      // AND the prior turn ahead of it still has no chief reply.
+      if (!targetSeq && kind === 'chief') {
+        const pendingRows = db.prepare("SELECT id, seq FROM topic_messages WHERE topic_id = ? AND kind = 'human' AND host_message_id = '' AND pending_bind = 1 AND seq > ? ORDER BY seq ASC, rowid ASC").all(topicId, floorSeq)
+        for (const row of pendingRows) {
+          const rowSeq = Number(row.seq || 0)
+          if (rowSeq > floorSeq && hasUnansweredPriorTurn(topicId, rowSeq)) {
+            targetSeq = rowSeq
+            consumedPendingId = String(row.id || '')
+            break
+          }
+        }
+      }
+    } else if (hostMessageId) {
+      if (kind === 'chief') {
+        const pendingRows = db.prepare("SELECT id, seq FROM topic_messages WHERE topic_id = ? AND kind = 'human' AND host_message_id = '' AND pending_bind = 1 AND seq > 0 ORDER BY seq ASC, rowid ASC").all(topicId)
+        for (const row of pendingRows) {
+          const rowSeq = Number(row.seq || 0)
+          if (rowSeq > 0 && hasUnansweredPriorTurn(topicId, rowSeq)) {
+            targetSeq = rowSeq
+            consumedPendingId = String(row.id || '')
+            break
+          }
+        }
+      }
+      if (!targetSeq) {
+        // Non-numeric host message id backfilled into a topic that only has local system notices so far:
+        // place host history ahead of the local system notice without wall-clock comparison.
+        const firstSys = db.prepare("SELECT MIN(seq) AS s FROM topic_messages WHERE topic_id = ? AND kind = 'system' AND host_message_id = '' AND seq > 0").get(topicId)
+        if (firstSys && Number(firstSys.s || 0) > 0) {
+          const hasHost = db.prepare("SELECT 1 AS x FROM topic_messages WHERE topic_id = ? AND host_message_id != '' AND seq > 0").get(topicId)
+            || db.prepare("SELECT 1 AS x FROM topic_messages_cold WHERE topic_id = ? AND host_message_id != '' AND seq > 0").get(topicId)
+          if (!hasHost) targetSeq = Number(firstSys.s)
+        }
+      }
+    } else if (anchorBeforeTs > 0) {
+      const laterRow = db.prepare(`SELECT MIN(s) AS s FROM (
+          SELECT MIN(seq) AS s FROM topic_messages WHERE topic_id = ? AND seq > 0 AND created_at > ?
+          UNION ALL
+          SELECT MIN(seq) AS s FROM topic_messages_cold WHERE topic_id = ? AND seq > 0 AND created_at > ?
+        )`).get(topicId, anchorBeforeTs, topicId, anchorBeforeTs)
+      if (laterRow && Number(laterRow.s || 0) > 0) targetSeq = Number(laterRow.s)
+    }
+    if (targetSeq > 0) {
+      shiftTopicSeqsFrom(topicId, targetSeq)
+      return { seq: targetSeq, consumedPendingId }
+    }
+    return { seq: maxSeqForTopic(topicId) + 1, consumedPendingId: '' }
+  }
+
+  /**
+   * #139: Bind a host numeric message id onto an existing plugin-inserted human row (host_message_id = '')
+   * and re-sequence it if an earlier host-backed row (smaller numeric host_message_id) currently sits after it.
+   * Also clears any earlier stale pending_bind rows so an older unbound row can never hijack later turns.
+   */
+  function bindTopicMessageHostId(userId, profile, topicId, messageId, hostMessageId) {
+    const hid = String(hostMessageId || '').trim()
+    if (!topicId || !messageId || !hid) return false
+    const sp = `sp_bind_hid_${randomUUID().slice(0, 8)}`
+    db.exec(`SAVEPOINT ${sp}`)
+    try {
+      const taken = db.prepare('SELECT 1 AS x FROM topic_messages WHERE topic_id = ? AND host_message_id = ?').get(topicId, hid)
+        || db.prepare("SELECT 1 AS x FROM topic_messages_cold WHERE topic_id = ? AND host_message_id = ? AND host_message_id != ''").get(topicId, hid)
+      if (taken) {
+        db.exec(`RELEASE SAVEPOINT ${sp}`)
+        return false
+      }
+      const res = db.prepare("UPDATE topic_messages SET host_message_id = ?, pending_bind = 0 WHERE id = ? AND topic_id = ? AND user_id = ? AND profile = ? AND host_message_id = ''").run(hid, messageId, topicId, userId, profile)
+      if (!Number(res?.changes)) {
+        db.exec(`RELEASE SAVEPOINT ${sp}`)
+        return false
+      }
+      const hidNum = parseNumericHostId(hid)
+      if (hidNum > 0) {
+        // C3 (#157): the renumbering below covers cold rows too (same seq space), each row written back to its table.
+        const rows = db.prepare(`SELECT id, host_message_id, seq, cold FROM (
+            SELECT id, host_message_id, seq, 0 AS cold, rowid AS r FROM topic_messages WHERE topic_id = ?
+            UNION ALL
+            SELECT id, host_message_id, seq, 1 AS cold, rowid AS r FROM topic_messages_cold WHERE topic_id = ?
+          ) ORDER BY seq ASC, cold ASC, r ASC`).all(topicId, topicId)
+        const curIdx = rows.findIndex(r => r.id === messageId)
+        if (curIdx >= 0) {
+          let desiredIdx = curIdx
+          // Must come after every row with a strictly smaller numeric host_message_id.
+          for (let i = curIdx + 1; i < rows.length; i += 1) {
+            const otherHid = parseNumericHostId(rows[i].host_message_id)
+            if (otherHid > 0 && otherHid < hidNum) desiredIdx = i
+          }
+          // Must come before every row with a strictly larger numeric host_message_id.
+          if (desiredIdx === curIdx) {
+            for (let i = 0; i < curIdx; i += 1) {
+              const otherHid = parseNumericHostId(rows[i].host_message_id)
+              if (otherHid > hidNum) { desiredIdx = i; break }
+            }
+          }
+          if (desiredIdx !== curIdx) {
+            const [moved] = rows.splice(curIdx, 1)
+            rows.splice(desiredIdx, 0, moved)
+            const upd = db.prepare('UPDATE topic_messages SET seq = ? WHERE id = ?')
+            const updCold = db.prepare('UPDATE topic_messages_cold SET seq = ? WHERE id = ?')
+            for (let i = 0; i < rows.length; i += 1) (rows[i].cold ? updCold : upd).run(i + 1, rows[i].id)
+          }
+        }
+      }
+      // #139: A newer bound human retires any earlier pending_bind anchors in this topic.
+      const boundRow = db.prepare('SELECT seq FROM topic_messages WHERE id = ? AND topic_id = ?').get(messageId, topicId)
+      if (boundRow && Number(boundRow.seq || 0) > 0) {
+        db.prepare('UPDATE topic_messages SET pending_bind = 0 WHERE topic_id = ? AND pending_bind = 1 AND seq <= ?').run(topicId, Number(boundRow.seq))
+      }
+      db.exec(`RELEASE SAVEPOINT ${sp}`)
+      return true
+    } catch (err) {
+      try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); db.exec(`RELEASE SAVEPOINT ${sp}`) } catch {}
+      return false
+    }
+  }
+
   function addTopicMessage(userId, profile, topicId, msg) {
     const ts = msg.createdAt || nowMs()
     const id = msg.id || `msg-${randomUUID().slice(0, 10)}`
+    const kind = msg.kind || 'chief'
     const attachments = Array.isArray(msg.attachments) ? msg.attachments : []
     const hostMessageId = String(msg.hostMessageId || '')
     const clientNonce = cleanClientNonce(msg.clientNonce)
+    const anchorBeforeTs = Number(msg.anchorBeforeTs || 0)
     // A host message is stored once per topic. Returns '' when it is already there.
     if (hostMessageId && db.prepare('SELECT 1 AS x FROM topic_messages WHERE topic_id = ? AND host_message_id = ?').get(topicId, hostMessageId)) return ''
-    const result = db.prepare(`
-      INSERT INTO topic_messages (id, topic_id, user_id, profile, kind, text, attachments_json, duration_ms, todo_id, question_todo_id, progress_notice, tools_json, host_message_id, client_nonce, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT DO NOTHING
-    `).run(
-      id, topicId, userId, profile, msg.kind || 'chief', clampText(String(msg.text || ''), MAX_TOPIC_MESSAGE_CHARS), JSON.stringify(attachments), Number(msg.durationMs || 0),
-      String(msg.todoId || ''), String(msg.questionTodoId || ''), String(msg.progressNotice || ''),
-      JSON.stringify(msg.tools || []), hostMessageId, clientNonce, ts,
-    )
-    if (!Number(result?.changes)) return ''
-    // Never move backwards when an older host message is back-filled during a sync.
-    db.prepare('UPDATE topics SET updated_at = MAX(updated_at, ?) WHERE id = ?').run(ts, topicId)
-    return id
+    // C3 (#157): a host message moved to the cold table is not stored a second time.
+    if (hostMessageId && db.prepare("SELECT 1 AS x FROM topic_messages_cold WHERE topic_id = ? AND host_message_id = ? AND host_message_id != ''").get(topicId, hostMessageId)) return ''
+    const sp = `sp_add_msg_${randomUUID().slice(0, 8)}`
+    db.exec(`SAVEPOINT ${sp}`)
+    try {
+      // #139: Only explicitly promoted/drained/interrupted follow-up humans (msg.pendingBind) get
+      // pending_bind = 1, and ONLY when the prior turn has not received a chief reply yet.
+      // Normal sends never auto-enable pending_bind (so an orphaned Turn-1 reply cannot push Turn-2's answer ahead of Q2).
+      const pendingBind = (kind === 'human' && !hostMessageId && Boolean(msg.pendingBind) && hasUnansweredPriorTurn(topicId)) ? 1 : 0
+      const { seq, consumedPendingId } = allocateTopicMessageSeq(topicId, { kind, hostMessageId, anchorBeforeTs })
+      const result = db.prepare(`
+        INSERT INTO topic_messages (id, topic_id, user_id, profile, kind, text, attachments_json, duration_ms, todo_id, question_todo_id, progress_notice, tools_json, host_message_id, client_nonce, created_at, seq, pending_bind)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING
+      `).run(
+        id, topicId, userId, profile, kind, clampText(String(msg.text || ''), MAX_TOPIC_MESSAGE_CHARS), JSON.stringify(attachments), Number(msg.durationMs || 0),
+        String(msg.todoId || ''), String(msg.questionTodoId || ''), String(msg.progressNotice || ''),
+        JSON.stringify(msg.tools || []), hostMessageId, clientNonce, ts, seq, pendingBind,
+      )
+      if (!Number(result?.changes)) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
+        db.exec(`RELEASE SAVEPOINT ${sp}`)
+        return ''
+      }
+      // #139: Retire consumed pending_bind anchor and any older pending_bind rows once a newer numeric host row lands.
+      if (consumedPendingId) {
+        db.prepare('UPDATE topic_messages SET pending_bind = 0 WHERE id = ? AND topic_id = ?').run(consumedPendingId, topicId)
+      }
+      if (parseNumericHostId(hostMessageId) > 0) {
+        db.prepare('UPDATE topic_messages SET pending_bind = 0 WHERE topic_id = ? AND pending_bind = 1 AND seq < ?').run(topicId, seq)
+      }
+      // Never move backwards when an older host message is back-filled during a sync.
+      db.prepare('UPDATE topics SET updated_at = MAX(updated_at, ?) WHERE id = ?').run(ts, topicId)
+      db.exec(`RELEASE SAVEPOINT ${sp}`)
+      return id
+    } catch (err) {
+      try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); db.exec(`RELEASE SAVEPOINT ${sp}`) } catch {}
+      throw err
+    }
   }
 
   // True when this topic already holds the send with this nonce, as a message or as a queued follow-up.
@@ -1954,7 +2528,7 @@ export function createDatabase(dataDir, options = {}) {
 
   function setTopicMessageSendError(userId, profile, topicId, messageId, errorText) {
     if (!messageId) return false
-    const res = db.prepare('UPDATE topic_messages SET send_error = ? WHERE id = ? AND topic_id = ? AND user_id = ? AND profile = ?')
+    const res = db.prepare('UPDATE topic_messages SET send_error = ?, pending_bind = 0 WHERE id = ? AND topic_id = ? AND user_id = ? AND profile = ?')
       .run(clampText(String(errorText || ''), MAX_SEND_ERROR_CHARS), messageId, topicId, userId, profile)
     return res.changes > 0
   }
@@ -1965,10 +2539,22 @@ export function createDatabase(dataDir, options = {}) {
   function listTopicMessagesForTodo(userId, profile, todoId, limit) {
     const id = String(todoId || '')
     if (!id) return { total: 0, messages: [] }
-    const total = Number(db.prepare('SELECT COUNT(*) AS n FROM topic_messages WHERE user_id = ? AND profile = ? AND todo_id = ?').get(userId, profile, id)?.n || 0)
+    // C3 rework: a card's messages are hot or cold (moved by retention); `total` is the real count of both and
+    // the newest `limit` come from both, merged on the same order (created_at, seq DESC). Cold rows by the
+    // index idx_topic_msgs_cold_todo (todo_id is a column of the cold table, written when a row moves).
+    const hotTotal = Number(db.prepare("SELECT COUNT(*) AS n FROM topic_messages WHERE user_id = ? AND profile = ? AND todo_id = ? AND todo_id != ''").get(userId, profile, id)?.n || 0)
+    const coldTotal = Number(db.prepare("SELECT COUNT(*) AS n FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND todo_id = ? AND todo_id != ''").get(userId, profile, id)?.n || 0)
     const max = Math.max(0, Math.floor(Number(limit) || 0))
-    const rows = db.prepare('SELECT * FROM topic_messages WHERE user_id = ? AND profile = ? AND todo_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(userId, profile, id, max)
-    return { total, messages: rows.reverse().map(mapMessage) }
+    const rows = db.prepare(`SELECT ${TOPIC_MESSAGE_COLUMNS} FROM topic_messages WHERE user_id = ? AND profile = ? AND todo_id = ? AND todo_id != '' ORDER BY created_at DESC, seq DESC, rowid DESC LIMIT ?`).all(userId, profile, id, max)
+    const cold = coldTotal && max
+      ? db.prepare("SELECT seq, payload FROM topic_messages_cold WHERE user_id = ? AND profile = ? AND todo_id = ? AND todo_id != '' ORDER BY created_at DESC, seq DESC LIMIT ?").all(userId, profile, id, max)
+        .map(r => { try { return decodeColdRow(r) } catch { return null } })
+        .filter(Boolean)
+      : []
+    const merged = cold.length
+      ? [...rows, ...cold].sort((a, b) => (Number(b.created_at) - Number(a.created_at)) || (Number(b.seq || 0) - Number(a.seq || 0))).slice(0, max)
+      : rows
+    return { total: hotTotal + coldTotal, messages: merged.reverse().map(mapMessage) }
   }
 
   // #125: writes the card a stored user message is about (topic_messages.todo_id). Only a message of that
@@ -1987,8 +2573,41 @@ export function createDatabase(dataDir, options = {}) {
     return res.changes > 0
   }
 
+  function listTodosLight(userId, profile, opts = {}) {
+    const filter = opts && typeof opts === 'object' ? opts : {}
+    const includeCounts = Boolean(filter.includeCounts)
+    const selectCols = includeCounts
+      ? `${TODO_SCALAR_COLUMNS}, ${TODO_LIGHT_BYTE_EXPRS}, ${TODO_LIGHT_COUNT_EXPRS}`
+      : `${TODO_SCALAR_COLUMNS}, ${TODO_LIGHT_BYTE_EXPRS}`
+    let sql = `SELECT ${selectCols} FROM todos WHERE user_id = ? AND profile = ?`
+    const params = [userId, profile]
+    if (filter.projectId) { sql += ' AND project_id = ?'; params.push(filter.projectId) }
+    if (filter.phase) { sql += ' AND phase = ?'; params.push(filter.phase) }
+    if (Array.isArray(filter.phases) && filter.phases.length) {
+      sql += ` AND phase IN (${filter.phases.map(() => '?').join(',')})`
+      params.push(...filter.phases)
+    }
+    if (Array.isArray(filter.excludePhases) && filter.excludePhases.length) {
+      sql += ` AND phase NOT IN (${filter.excludePhases.map(() => '?').join(',')})`
+      params.push(...filter.excludePhases)
+    }
+    if (filter.topicId) { sql += ' AND topic_id = ?'; params.push(filter.topicId) }
+    sql += filter.orderBy === 'queued_asc'
+      ? ' ORDER BY updated_at ASC, created_at ASC'
+      : ' ORDER BY updated_at DESC, number DESC'
+    if (Number.isFinite(Number(filter.limit)) && Number(filter.limit) > 0) {
+      sql += ' LIMIT ?'
+      params.push(Math.floor(Number(filter.limit)))
+      if (Number.isFinite(Number(filter.offset)) && Number(filter.offset) > 0) {
+        sql += ' OFFSET ?'
+        params.push(Math.floor(Number(filter.offset)))
+      }
+    }
+    return db.prepare(sql).all(...params).map(r => mapTodoLight(r, { includeCounts }))
+  }
+
   function listTodos(userId, profile, filter = {}) {
-    let sql = 'SELECT * FROM todos WHERE user_id = ? AND profile = ?'
+    let sql = `SELECT ${TODO_FULL_COLUMNS} FROM todos WHERE user_id = ? AND profile = ?`
     const params = [userId, profile]
     if (filter.projectId) { sql += ' AND project_id = ?'; params.push(filter.projectId) }
     if (filter.phase) { sql += ' AND phase = ?'; params.push(filter.phase) }
@@ -1998,19 +2617,198 @@ export function createDatabase(dataDir, options = {}) {
   }
 
   function getTodo(userId, profile, id) {
-    return mapTodo(db.prepare('SELECT * FROM todos WHERE user_id = ? AND profile = ? AND id = ?').get(userId, profile, id))
+    return mapTodo(db.prepare(`SELECT ${TODO_FULL_COLUMNS} FROM todos WHERE user_id = ? AND profile = ? AND id = ?`).get(userId, profile, id))
+  }
+
+  /**
+   * C6A (#154): Load all non-terminal (active) todos in full via partial index idx_todos_scope_active_updated.
+   */
+  function listActiveTodosFull(userId, profile) {
+    return db.prepare(`
+      SELECT ${TODO_FULL_COLUMNS}
+      FROM todos
+      WHERE user_id = ? AND profile = ? AND phase NOT IN ('done', 'closed')
+      ORDER BY updated_at DESC, number DESC
+    `).all(userId, profile).map(mapTodo)
+  }
+
+  /**
+   * C6A (#154): Covering-index terminal todo counts by phase (done / closed) without touching overflow pages.
+   */
+  function countTerminalTodosByPhase(userId, profile) {
+    const rows = db.prepare(`
+      SELECT phase, COUNT(*) AS n
+      FROM todos
+      WHERE user_id = ? AND profile = ? AND phase IN ('done', 'closed')
+      GROUP BY phase
+    `).all(userId, profile)
+    let done = 0
+    let closed = 0
+    for (const r of rows) {
+      if (r.phase === 'done') done = Number(r.n || 0)
+      else if (r.phase === 'closed') closed = Number(r.n || 0)
+    }
+    return { done, closed, total: done + closed }
+  }
+
+  const TERMINAL_EVIDENCE_MAX_TEXT = 120
+  function compactTerminalEvidence(row) {
+    const out = {}
+    if (row.small_evidence_json) {
+      const parsed = safeJsonParse(row.small_evidence_json, {})
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.length <= TERMINAL_EVIDENCE_MAX_TEXT)) {
+            out[k] = v
+          }
+        }
+      }
+      return out
+    }
+    if (row.big_ev_test_rc !== null && row.big_ev_test_rc !== undefined) out.testRc = Number(row.big_ev_test_rc)
+    if (row.big_ev_files_changed !== null && row.big_ev_files_changed !== undefined) out.filesChanged = Number(row.big_ev_files_changed)
+    if (typeof row.big_ev_commit_sha === 'string' && row.big_ev_commit_sha.length <= TERMINAL_EVIDENCE_MAX_TEXT) out.commitSha = row.big_ev_commit_sha
+    if (typeof row.big_ev_review_verdict === 'string' && row.big_ev_review_verdict.length <= TERMINAL_EVIDENCE_MAX_TEXT) out.reviewVerdict = row.big_ev_review_verdict
+    if (typeof row.big_ev_gate_skipped === 'string' && row.big_ev_gate_skipped.length <= TERMINAL_EVIDENCE_MAX_TEXT) out.gateSkipped = row.big_ev_gate_skipped
+    return out
+  }
+
+  /**
+   * C6A (#154): Keyset-paginated terminal (done/closed) todo summaries ordered by (updated_at DESC, id DESC).
+   * Uses partial index idx_todos_scope_terminal_updated_id with row-value comparison (ZERO OFFSET, ZERO TEMP B-TREE)
+   * and avoids reading overflow pages of diffs_json / build_chat_json / spec / plan / timeline_json.
+   */
+  function listArchivedTodosPage(userId, profile, { cursor = null, limit = 40 } = {}) {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 40)))
+    const hasCursor = Boolean(
+      cursor && typeof cursor === 'object'
+      && Number.isFinite(Number(cursor.updatedAt))
+      && typeof cursor.id === 'string' && cursor.id.length > 0,
+    )
+    const selectList = `
+      ${TODO_SCALAR_COLUMNS}, ${TODO_LIGHT_BYTE_EXPRS},
+      CASE WHEN OCTET_LENGTH(evidence_json) <= 16384 THEN evidence_json ELSE '' END AS small_evidence_json,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.testRc') ELSE NULL END AS big_ev_test_rc,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.filesChanged') ELSE NULL END AS big_ev_files_changed,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.commitSha') ELSE NULL END AS big_ev_commit_sha,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.reviewVerdict') ELSE NULL END AS big_ev_review_verdict,
+      CASE WHEN OCTET_LENGTH(evidence_json) > 16384 AND json_valid(evidence_json) THEN json_extract(evidence_json, '$.gateSkipped') ELSE NULL END AS big_ev_gate_skipped
+    `
+    const rows = hasCursor
+      ? db.prepare(`
+          SELECT ${selectList}
+          FROM todos
+          WHERE user_id = ? AND profile = ? AND phase IN ('done', 'closed')
+            AND (updated_at, id) < (?, ?)
+          ORDER BY updated_at DESC, id DESC
+          LIMIT ?
+        `).all(userId, profile, Number(cursor.updatedAt), String(cursor.id), safeLimit + 1)
+      : db.prepare(`
+          SELECT ${selectList}
+          FROM todos
+          WHERE user_id = ? AND profile = ? AND phase IN ('done', 'closed')
+          ORDER BY updated_at DESC, id DESC
+          LIMIT ?
+        `).all(userId, profile, safeLimit + 1)
+    const hasMore = rows.length > safeLimit
+    const pageRows = hasMore ? rows.slice(0, safeLimit) : rows
+    const items = pageRows.map(row => ({
+      ...mapTodoLight(row),
+      evidence: compactTerminalEvidence(row),
+    }))
+    const last = items.length > 0 ? items[items.length - 1] : null
+    const nextCursor = hasMore && last ? { updatedAt: last.updatedAt, id: last.id } : null
+    return { items, nextCursor, hasMore }
+  }
+
+  function getTodoDetailsByIds(userId, profile, ids = []) {
+    const out = new Map()
+    const cleanIds = [...new Set((ids || []).filter(Boolean))]
+    if (!cleanIds.length) return out
+    for (let i = 0; i < cleanIds.length; i += 400) {
+      const chunk = cleanIds.slice(i, i + 400)
+      const rows = db.prepare(`
+        SELECT id, ${TODO_DETAIL_COLUMNS}
+        FROM todos
+        WHERE user_id = ? AND profile = ? AND id IN (${chunk.map(() => '?').join(',')})
+      `).all(userId, profile, ...chunk)
+      for (const row of rows) {
+        out.set(row.id, {
+          spec: row.spec,
+          plan: row.plan,
+          evidence: { ...defaultEvidence(), ...safeJsonParse(row.evidence_json, {}) },
+          question: { ...defaultQuestion(), ...safeJsonParse(row.question_json, {}) },
+          diffs: clampDiffs(safeJsonParse(row.diffs_json, [])),
+          buildChat: safeJsonParse(row.build_chat_json, []),
+          timeline: safeJsonParse(row.timeline_json, []),
+          fallbackHistory: safeJsonParse(row.fallback_history_json, []),
+        })
+      }
+    }
+    return out
+  }
+
+  function getTodoStubSummariesByIds(userId, profile, ids = []) {
+    const out = new Map()
+    const cleanIds = [...new Set((ids || []).filter(Boolean))]
+    if (!cleanIds.length) return out
+    const hasJsonContentExpr = col => (
+      `CASE WHEN ${col} = '[]' OR ${col} = '{}' OR ${col} = '' THEN 0`
+      + ` WHEN json_valid(${col}) AND json_type(${col}) = 'array' AND json_array_length(${col}) > 0 THEN 1`
+      + ` WHEN json_valid(${col}) AND json_type(${col}) = 'object' AND (SELECT COUNT(*) FROM json_each(${col})) > 0 THEN 1`
+      + ` WHEN json_valid(${col}) AND json_type(${col}) NOT IN ('array', 'object', 'null') AND ${col} != '""' THEN 1`
+      + ` ELSE 0 END`
+    )
+    for (let i = 0; i < cleanIds.length; i += 400) {
+      const chunk = cleanIds.slice(i, i + 400)
+      const rows = db.prepare(`
+        SELECT id,
+          CASE WHEN diffs_json = '[]' OR diffs_json = '' THEN 0
+               WHEN json_valid(diffs_json) AND json_type(diffs_json) = 'array' THEN json_array_length(diffs_json)
+               ELSE 0 END AS diff_count,
+          ${hasJsonContentExpr('build_chat_json')} AS has_build_chat,
+          ${hasJsonContentExpr('timeline_json')} AS has_timeline,
+          ${hasJsonContentExpr('fallback_history_json')} AS has_fallback_history,
+          CASE WHEN question_json = '{}' OR question_json = '' THEN '{}' ELSE question_json END AS question_json,
+          (SELECT json_group_object(
+            je.key,
+            CASE
+              WHEN je.type = 'true' THEN json('true')
+              WHEN je.type = 'false' THEN json('false')
+              WHEN je.type IN ('integer', 'real') THEN je.value
+              WHEN je.type = 'text' AND length(je.value) <= 120 THEN je.value
+              ELSE json('null')
+            END
+          )
+          FROM json_each(CASE WHEN json_valid(evidence_json) AND json_type(evidence_json) = 'object' THEN evidence_json ELSE '{}' END) je) AS stub_evidence_json
+        FROM todos
+        WHERE user_id = ? AND profile = ? AND id IN (${chunk.map(() => '?').join(',')})
+      `).all(userId, profile, ...chunk)
+      for (const row of rows) {
+        const parsedEv = safeJsonParse(row.stub_evidence_json, {})
+        out.set(row.id, {
+          diffCount: Number(row.diff_count || 0),
+          hasBuildChat: Boolean(row.has_build_chat),
+          hasTimeline: Boolean(row.has_timeline),
+          hasFallbackHistory: Boolean(row.has_fallback_history),
+          question: { ...defaultQuestion(), ...safeJsonParse(row.question_json, {}) },
+          evidence: { ...defaultEvidence(), ...(parsedEv && typeof parsedEv === 'object' ? parsedEv : {}) },
+        })
+      }
+    }
+    return out
   }
 
   function findTodoBySessionId(sessionId) {
     if (!sessionId) return null
-    const row = db.prepare('SELECT * FROM todos WHERE build_session_id = ? OR review_session_id = ? LIMIT 1').get(sessionId, sessionId)
+    const row = db.prepare(`SELECT user_id, profile, ${TODO_FULL_COLUMNS} FROM todos WHERE build_session_id = ? OR review_session_id = ? LIMIT 1`).get(sessionId, sessionId)
     if (!row) return null
     return { userId: row.user_id, profile: row.profile, todo: mapTodo(row) }
   }
 
   function findTopicBySessionId(sessionId) {
     if (!sessionId) return null
-    const row = db.prepare('SELECT * FROM topics WHERE chief_session_id = ? LIMIT 1').get(sessionId)
+    const row = db.prepare('SELECT id, user_id, profile FROM topics WHERE chief_session_id = ? LIMIT 1').get(sessionId)
     if (!row) return null
     return { userId: row.user_id, profile: row.profile, topicId: row.id }
   }
@@ -2060,11 +2858,19 @@ export function createDatabase(dataDir, options = {}) {
   }
 
   function listQueuedTodos(userId, profile) {
-    return db.prepare(`
-      SELECT * FROM todos
-      WHERE user_id = ? AND profile = ? AND phase = 'queued'
-      ORDER BY updated_at ASC, created_at ASC
-    `).all(userId, profile).map(mapTodo)
+    return listTodosLight(userId, profile, { phase: 'queued', orderBy: 'queued_asc' })
+  }
+
+  function getPragmaState() {
+    const read = name => Object.values(db.prepare(`PRAGMA ${name}`).get() || {})[0]
+    return {
+      journalMode: String(read('journal_mode') || ''),
+      synchronous: Number(read('synchronous')),
+      cacheSize: Number(read('cache_size')),
+      mmapSize: Number(read('mmap_size')),
+      tempStore: Number(read('temp_store')),
+      autoVacuum: Number(read('auto_vacuum')),
+    }
   }
 
   function createTodo(userId, profile, input) {
@@ -2297,11 +3103,20 @@ export function createDatabase(dataDir, options = {}) {
   }
 
   // #97: whether a wake_log key was claimed already; reads only.
+  // C3 (#157): `topic-adopt:<topicId>` keys live in topic_adopt_keys (never cleaned); a legacy row still in
+  // wake_log (the move could not be verified) is read as well, so a decided topic is never decided again.
   function hasWakeKey(wakeKey) {
+    if (isTopicAdoptKey(wakeKey) && db.prepare('SELECT 1 AS hit FROM topic_adopt_keys WHERE wake_key = ?').get(wakeKey)) return true
     return Boolean(db.prepare('SELECT 1 AS hit FROM wake_log WHERE wake_key = ?').get(wakeKey))
   }
 
   function claimWakeKey(wakeKey, todoId, topicId) {
+    if (isTopicAdoptKey(wakeKey)) {
+      if (db.prepare('SELECT 1 AS hit FROM wake_log WHERE wake_key = ?').get(wakeKey)) return false
+      const res = db.prepare('INSERT OR IGNORE INTO topic_adopt_keys (wake_key, topic_id, fired_at) VALUES (?, ?, ?)')
+        .run(wakeKey, topicId, nowMs())
+      return Number(res.changes || 0) > 0
+    }
     const res = db.prepare('INSERT OR IGNORE INTO wake_log (wake_key, todo_id, topic_id, fired_at) VALUES (?, ?, ?, ?)')
       .run(wakeKey, todoId, topicId, nowMs())
     return Number(res.changes || 0) > 0
@@ -2626,10 +3441,121 @@ export function createDatabase(dataDir, options = {}) {
     return searchEngine.search(userId, profile, input)
   }
 
+  // C2 (#153): Cheap single-SQL state fingerprint covering every table that enters getSnapshot().
+  // Intentionally excludes non-snapshot tables (todo_counters, todo_queue, usage_records, non-adopt wake_log)
+  // and avoids reading large overflow TEXT/JSON columns (todos.diffs_json/build_chat_json/spec/plan/evidence_json,
+  // topic_messages.text/attachments_json, raw secret values).
+  const snapshotFingerprintStmt = db.prepare(`
+    SELECT
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(SUM(revision), 0) || ':' || COALESCE(MAX(rowid), 0)
+       FROM todos WHERE user_id = :u AND profile = :p AND revision >= 0) AS todos_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(MAX(rowid), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || project_id || '|' || title || '|' || is_user_named || '|' || pinned || '|' || archived || '|' ||
+         autopilot || '|' || active_config_id || '|' || chief_session_id || '|' || active_run_id || '|' ||
+         is_running || '|' || last_digest_at || '|' || brief_json || '|' || last_error || '|' ||
+         chief_idle_json || '|' || updated_at, ';'
+       ), '')
+       FROM topics WHERE user_id = :u AND profile = :p) AS topics_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(seq), 0) || ':' || COALESCE(SUM(seq), 0) || ':' || COALESCE(MAX(rowid), 0) || ':' ||
+         COALESCE(SUM(CASE WHEN host_message_id != '' THEN 1 ELSE 0 END), 0)
+       FROM topic_messages WHERE user_id = :u AND profile = :p) AS topic_msgs_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(GROUP_CONCAT(id || '|' || OCTET_LENGTH(send_error), ';'), '')
+       FROM topic_messages WHERE user_id = :u AND profile = :p AND send_error != '') AS topic_msgs_err_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(GROUP_CONCAT(id || '|' || question_todo_id, ';'), '')
+       FROM topic_messages WHERE user_id = :u AND profile = :p AND question_todo_id != '') AS topic_msgs_q_sig,
+      (SELECT COUNT(*)
+       FROM topic_messages WHERE user_id = :u AND profile = :p AND todo_id != '') AS topic_msgs_todo_n,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(created_at), 0) || ':' || COALESCE(MAX(rowid), 0) || ':' ||
+         COALESCE(GROUP_CONCAT(id || '|' || topic_id || '|' || kind || '|' || OCTET_LENGTH(text), ';'), '')
+       FROM topic_queue WHERE user_id = :u AND profile = :p) AS topic_queue_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(GROUP_CONCAT(topic_id || '|' || todo_id, ';'), '')
+       FROM todo_watches WHERE user_id = :u AND profile = :p AND active = 1) AS todo_watches_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || name || '|' || role || '|' || role_label || '|' || engine || '|' || mode || '|' ||
+         provider || '|' || model || '|' || api_mode || '|' || base_url || '|' || custom_model || '|' ||
+         reasoning_effort || '|' || model_configs_json || '|' || auto_fallback || '|' || approval_policy || '|' ||
+         sandbox_mode || '|' || memory_enabled || '|' || max_turns || '|' || read_only || '|' ||
+         OCTET_LENGTH(description) || '|' || substr(description, 1, 64) || '|' ||
+         OCTET_LENGTH(system_prompt) || '|' || substr(system_prompt, 1, 64) || '|' ||
+         OCTET_LENGTH(avatar) || '|' || substr(avatar, 1, 64) || '|' || updated_at, ';'
+       ), '')
+       FROM agents WHERE user_id = :u AND profile = :p) AS agents_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(c.failed_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         c.agent_id || '|' || c.config_id || '|' || c.failed_at || '|' || c.category || '|' || OCTET_LENGTH(c.error_text), ';'
+       ), '')
+       FROM config_cooldowns c JOIN agents a ON a.id = c.agent_id WHERE a.user_id = :u AND a.profile = :p) AS cooldowns_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || name || '|' || display_name || '|' || monogram || '|' || repo_path || '|' || github_repo || '|' ||
+         remote_url || '|' || source_type || '|' || is_private || '|' || default_branch || '|' || test_command || '|' ||
+         accent || '|' || owner_agent_id || '|' || reviewer_agent_id || '|' || auto_dispatch || '|' ||
+         auto_answer_routine || '|' || auto_merge_after_review || '|' || require_human_for_deploy || '|' ||
+         OCTET_LENGTH(description) || '|' || substr(description, 1, 64) || '|' ||
+         OCTET_LENGTH(avatar) || '|' || substr(avatar, 1, 64) || '|' || updated_at, ';'
+       ), '')
+       FROM projects WHERE user_id = :u AND profile = :p) AS projects_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || scope || '|' || scope_id || '|' || category || '|' || pinned || '|' || enabled || '|' ||
+         source || '|' || title || '|' || OCTET_LENGTH(content) || '|' || substr(content, 1, 128) || '|' || updated_at, ';'
+       ), '')
+       FROM memories WHERE user_id = :u AND profile = :p) AS memories_sig,
+      (SELECT COALESCE(
+         max_concurrent_builds || '|' || chief_agent_id || '|' || chief_authority_json || '|' || default_clone_root || '|' ||
+         OCTET_LENGTH(charter) || '|' || substr(charter, 1, 128) || '|' || onboarding_completed || '|' || team_preset || '|' ||
+         (CASE WHEN github_pat != '' THEN 1 ELSE 0 END) || '|' || github_token_user || '|' ||
+         session_isolation_mode || '|' || session_category_name || '|' || chief_strict_orchestration || '|' ||
+         chief_effort_cap || '|' || chief_investigation_limit || '|' || notify_popup || '|' || notify_sound || '|' ||
+         notify_browser || '|' || quota_auto_refresh_min || '|' || build_stall_watchdog || '|' ||
+         build_stall_warn_ms || '|' || build_stall_heal_ms || '|' || build_stall_cooldown_ms || '|' ||
+         chief_gate_stale_ms || '|' || confirm_unreviewed_merge || '|' || updated_at,
+         ''
+       )
+       FROM settings WHERE user_id = :u AND profile = :p) AS settings_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || project_id || '|' || todo_id || '|' || frequency || '|' || hour || '|' || minute || '|' ||
+         weekday || '|' || run_at_iso || '|' || timezone || '|' || agent_id || '|' || note || '|' || enabled || '|' ||
+         next_run_at || '|' || last_run_at || '|' || last_status || '|' || last_message || '|' || updated_at, ';'
+       ), '')
+       FROM schedules WHERE user_id = :u AND profile = :p) AS schedules_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(MAX(last_checked_at), 0) || ':' || COALESCE(GROUP_CONCAT(
+         id || '|' || provider_type || '|' || name || '|' || subtitle || '|' || kind || '|' || accent || '|' ||
+         enabled || '|' || pinned || '|' || sort_order || '|' || source_mode || '|' || endpoint || '|' ||
+         (CASE WHEN secret_value != '' THEN 1 ELSE 0 END) || '|' || OCTET_LENGTH(secret_value) || '|' ||
+         last_checked_at || '|' || OCTET_LENGTH(last_snapshot_json) || '|' || updated_at, ';'
+       ), '')
+       FROM quota_providers WHERE user_id = :u AND profile = :p) AS quota_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(fired_at), 0) || ':' || COALESCE(GROUP_CONCAT(wake_key, ';'), '')
+       FROM wake_log
+       WHERE wake_key >= 'topic-adopt:' AND wake_key < 'topic-adopt;'
+         AND topic_id IN (SELECT id FROM topics WHERE user_id = :u AND profile = :p)) AS wake_adopt_sig,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(fired_at), 0) || ':' || COALESCE(GROUP_CONCAT(wake_key, ';'), '')
+       FROM topic_adopt_keys
+       WHERE topic_id IN (SELECT id FROM topics WHERE user_id = :u AND profile = :p)) AS topic_adopt_sig
+  `)
+
+  function getSnapshotFingerprint(userId, profile) {
+    return snapshotFingerprintStmt.get({ ':u': userId, ':p': profile }) || {}
+  }
+
+  // #139: one-time idempotent backfill of topic_messages.seq for legacy rows (seq <= 0).
+  backfillTopicMessageSeq()
+
+  // C3 (#157): one retention run over this database (see retention.mjs); backups go next to the file.
+  function runRetention(opts = {}) {
+    return runRetentionOnDb(db, { dbPath, backupDir: join(dataDir, 'backups'), ...opts })
+  }
+  function getRetentionStatus() {
+    return { lastRun: readLastRetentionRun(db), adoptMigration, adoptKeys: Number(db.prepare('SELECT COUNT(*) AS n FROM topic_adopt_keys').get()?.n || 0) }
+  }
+
   return {
     dbPath,
     close: () => db.close(),
+    runRetention,
+    getRetentionStatus,
+    countHumanChiefMessages: () => countHumanChief(db),
     searchWorkspace,
+    getSnapshotFingerprint,
+    peekSettings,
     getSettings,
     updateSettings,
     getGithubToken,
@@ -2655,11 +3581,16 @@ export function createDatabase(dataDir, options = {}) {
     deleteProjectCascade,
     deleteTodoCascade,
     listTopics,
+    listTopicsForSnapshot,
+    listTopicMessagesPage,
     getTopic,
+    getTopicMeta,
     createTopic,
     updateTopic,
     deleteTopic,
     addTopicMessage,
+    bindTopicMessageHostId,
+    backfillTopicMessageSeq,
     hasTopicSendNonce,
     setTopicMessageSendError,
     removeTopicMessage,
@@ -2674,6 +3605,13 @@ export function createDatabase(dataDir, options = {}) {
     removeTodoQueueItem,
     listTodosWithQueue,
     listTodos,
+    listTodosLight,
+    listActiveTodosFull,
+    countTerminalTodosByPhase,
+    listArchivedTodosPage,
+    getTodoDetailsByIds,
+    getTodoStubSummariesByIds,
+    getPragmaState,
     listQueuedTodos,
     getTodo,
     findTodoBySessionId,

@@ -21,7 +21,484 @@ export function baseToolName(name) {
 // rewrote a project skill twice with skill_manage and the guard let it through.
 const WRITE = /^(write_file|patch|edit|edit_file|apply_patch|multi_edit|multiedit|str_replace_editor|str_replace_based_edit_tool|create_file|notebook_edit|notebookedit|skill_manage|cronjob_manage)$/
 const DELEGATE = /^(delegate_task|task|spawn_agent|spawn_subagent|dispatch_agent|agent)$/
+// #138: EXECUTE is split into command-inspectable tools (SHELL_EXEC / CODE_EXEC) and always-mutating
+// side-effect tools (ALWAYS_MUTATING_EXEC).
+//
+// Command classification table (classifyShellCommand / classifyCodeScript):
+//   - Read-only exploration ('read', no guard verdict):
+//       ls / cat / head / tail / wc / file / stat / rg / grep / find (without -delete or mutating -exec)
+//       git status | log | diff | show | branch (--list/-a/-r/-v/--show-current) | remote (-v/show/get-url)
+//       ps / df / du / echo / env / printenv / curl -I or GET query
+//       execute_code scripts that only read/compute without writing to disk or calling write tools
+//   - Mutating execution ('execute', triggers guard verdict):
+//       any command with sudo / doas / su
+//       rm / rmdir / mv / cp / mkdir / touch / chmod / chown / ln / truncate / dd / patch / sed -i / perl -i
+//       unquoted output redirection (> / >> / &>) other than /dev/null or fd dup (2>&1), or tee
+//       git add | commit | push | pull | merge | rebase | reset | clean | checkout | switch | restore |
+//           branch -d/-D/-m | tag <name>/-a/-d | stash (non-list/show) | remote add/rm/set-url | config write
+//       npm i|install|ci|uninstall|publish / pnpm i|install|add|remove / yarn add|install / pip install|uninstall / uv add|sync
+//       docker / docker-compose / podman / launchctl / systemctl / kill / pkill
+//       curl -X POST|PUT|PATCH|DELETE or -d/--data/-F/-T/-o/-O; wget writing files
+//       execute_code calling write_file/patch, opening files in w/a/x/+ mode, write_text/unlink/rmtree/os.system/subprocess
+//   - Multi-subcommand chains (&&, ||, ;, |, newlines, $(...), `...`): strictest subcommand wins.
+//   - Default when undetermined: 'read' (this guard is notify-only; prefer letting exploration pass over
+//     false-flagging read-only inspection).
+const SHELL_EXEC = /^(terminal|bash|shell|exec)$/
+const CODE_EXEC = /^(execute_code|run_code|python|code_interpreter)$/
 const EXECUTE = /^(terminal|bash|shell|exec|execute_code|run_code|process_manage|python|code_interpreter|browser_exec|browser_cdp|browser_dialog|computer_use|close_terminal|image_generate|video_generate)$/
+
+/** True for execution tools whose arguments carry a command or code string to inspect (#138). */
+export function isCommandInspectableTool(name) {
+  const base = baseToolName(name)
+  return SHELL_EXEC.test(base) || CODE_EXEC.test(base)
+}
+
+function tryParseJson(value) {
+  if (value && typeof value === 'object') return value
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  try {
+    let parsed = JSON.parse(trimmed)
+    if (typeof parsed === 'string') {
+      const inner = parsed.trim()
+      if (inner.startsWith('{') || inner.startsWith('[')) {
+        try { parsed = JSON.parse(inner) } catch {}
+      }
+    }
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function extractArgValues(rawArgs, keys) {
+  const out = []
+  const collect = obj => {
+    if (!obj || typeof obj !== 'object') return
+    if (Array.isArray(obj)) { for (const item of obj) collect(item); return }
+    for (const k of keys) {
+      if (typeof obj[k] === 'string' && obj[k].trim()) out.push(obj[k])
+    }
+  }
+  const direct = tryParseJson(rawArgs)
+  if (direct) {
+    collect(direct)
+    return out
+  }
+  if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    for (const line of rawArgs.split('\n')) {
+      const parsed = tryParseJson(line)
+      if (parsed) collect(parsed)
+    }
+    if (out.length) return out
+    for (const k of keys) {
+      const re = new RegExp(`\\\\?"${k}\\\\?"\\s*:\\s*\\\\?"((?:\\\\\\\\.|[^"\\\\])*)\\\\?"`, 'g')
+      for (const m of rawArgs.matchAll(re)) {
+        try { out.push(JSON.parse(`"${m[1]}"`)) } catch { out.push(m[1]) }
+      }
+    }
+  }
+  return out
+}
+
+function splitShellSegments(command) {
+  const segments = []
+  const subshells = []
+  let cur = ''
+  let quote = ''
+  let escaped = false
+  const s = String(command || '')
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (escaped) { cur += ch; escaped = false; continue }
+    if (quote === "'") {
+      cur += ch
+      if (ch === "'") quote = ''
+      continue
+    }
+    if (ch === '\\') { cur += ch; escaped = true; continue }
+    if (quote === '"') {
+      if (ch === '"') { quote = ''; cur += ch; continue }
+      if (ch === '$' && s[i + 1] === '(') {
+        let depth = 1
+        let j = i + 2
+        while (j < s.length && depth > 0) {
+          if (s[j] === '\\') { j += 2; continue }
+          if (s[j] === '(') depth += 1
+          else if (s[j] === ')') depth -= 1
+          j += 1
+        }
+        subshells.push(s.slice(i + 2, depth === 0 ? j - 1 : j))
+        cur += s.slice(i, j)
+        i = j - 1
+        continue
+      }
+      if (ch === '`') {
+        const end = s.indexOf('`', i + 1)
+        if (end > i) {
+          subshells.push(s.slice(i + 1, end))
+          cur += s.slice(i, end + 1)
+          i = end
+          continue
+        }
+      }
+      cur += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue }
+    if (ch === '$' && s[i + 1] === '(') {
+      let depth = 1
+      let j = i + 2
+      while (j < s.length && depth > 0) {
+        if (s[j] === '\\') { j += 2; continue }
+        if (s[j] === '(') depth += 1
+        else if (s[j] === ')') depth -= 1
+        j += 1
+      }
+      subshells.push(s.slice(i + 2, depth === 0 ? j - 1 : j))
+      cur += s.slice(i, j)
+      i = j - 1
+      continue
+    }
+    if (ch === '`') {
+      const end = s.indexOf('`', i + 1)
+      if (end > i) {
+        subshells.push(s.slice(i + 1, end))
+        cur += s.slice(i, end + 1)
+        i = end
+        continue
+      }
+    }
+    const next = s[i + 1] || ''
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      if (cur.trim()) segments.push(cur.trim())
+      cur = ''
+      i += 1
+      continue
+    }
+    if (ch === ';' || ch === '|' || ch === '\n') {
+      if (cur.trim()) segments.push(cur.trim())
+      cur = ''
+      continue
+    }
+    cur += ch
+  }
+  if (cur.trim()) segments.push(cur.trim())
+  for (const sub of subshells) {
+    if (sub.trim()) segments.push(...splitShellSegments(sub))
+  }
+  return segments
+}
+
+function hasMutatingRedirection(segment) {
+  let quote = ''
+  let escaped = false
+  const s = String(segment || '')
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (escaped) { escaped = false; continue }
+    if (quote === "'") { if (ch === "'") quote = ''; continue }
+    if (ch === '\\') { escaped = true; continue }
+    if (quote === '"') { if (ch === '"') quote = ''; continue }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === '>') {
+      // Ignore fd duplication like 2>&1, 1>&2, >&2
+      let j = i + 1
+      if (s[j] === '>') j += 1 // >>
+      else if (s[j] === '&') {
+        const afterAmp = s.slice(j + 1).match(/^\s*(\d+|-)/)
+        if (afterAmp) { i = j + afterAmp[0].length; continue }
+        j += 1
+      }
+      const rest = s.slice(j).trimStart()
+      const target = (rest.match(/^([^\s;&|()]+)/) || ['', ''])[1].replace(/^['"]|['"]$/g, '')
+      if (target === '/dev/null') { i = j; continue }
+      return true
+    }
+  }
+  return false
+}
+
+function tokenizeShell(segment) {
+  const tokens = []
+  let cur = ''
+  let quote = ''
+  let escaped = false
+  let inToken = false
+  const s = String(segment || '')
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (escaped) { cur += ch; escaped = false; inToken = true; continue }
+    if (quote === "'") {
+      if (ch === "'") quote = ''
+      else cur += ch
+      inToken = true
+      continue
+    }
+    if (ch === '\\') { escaped = true; inToken = true; continue }
+    if (quote === '"') {
+      if (ch === '"') quote = ''
+      else cur += ch
+      inToken = true
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; inToken = true; continue }
+    if (/\s/.test(ch)) {
+      if (inToken) { tokens.push(cur); cur = ''; inToken = false }
+      continue
+    }
+    if (ch === '#' && !inToken) break
+    cur += ch
+    inToken = true
+  }
+  if (inToken) tokens.push(cur)
+  return tokens
+}
+
+const MUTATING_BINARIES = new Set([
+  'sudo', 'doas', 'su',
+  'rm', 'rmdir', 'unlink', 'shred', 'mv', 'cp', 'mkdir', 'touch', 'chmod', 'chown', 'chgrp', 'ln', 'install', 'truncate', 'dd', 'patch',
+  'docker', 'docker-compose', 'podman', 'launchctl', 'systemctl', 'service',
+  'kill', 'killall', 'pkill', 'reboot', 'shutdown', 'halt', 'crontab', 'mkfs', 'mount', 'umount',
+])
+
+const MUTATING_GIT_SUBS = new Set([
+  'add', 'commit', 'push', 'pull', 'merge', 'rebase', 'cherry-pick', 'revert', 'reset', 'clean',
+  'rm', 'mv', 'apply', 'am', 'checkout', 'switch', 'restore', 'init', 'clone', 'fetch',
+  'submodule', 'gc', 'prune', 'repack', 'notes', 'replace', 'filter-branch', 'update-ref',
+  'update-index', 'write-tree', 'commit-tree',
+])
+
+const GIT_FLAGS_WITH_ARG = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'])
+const NPM_MUTATING_SUBS = new Set(['i', 'install', 'ci', 'uninstall', 'remove', 'rm', 'r', 'un', 'update', 'up', 'upgrade', 'publish', 'unpublish', 'add', 'link', 'unlink', 'init', 'create', 'version', 'deprecate'])
+const PNPM_MUTATING_SUBS = new Set(['i', 'install', 'add', 'remove', 'rm', 'uninstall', 'update', 'up', 'publish', 'link', 'unlink', 'init', 'create', 'prune', 'setup'])
+const YARN_MUTATING_SUBS = new Set(['add', 'install', 'remove', 'upgrade', 'up', 'publish', 'link', 'unlink', 'init', 'create', 'set'])
+const PKG_MGR_MUTATING_SUBS = new Set(['install', 'uninstall', 'remove', 'purge', 'upgrade', 'reinstall', 'update', 'autoremove', 'link', 'unlink', 'tap', 'untap', 'services'])
+
+function isMutatingGit(args) {
+  let i = 0
+  while (i < args.length && args[i].startsWith('-')) {
+    const f = args[i]
+    i += 1
+    if (GIT_FLAGS_WITH_ARG.has(f) && i < args.length) i += 1
+  }
+  const sub = String(args[i] || '').toLowerCase()
+  if (!sub) return false
+  const rest = args.slice(i + 1)
+  if (MUTATING_GIT_SUBS.has(sub)) return true
+  if (sub === 'branch') {
+    if (rest.some(a => /^-(d|D|m|M|c|C|u)$/.test(a) || /^--(delete|move|copy|set-upstream-to|unset-upstream|edit-description)(=|$)/.test(a))) return true
+    const hasReadFlag = rest.some(a => /^-(l|a|r|v|vv)$/.test(a) || /^--(list|all|remotes|verbose|show-current|contains|merged|no-merged)(=|$)/.test(a))
+    if (!hasReadFlag && rest.some(a => !a.startsWith('-'))) return true
+    return false
+  }
+  if (sub === 'tag') {
+    if (!rest.length) return false
+    if (rest.some(a => /^-(l|v)$/.test(a) || /^--(list|verify)$/.test(a))) return false
+    return true
+  }
+  if (sub === 'stash') {
+    const first = String(rest[0] || '').toLowerCase()
+    return first !== 'list' && first !== 'show'
+  }
+  if (sub === 'remote') {
+    const first = String(rest[0] || '').toLowerCase()
+    return ['add', 'remove', 'rm', 'rename', 'set-url', 'set-head', 'set-branches', 'prune', 'update'].includes(first)
+  }
+  if (sub === 'config') {
+    const readOnly = rest.some(a => /^-(l)$/.test(a) || /^--(list|get|get-all|get-regexp|get-urlmatch|show-origin|show-scope)$/.test(a))
+    return !readOnly && rest.length > 0
+  }
+  if (sub === 'worktree') {
+    const first = String(rest[0] || '').toLowerCase()
+    return Boolean(first) && first !== 'list'
+  }
+  return false
+}
+
+function isMutatingCurl(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]
+    if (a === '-X' || a === '--request') {
+      const m = String(args[i + 1] || '').toUpperCase()
+      if (/^(POST|PUT|PATCH|DELETE)$/.test(m)) return true
+      i += 1
+      continue
+    }
+    if (/^(-X|--request=)(POST|PUT|PATCH|DELETE)$/i.test(a)) return true
+    if (/^(-d|-F|-T|-o|-O|--data|--data-raw|--data-binary|--data-urlencode|--data-ascii|--json|--form|--form-string|--upload-file|--output|--remote-name)(=|$)/.test(a)) {
+      return true
+    }
+  }
+  return false
+}
+
+function isMutatingShellSegment(segment) {
+  const trimmed = String(segment || '').trim().replace(/^[(\s]+/, '').replace(/[)\s]+$/, '')
+  if (!trimmed || trimmed.startsWith('#')) return false
+  if (hasMutatingRedirection(trimmed)) return true
+  const rawTokens = tokenizeShell(trimmed)
+  if (!rawTokens.length) return false
+  let idx = 0
+  while (idx < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[idx])) idx += 1
+  if (idx >= rawTokens.length) return false
+  // Unwrap benign execution wrappers (command, builtin, time, nohup, nice, timeout, env with command)
+  while (idx < rawTokens.length) {
+    const base = rawTokens[idx].split('/').pop().toLowerCase()
+    if (base === 'command' || base === 'builtin' || base === 'time' || base === 'nohup') {
+      idx += 1
+      while (idx < rawTokens.length && rawTokens[idx].startsWith('-')) idx += 1
+      continue
+    }
+    if (base === 'nice' || base === 'timeout') {
+      idx += 1
+      while (idx < rawTokens.length && rawTokens[idx].startsWith('-')) {
+        if ((rawTokens[idx] === '-n' || rawTokens[idx] === '-k' || rawTokens[idx] === '-s') && idx + 1 < rawTokens.length) idx += 1
+        idx += 1
+      }
+      if (base === 'timeout' && idx < rawTokens.length && /^\d/.test(rawTokens[idx])) idx += 1
+      continue
+    }
+    if (base === 'env') {
+      let next = idx + 1
+      while (next < rawTokens.length && (rawTokens[next].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[next]))) {
+        if (rawTokens[next] === '-u' && next + 1 < rawTokens.length) next += 1
+        next += 1
+      }
+      if (next < rawTokens.length) { idx = next; continue }
+    }
+    break
+  }
+  if (idx >= rawTokens.length) return false
+  const cmd = rawTokens[idx].split('/').pop().toLowerCase()
+  const args = rawTokens.slice(idx + 1)
+  if (MUTATING_BINARIES.has(cmd)) return true
+  if (cmd === 'tee') {
+    const targets = args.filter(a => !a.startsWith('-'))
+    return targets.length === 0 || targets.some(t => t !== '/dev/null')
+  }
+  if (cmd === 'git') return isMutatingGit(args)
+  if (cmd === 'curl') return isMutatingCurl(args)
+  if (cmd === 'wget') {
+    if (args.includes('--spider')) return false
+    const toStdout = args.some((a, i) => a === '-O-' || a === '-qO-' || (a === '-O' && args[i + 1] === '-'))
+    return !toStdout
+  }
+  if (cmd === 'sed' || cmd === 'perl') {
+    return args.some(a => /^-[^-]*i/.test(a) || a === '--in-place' || a.startsWith('--in-place='))
+  }
+  if (cmd === 'find') {
+    if (args.includes('-delete')) return true
+    const execIdx = args.findIndex(a => a === '-exec' || a === '-execdir' || a === '-ok')
+    if (execIdx >= 0 && execIdx + 1 < args.length) {
+      return isMutatingShellSegment(args.slice(execIdx + 1).filter(a => a !== ';' && a !== '+').join(' '))
+    }
+    return false
+  }
+  if (cmd === 'npm') {
+    const sub = String(args.find(a => !a.startsWith('-')) || '').toLowerCase()
+    if (NPM_MUTATING_SUBS.has(sub)) return true
+    if (sub === 'audit' && args.includes('fix')) return true
+    if (sub === 'pkg' && args.some(a => a === 'set' || a === 'delete')) return true
+    return false
+  }
+  if (cmd === 'pnpm') {
+    const sub = String(args.find(a => !a.startsWith('-')) || '').toLowerCase()
+    return PNPM_MUTATING_SUBS.has(sub)
+  }
+  if (cmd === 'yarn') {
+    const sub = String(args.find(a => !a.startsWith('-')) || '').toLowerCase()
+    return YARN_MUTATING_SUBS.has(sub)
+  }
+  if (cmd === 'pip' || cmd === 'pip3') {
+    const sub = String(args.find(a => !a.startsWith('-')) || '').toLowerCase()
+    return sub === 'install' || sub === 'uninstall' || sub === 'wheel'
+  }
+  if (cmd === 'uv') {
+    const sub = String(args.find(a => !a.startsWith('-')) || '').toLowerCase()
+    if (['add', 'remove', 'sync', 'init', 'publish', 'lock'].includes(sub)) return true
+    if ((sub === 'pip' || sub === 'tool') && args.some(a => ['install', 'uninstall', 'upgrade'].includes(a.toLowerCase()))) return true
+    return false
+  }
+  if (cmd === 'brew' || cmd === 'apt' || cmd === 'apt-get' || cmd === 'yum' || cmd === 'dnf' || cmd === 'pacman' || cmd === 'apk') {
+    const sub = String(args.find(a => !a.startsWith('-')) || '').toLowerCase()
+    return PKG_MGR_MUTATING_SUBS.has(sub)
+  }
+  if (cmd === 'cargo') {
+    const sub = String(args.find(a => !a.startsWith('-')) || '').toLowerCase()
+    return ['install', 'uninstall', 'add', 'remove', 'publish', 'new', 'init', 'update'].includes(sub)
+  }
+  if (cmd === 'go') {
+    const sub = String(args.find(a => !a.startsWith('-')) || '').toLowerCase()
+    if (sub === 'install' || sub === 'get') return true
+    if (sub === 'mod' && args.some(a => ['tidy', 'init', 'edit'].includes(a.toLowerCase()))) return true
+    return false
+  }
+  if (cmd === 'sh' || cmd === 'bash' || cmd === 'zsh') {
+    const cIdx = args.findIndex(a => a === '-c' || /^-[^-]*c$/.test(a))
+    if (cIdx >= 0 && args[cIdx + 1]) return classifyShellCommand(args[cIdx + 1]) === 'execute'
+    return false
+  }
+  if (cmd === 'python' || cmd === 'python3') {
+    const cIdx = args.indexOf('-c')
+    if (cIdx >= 0 && args[cIdx + 1]) return classifyCodeScript(args[cIdx + 1]) === 'execute'
+    return false
+  }
+  if (cmd === 'node') {
+    const eIdx = args.findIndex(a => a === '-e' || a === '--eval')
+    if (eIdx >= 0 && args[eIdx + 1]) return classifyCodeScript(args[eIdx + 1]) === 'execute'
+    return false
+  }
+  // Undetermined command: default to read-only ('read').
+  return false
+}
+
+/**
+ * Classify a shell command string as 'read' (read-only exploration) or 'execute' (mutating execution).
+ * Splits compound commands (&&, ||, ;, |, newlines, subshells) and returns 'execute' if any segment mutates.
+ * Unknown/undetermined commands default to 'read'.
+ */
+export function classifyShellCommand(command) {
+  const segments = splitShellSegments(command)
+  for (const seg of segments) {
+    if (isMutatingShellSegment(seg)) return 'execute'
+  }
+  return 'read'
+}
+
+const MUTATING_CODE_PATTERNS = [
+  /\b(write_file|patch)\s*\(/,
+  /\bopen\s*\([^)]*,\s*['"][^'"]*[wax+][^'"]*['"]/,
+  /\bopen\s*\([^)]*\bmode\s*=\s*['"][^'"]*[wax+][^'"]*['"]/,
+  /\.(write_text|write_bytes|unlink|rmdir|mkdir|rename|replace|touch|chmod)\s*\(/,
+  /\bos\.(remove|unlink|rmdir|removedirs|mkdir|makedirs|rename|renames|replace|chmod|chown|symlink|link|truncate|system|popen|exec\w*|spawn\w*)\s*\(/,
+  /\bshutil\.(rmtree|move|copy|copy2|copytree|copyfile|chown)\s*\(/,
+  /\b(writeFileSync|writeFile|appendFileSync|appendFile|rmSync|unlinkSync|mkdirSync|renameSync|copyFileSync|copyFile|chmodSync)\s*\(/,
+  /\b(execSync|execFileSync|spawnSync)\s*\(/,
+]
+
+/**
+ * Classify an execute_code / script snippet as 'read' (read-only analysis/calculation) or 'execute' (writes/mutations).
+ * Unknown/undetermined scripts default to 'read'.
+ */
+export function classifyCodeScript(code) {
+  const src = String(code || '')
+  if (!src.trim()) return 'read'
+  if (MUTATING_CODE_PATTERNS.some(re => re.test(src))) return 'execute'
+  // Check literal terminal("...") calls inside execute_code
+  for (const m of src.matchAll(/\bterminal\s*\(\s*(['"])((?:\\.|(?!\1)[^\\])*)\1/g)) {
+    if (classifyShellCommand(m[2]) === 'execute') return 'execute'
+  }
+  // Check subprocess calls: read-only if only running read-only commands, else mutating when shell/write args present
+  if (/\bsubprocess\.(run|call|check_call|check_output|Popen)\s*\(/.test(src)) {
+    for (const m of src.matchAll(/\bsubprocess\.(?:run|call|check_call|check_output|Popen)\s*\(\s*(\[[^\]]*\]|['"][^'"]*['"])/g)) {
+      const argText = m[1].replace(/[\[\],'"]/g, ' ')
+      if (classifyShellCommand(argText) === 'execute') return 'execute'
+    }
+  }
+  return 'read'
+}
 /** Ekko ToDo tools that actually hand work to a Worker (the Chief's real job). */
 const DISPATCH = /^(create_todo|run_build|run_review|message_todo|merge_build|retry_merge|confirm_plan|cancel_build|complete_todo|update_todo|create_schedule)$/
 /** Every Ekko ToDo board tool (reading the board is orchestration, not investigation). */
@@ -36,10 +513,10 @@ const EKKO_TODO_TOOLS = new Set([
 function ekkoBase(base) {
   return base.replace(/_u(?=[a-z])/g, '_')
 }
-/** Tools that are not investigation: talking to the user, plans, memory, schema lookup. */
-const META = /^(clarify|ask_u?user|memory|todo|todo_list|tool_search|tool_describe|tool_call|ekko_studio_update_plan|ekko_studio_list_session_tasks|ekko_studio_update_session_tasks|update_plan|send_message)$/
+/** Tools that are not investigation: talking to the user, plans, schema lookup. */
+const META = /^(clarify|ask_u?user|todo|todo_list|tool_search|tool_describe|tool_call|ekko_studio_update_plan|ekko_studio_list_session_tasks|ekko_studio_update_session_tasks|update_plan|send_message)$/
 
-/** 'write' | 'delegate' | 'execute' | 'dispatch' | 'orchestrate' | 'meta' | 'read' (only 'read' counts as investigation) */
+/** 'write' | 'delegate' | 'execute' | 'memory' | 'dispatch' | 'orchestrate' | 'meta' | 'read' (only 'read' counts as investigation) */
 export function classifyChiefTool(name) {
   const base = baseToolName(name)
   if (!base) return 'meta'
@@ -51,32 +528,60 @@ export function classifyChiefTool(name) {
   if (EKKO_TODO_TOOLS.has(ekko) || EKKO_TODO_TOOLS.has(base) || /(^|__)ekko_todo__/.test(raw)) {
     return DISPATCH.test(ekko) ? 'dispatch' : 'orchestrate'
   }
+  if (isHostMemoryTool(name)) return 'memory'
   if (META.test(base)) return 'meta'
   return 'read'
 }
 
-const RANK = { write: 5, delegate: 5, execute: 5, dispatch: 3, read: 2, orchestrate: 1, meta: 1 }
+// memory sits below dispatch: a wrapper that dispatches and also writes host memory is still a dispatch
+// (classifyChiefRound counts it as productive); the memory call inside it is found by hostMemoryToolIn.
+const RANK = { write: 5, delegate: 5, execute: 5, dispatch: 3, memory: 2.5, read: 2, orchestrate: 1, meta: 1 }
 
 /**
- * Like classifyChiefTool, but sees through wrappers that invoke other tools (Hermes `tool_call` with
- * `calls: [{ name, arguments }]`): the strongest inner category wins, so a dispatch made through the
- * wrapper counts as a dispatch and a terminal call made through it is still refused.
+ * Like classifyChiefTool, but inspects command/code arguments for shell & execute_code tools (#138)
+ * and sees through wrappers that invoke other tools (Hermes `tool_call` with `calls: [{ name, arguments }]`):
+ *   - shell / execute_code tools are classified as 'read' unless their command/code mutates state
+ *     (unknown/empty defaults to 'read');
+ *   - inside `tool_call`, the strongest inner category wins.
  */
 export function classifyChiefToolCall(name, rawArgs = '') {
+  const base = baseToolName(name)
   const outer = classifyChiefTool(name)
-  if (baseToolName(name) !== 'tool_call') return { category: outer, tool: baseToolName(name) }
-  const text = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs || '')
-  const inner = [...text.matchAll(/\\?"name\\?"\s*:\s*\\?"([^"\\]+)\\?"/g)].map(m => m[1])
-  let best = { category: outer, tool: 'tool_call' }
-  for (const n of inner) {
-    const c = classifyChiefTool(n)
-    if ((RANK[c] || 0) > (RANK[best.category] || 0)) best = { category: c, tool: baseToolName(n) }
+  if (base === 'tool_call') {
+    const parsed = tryParseJson(rawArgs)
+    if (Array.isArray(parsed?.calls)) {
+      let best = { category: outer, tool: 'tool_call' }
+      for (const item of parsed.calls) {
+        if (!item?.name) continue
+        const res = classifyChiefToolCall(item.name, item.arguments ?? item.args ?? '')
+        if ((RANK[res.category] || 0) > (RANK[best.category] || 0)) best = res
+      }
+      return best
+    }
+    const text = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs || '')
+    const inner = [...text.matchAll(/\\?"name\\?"\s*:\s*\\?"([^"\\]+)\\?"/g)].map(m => m[1])
+    let best = { category: outer, tool: 'tool_call' }
+    for (const n of inner) {
+      const c = classifyChiefTool(n)
+      if ((RANK[c] || 0) > (RANK[best.category] || 0)) best = { category: c, tool: baseToolName(n) }
+    }
+    return best
   }
-  return best
+  if (SHELL_EXEC.test(base)) {
+    const cmds = extractArgValues(rawArgs, ['command', 'cmd', 'CommandLine', 'script'])
+    const mutating = cmds.some(cmd => classifyShellCommand(cmd) === 'execute')
+    return { category: mutating ? 'execute' : 'read', tool: base }
+  }
+  if (CODE_EXEC.test(base)) {
+    const scripts = extractArgValues(rawArgs, ['code', 'script', 'source'])
+    const mutating = scripts.some(code => classifyCodeScript(code) === 'execute')
+    return { category: mutating ? 'execute' : 'read', tool: base }
+  }
+  return { category: outer, tool: base }
 }
 
 export function isForbiddenChiefCategory(category) {
-  return category === 'write' || category === 'delegate' || category === 'execute'
+  return category === 'write' || category === 'delegate' || category === 'execute' || category === 'memory'
 }
 
 // 0.9.63: no read budget and no stopping. Todos keeps its Chief to orchestration by the tools it is given and
@@ -90,19 +595,20 @@ export function createChiefTurnTracker() {
 /**
  * Feed one started tool into the tracker. Returns null when the call is fine or was already flagged this turn,
  * otherwise `{ kind: 'forbidden', tool, category }` for a write / delegate / execute call by the Chief.
- * Reading never produces a verdict, however many times it happens.
+ * Reading never produces a verdict, however many times it happens. A host memory call (#133) is forbidden too,
+ * but its verdict comes from observeChiefHostMemory, after the call, when it is known whether it was refused.
  */
 export function observeChiefTool(tracker, toolName, { rawArgs = '' } = {}) {
   const { category, tool } = classifyChiefToolCall(toolName, rawArgs)
   tracker.total += 1
   if (category === 'dispatch') tracker.dispatched += 1
-  if (!isForbiddenChiefCategory(category)) return null
+  if (!isForbiddenChiefCategory(category) || category === 'memory') return null
   if (tracker.flagged.has(category)) return null
   tracker.flagged.add(category)
   return { kind: 'forbidden', tool, category }
 }
 
-const CATEGORY_LABEL = { write: '直接改文件', delegate: '自己开子代理', execute: '自己跑命令/代码' }
+const CATEGORY_LABEL = { write: '直接改文件', delegate: '自己开子代理', execute: '自己跑命令/代码', memory: '写宿主记忆' }
 
 export const CHIEF_GUARD_PREFIX = '提醒：总管'
 /** Notices written by 0.9.54–0.9.62, still present in older topics. */
@@ -461,4 +967,76 @@ export function formatChiefReadOnlyNudge(verdict, attempt = 1) {
   ]
   if (attempt >= 2) lines.push(`这是第 ${attempt} 次续跑：这一轮必须以结论或派工结束。`)
   return lines.join('\n')
+}
+
+// ---- #133: the Chief does not use the host's memory -----------------------------------------------------
+// A Chief session is long-lived and is woken many times a day; a cheap model treated "write the user's
+// instruction into memory" as its job and spent whole rounds on the host `memory` tool (one session: 161 calls,
+// see the skill note chief-memory-loop), filling a store that every other session of the user loads. Progress
+// belongs in the topic brief (update_topic_brief), durable team rules in the plugin's own store (manage_memory).
+//
+// What the plugin can do depends on the runtime of the Chief session:
+//   - Studio's built-in agent (`ekko-agent`): the host runs the plugin's `tool.before` hook before every tool,
+//     and `{ deny }` refuses the call (the tool does not run, the model gets the text below).
+//   - Hermes (the default engine): native tools run inside the Hermes process and no plugin hook sees them.
+//     The call cannot be refused; it is flagged in the topic and the Chief is told once to use the brief.
+
+/** Host memory tools: Hermes `memory`, and the `memory_*` family of the built-in agent. Only the bare native name: `manage_memory`, `list_memories` and tools of an MCP server (`mcp__x__memory_add`) are not these. */
+const HOST_MEMORY = /^memory(_[a-z0-9_]+)?$/
+
+export function isHostMemoryTool(name) {
+  return HOST_MEMORY.test(String(name || '').trim().toLowerCase())
+}
+
+/**
+ * The host memory tool a call uses: the call itself, or any tool invoked through a `tool_call` wrapper
+ * (every inner name is looked at, whatever else the wrapper calls). '' when there is none.
+ */
+export function hostMemoryToolIn(name, rawArgs = '') {
+  if (isHostMemoryTool(name)) return String(name).trim().toLowerCase()
+  if (baseToolName(name) !== 'tool_call') return ''
+  const text = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs || '')
+  for (const m of text.matchAll(/\\?"name\\?"\s*:\s*\\?"([^"\\]+)\\?"/g)) {
+    if (isHostMemoryTool(m[1])) return m[1].trim().toLowerCase()
+  }
+  return ''
+}
+
+/** Once per turn: `{ kind: 'forbidden', category: 'memory', tool }` for a host memory call by the Chief, else null. */
+export function observeChiefHostMemory(tracker, toolName, { rawArgs = '' } = {}) {
+  const tool = hostMemoryToolIn(toolName, rawArgs)
+  if (!tool || tracker.flagged.has('memory')) return null
+  tracker.flagged.add('memory')
+  return { kind: 'forbidden', tool, category: 'memory' }
+}
+
+/** The sentence every refusal and correction carries. */
+export const CHIEF_MEMORY_USE_BRIEF = '用 update_topic_brief 记'
+const MEMORY_WHERE = `进度/状态${CHIEF_MEMORY_USE_BRIEF}（goal / progress / next / waiting_on_you / blocked）；长期团队规则用 manage_memory；宿主记忆只作只读参考`
+
+/** Text the model receives as the tool result when the hook refuses the call. */
+export function formatChiefHostMemoryDeny(tool = 'memory') {
+  return `已拒绝：总管不能调用宿主 ${tool || 'memory'}，本次调用没有执行、没有写入任何内容。${MEMORY_WHERE}。不要重试这个工具。`
+}
+
+/** Automatic corrections per topic in a row (a turn without a host memory call resets the count). */
+export const CHIEF_MAX_MEMORY_CORRECTIONS = 2
+
+/** Message queued for the Chief when the call could not be refused (Hermes engine). */
+export function formatChiefMemoryCorrection(tool = 'memory') {
+  return [
+    `[系统 · 纠偏] 你上一轮调用了宿主 ${tool || 'memory'}。总管不使用宿主记忆：它是用户所有会话共用的，不是这个话题的进度本。`,
+    `${MEMORY_WHERE}。`,
+    `现在把刚才想记的内容${CHIEF_MEMORY_USE_BRIEF}（调用 ${chiefToolName('update_topic_brief')}），然后接着做原来的事。不要再调用宿主 memory，也不要去修改或删除已经写进去的条目。`,
+  ].join('\n')
+}
+
+/**
+ * Topic notice for a host memory call. `refused`: the hook refused it; otherwise it ran (Hermes engine) and
+ * `corrected` says whether a correction was queued for the Chief.
+ */
+export function formatChiefMemoryNotice(verdict, { refused = false, corrected = false } = {}) {
+  const tool = verdict?.tool || 'memory'
+  if (refused) return `${CHIEF_GUARD_PREFIX}调用了 ${tool}（${CATEGORY_LABEL.memory}），已拒绝，没有写入；已告诉它${CHIEF_MEMORY_USE_BRIEF}。`
+  return `${CHIEF_GUARD_PREFIX}调用了 ${tool}（${CATEGORY_LABEL.memory}）。当前总管会话的引擎不经过插件，这次调用拦不住、只能提示；${corrected ? `已自动让它改为${CHIEF_MEMORY_USE_BRIEF}` : `已连续提醒 ${CHIEF_MAX_MEMORY_CORRECTIONS} 次，不再自动提醒，可直接告诉它${CHIEF_MEMORY_USE_BRIEF}`}。`
 }

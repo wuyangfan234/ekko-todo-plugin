@@ -107,9 +107,9 @@ async function setup() {
     watches: scalar('SELECT COUNT(*) AS n FROM todo_watches'),
     topics: scalar('SELECT COUNT(*) AS n FROM topics'),
     messages: scalar('SELECT COUNT(*) AS n FROM topic_messages'),
-    wakes: scalar('SELECT COUNT(*) AS n FROM wake_log'),
+    wakes: scalar('SELECT (SELECT COUNT(*) FROM wake_log) + (SELECT COUNT(*) FROM topic_adopt_keys) AS n') /* C3 (#157): topic-adopt rows live in topic_adopt_keys */,
   })
-  const adoptRows = topicId => scalar('SELECT COUNT(*) AS n FROM wake_log WHERE wake_key = ?', `topic-adopt:${topicId}`)
+  const adoptRows = topicId => scalar('SELECT COUNT(*) AS n FROM topic_adopt_keys WHERE wake_key = ?', `topic-adopt:${topicId}`) /* C3 (#157) */
   const topicOf = id => db.getTopic(1, 'default', id)
   const hostEvent = (type, sessionId, data = {}) => orch.handleHostEvent({ type, data: { session_id: sessionId, ...data } }, run)
   const systemTexts = topicId => topicOf(topicId).messages.filter(m => m.kind === 'system').map(m => m.text)
@@ -340,23 +340,23 @@ test('#121 G3: a project that does not exist, and an empty project_id, are refus
   } finally { ctx.cleanup() }
 })
 
-test('#121 G2: a tool_call wrapper and a Chief that is merely running are guesses: refused', async () => {
+test('#121/#138 G2: an active-run Chief declaring itself succeeds; a tool_call wrapper on it is still refused', async () => {
   const ctx = await setup()
   try {
-    const { orch, run, alpha, fresh, hostEvent, frozen } = ctx
+    const { orch, run, alpha, beta, fresh, hostEvent, frozen } = ctx
     await hostEvent('chat.run.started', 'sess-fresh')
-    const before = frozen(fresh.id)
     const running = orch.resolveChiefCaller(run, 'set_topic_project')
-    assert.deepEqual({ tier: running.tier, ids: running.topics.map(t => t.id), ambiguous: running.ambiguous }, { tier: 'active-run', ids: [fresh.id], ambiguous: false }, 'one candidate, not ambiguous: only the tier refuses')
-    const guessed = await set(ctx, fresh, alpha)
-    assert.equal(guessed.ok, false)
-    assert.equal(guessed.error, 'CALLER_AMBIGUOUS')
-    assert.equal(frozen(fresh.id), before)
+    assert.deepEqual({ tier: running.tier, ids: running.topics.map(t => t.id), ambiguous: running.ambiguous }, { tier: 'active-run', ids: [fresh.id], ambiguous: false })
+    // #138: CLI/external Chief with an active run calling set_topic_project directly for its own topic succeeds.
+    const directActive = await set(ctx, fresh, alpha)
+    assert.equal(directActive.ok, true)
+    assert.equal(ctx.topicOf(fresh.id).projectId, alpha.id)
+    // A call behind a tool_call wrapper is still refused (cannot tell which tool is wrapped).
     await hostEvent('chat.tool.started', 'sess-fresh', { name: 'tool_call' })
     const wrapped = orch.resolveChiefCaller(run, 'set_topic_project')
     assert.deepEqual({ tier: wrapped.tier, ids: wrapped.topics.map(t => t.id), ambiguous: wrapped.ambiguous }, { tier: 'wrapper', ids: [fresh.id], ambiguous: false })
-    const beforeWrapped = frozen(fresh.id) // the host event above is itself reported to the page
-    const res = await set(ctx, fresh, alpha)
+    const beforeWrapped = frozen(fresh.id)
+    const res = await set(ctx, fresh, beta)
     assert.equal(res.ok, false)
     assert.equal(res.error, 'CALLER_AMBIGUOUS')
     assert.match(res.content, /按工具名直接调用 set_topic_project（不要经 tool_call 包装）/)
@@ -364,28 +364,29 @@ test('#121 G2: a tool_call wrapper and a Chief that is merely running are guesse
   } finally { ctx.cleanup() }
 })
 
-test('#121 G2: two Chief sessions, or a Chief and a session that is no Chief, with the tool open by name: refused; alone it is allowed', async () => {
+test('#121/#138 G2: two Chief sessions with the tool open by name each bind themselves; mixed with a non-Chief is still refused', async () => {
   const ctx = await setup()
   try {
-    const { orch, run, alpha, fresh, hostEvent, frozen, chiefTopic } = ctx
+    const { orch, run, alpha, beta, fresh, hostEvent, frozen, chiefTopic } = ctx
     const second = await chiefTopic('sess-fresh-2', { title: '另一个新话题' })
     await hostEvent('chat.tool.started', 'sess-fresh', { name: SET_TOOL })
     await hostEvent('chat.tool.started', 'sess-fresh-2', { name: SET_TOOL })
-    const before = frozen(fresh.id)
-    const beforeSecond = frozen(second.id)
     assert.equal(orch.resolveChiefCaller(run, 'set_topic_project').topics.length, 2)
-    const two = await set(ctx, fresh, alpha)
-    assert.equal(two.error, 'CALLER_AMBIGUOUS')
+    // #138: two Chiefs of the same user/profile open on set_topic_project can each bind their own topic.
+    assert.equal((await set(ctx, fresh, alpha)).ok, true)
+    assert.equal((await set(ctx, second, beta)).ok, true)
     await hostEvent('chat.tool.completed', 'sess-fresh-2', { name: SET_TOOL })
     await hostEvent('chat.tool.started', 'sess-worker', { name: SET_TOOL })
+    const before = frozen(fresh.id)
+    const beforeSecond = frozen(second.id)
     const mixed = orch.resolveChiefCaller(run, 'set_topic_project')
     assert.deepEqual({ tier: mixed.tier, ids: mixed.topics.map(t => t.id), ambiguous: mixed.ambiguous }, { tier: 'by-name', ids: [fresh.id], ambiguous: true })
-    const again = await set(ctx, fresh, alpha)
+    const again = await set(ctx, fresh, beta)
     assert.equal(again.error, 'CALLER_AMBIGUOUS')
     assert.equal(frozen(fresh.id), before)
     assert.equal(frozen(second.id), beforeSecond)
     await hostEvent('chat.tool.completed', 'sess-worker', { name: SET_TOOL })
-    assert.equal((await set(ctx, fresh, alpha)).ok, true, 'control')
+    assert.equal((await set(ctx, fresh, beta)).ok, true, 'control')
   } finally { ctx.cleanup() }
 })
 

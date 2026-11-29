@@ -97,6 +97,8 @@ test('audit#11 r3: twenty 120 KB topic messages are capped when stored and the b
   try {
     const { db } = ctx
     const topic = db.createTopic(1, 'default', { title: 'long' })
+    // C6A (#154): only active topics (running or holding an active todo) carry messages in get-state.
+    db.updateTopic(1, 'default', topic.id, { isRunning: true })
     for (let i = 0; i < 20; i += 1) db.addTopicMessage(1, 'default', topic.id, { kind: 'chief', text: `M${i} ${'话'.repeat(120_000)}`, createdAt: 1000 + i })
     const rows = ctx.rawRead(raw => raw.prepare('SELECT text FROM topic_messages').all())
     assert.equal(rows.length, 20)
@@ -109,14 +111,19 @@ test('audit#11 r3: twenty 120 KB topic messages are capped when stored and the b
 test('audit#11 r3: oversized topic messages already in the database are shortened in the board view only', async () => {
   const ctx = setup()
   try {
-    const { db } = ctx
+    const { db, orch, run } = ctx
     const topic = db.createTopic(1, 'default', { title: 'legacy' })
+    db.updateTopic(1, 'default', topic.id, { isRunning: true })
     db.addTopicMessage(1, 'default', topic.id, { kind: 'chief', text: 'seed', createdAt: 1 })
     ctx.rawWrite(raw => raw.prepare('UPDATE topic_messages SET text = ?').run(`LEGACY ${'x'.repeat(1_900_000)}`))
     const snap = await assertLoads(ctx, 'legacy message')
     const msg = snap.topics.find(t => t.id === topic.id).messages[0]
     assert.ok(msg.text.length <= 20_000 && msg.text.startsWith('LEGACY '))
     assert.equal(msg.textTrimmed, true)
+    // Also verify list-topic-messages clamps oversized legacy rows in the view without altering storage.
+    const page = orch.listTopicMessages(run, { topicId: topic.id, limit: 10 })
+    assert.equal(page.items.length, 1)
+    assert.ok(page.items[0].text.length <= 20_000 && page.items[0].textTrimmed === true)
     assert.ok(ctx.rawRead(raw => raw.prepare('SELECT length(text) AS n FROM topic_messages').get().n) > 1_900_000)
   } finally { ctx.cleanup() }
 })

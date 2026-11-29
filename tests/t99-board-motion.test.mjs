@@ -189,8 +189,12 @@ test('Todo #99 card motion: hover / press / drag / landing numbers, stable targe
   assert.equal(cardMotionProps({ dragging: false }).animate, rest.animate, 'drag end returns to the rest target')
 
   const land = cardMotionProps({ landing: true })
-  assert.deepEqual(land.animate.y, [6, 0], 'lands from 6px low')
+  assert.deepEqual(land.animate.y, [CARD_MOTION.landFromPx, 0], 'lands from low with hop-in')
+  assert.deepEqual(land.animate.scale, [CARD_MOTION.landFromScale, 1], 'lands from slight shrink')
+  assert.deepEqual(land.animate.rotate, [CARD_MOTION.landFromRotateDeg, 0], 'lands with tilted hop-in')
   assert.equal(land.transition.y, CARD_LAND_SPRING)
+  assert.equal(land.transition.scale, CARD_LAND_SPRING)
+  assert.equal(land.transition.rotate, CARD_LAND_SPRING)
   const zeta = CARD_LAND_SPRING.damping / (2 * Math.sqrt(CARD_LAND_SPRING.stiffness * CARD_LAND_SPRING.mass))
   assert.ok(zeta > 0.35 && zeta < 0.7, `under-damped enough for a small overshoot, not a wobble (${zeta.toFixed(2)})`)
   // The 1s live tick re-renders a landed card: it must hand motion the very same target, or the landing replays.
@@ -199,7 +203,7 @@ test('Todo #99 card motion: hover / press / drag / landing numbers, stable targe
   assert.equal(cardMotionProps().animate, rest.animate)
 
   const enter = cardMotionProps({ enterDelayMs: 64 })
-  assert.deepEqual(enter.initial, { opacity: 0, y: 8, scale: 0.98 })
+  assert.deepEqual(enter.initial, { opacity: 0, y: CARD_MOTION.enterFromPx, scale: CARD_MOTION.enterFromScale, rotate: CARD_MOTION.enterFromRotateDeg })
   assert.equal(enter.transition.y.delay, 0.064)
   assert.equal(cardMotionProps({ enterDelayMs: 64 }).transition, enter.transition)
   assert.equal(cardMotionProps({ enterDelayMs: 64, entered: true }).transition, rest.transition, 'the delay ends with the entrance')
@@ -251,6 +255,7 @@ test('Todo #99 styles: tokens mirror motion.js, only shadow / colour transitions
   assert.ok(section.length > 1500, 'section found')
   assert.equal(token('--ot-dur-card-hover'), `${CARD_MOTION.hoverMs}ms`)
   assert.equal(token('--ot-dur-card-press'), `${CARD_MOTION.pressMs}ms`)
+  assert.equal(token('--ot-dur-card-land'), `${CARD_MOTION.landPulseMs}ms`)
   assert.equal(token('--ot-ease-card'), `cubic-bezier(${CARD_EASE.join(', ')})`)
   assert.equal(token('--ot-confetti-dur'), `${CONFETTI.durationMs}ms`)
   assert.equal(token('--ot-confetti-start'), `${CONFETTI.startDelayMs}ms`)
@@ -349,6 +354,7 @@ async function mountBoard({ reduced = false } = {}) {
   const el = todos => mod.React.createElement(mod.KanbanBoard, {
     projects: [{ id: 'p1', name: 'demo' }], agents: [], topics: [], todos,
     selectedProjectId: 'all', activeTopicId: '', selectedTodoId: '', onlyHumanAttention: false, boardExpanded: false,
+    now: 5000,
     onOpenTodo: id => opened.push(id),
   })
   const first = [card('t1', 'building'), card('t2', 'review'), card('t3', 'done'), card('t4', 'done')]

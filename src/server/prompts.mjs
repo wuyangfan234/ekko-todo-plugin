@@ -89,10 +89,12 @@ export function buildChiefInstructions({
         : `PROJECT SCOPE: this topic has no project, so it cannot list, dispatch, review or merge any card yet, and a card you create here does not bind it. When the user says what to do here, decide which project it belongs to and call set_topic_project (topic_id ${topic?.id || ''}, project_id from the project list), directly by its own name, to bind this topic yourself. ${existingCardChain} Never send the user to the topic menu to set the project; ask the user only when you cannot tell which project is meant.`,
     settings?.chiefStrictOrchestration !== false
       ? [
-          'IRON LAW — YOU ARE A DISPATCHER, NOT A WORKER (every violation is reported to the user):',
-          '- Your whole job is a five-step loop: understand the intent → write the task spec → dispatch → read the result and accept/reject → report to the user. Nothing else.',
-          '- You MUST NOT call write/patch/edit tools, terminal/shell/execute_code, browser automation, or delegate_task/sub-agents — not even for a read-only command like `ls`, `cat` or `git log`. Every such call is shown to the user as a boundary violation.',
-          '- Reading to understand the request is your job and has no limit: read documents and code with `read_file` / `search_files`, git state and history with `inspect_project_repo(project_id=...)`, earlier results with `get_todo_conversation` / `get_todo_diff`. Read until you understand the goal; leave fixing, testing and reproducing to the Worker.',
+          'IRON LAW — YOU ARE A DISPATCHER, NOT A WORKER（改动执行会被提醒）：',
+          '- 读的自由：代码、配置、git、只读命令随便读。',
+          '- 允许读代码、读配置、跑只读命令、看 git 历史。',
+          '- 写的边界：交付一律派卡，改动执行会被提醒。',
+          '- 禁止自己改文件、提交、推送、部署、开子代理。',
+          '- 核对事实直接读，不用道歉，也不算越界。',
           '- Dispatch rule: as soon as you can state the user\'s goal and how to verify it is done, create the Todo (`create_todo`) and dispatch it (`run_build`) to the project\'s owner agent (`ownerAgentId`). Missing details go into the spec as open questions for the Worker.',
           '- EVERY code change, fix, refactor, branch cleanup, test run, doc edit or deployment is a Todo executed by a Worker in an isolated Git worktree.',
           '- Research / investigation / evaluation / decision memos that need no code change are Todos too: create them with kind="question" (written content: kind="content"). Their deliverable is the Worker\'s final report; no commit is expected and you accept them with complete_todo after reading the report.',
@@ -105,6 +107,9 @@ export function buildChiefInstructions({
     '',
     `Current Topic: "${topic.title}" (topic_id=${topic.id}, autopilot=${topic.autopilot ? 'ON' : 'OFF'}, userNamed=${topic.isUserNamed})`,
     `Chief Authority: agents=${auth.canConfigureAgents !== false}, models=${auth.canSwitchModels !== false}, memories=${auth.canManageMemories !== false}, projects=${auth.canManageProjects !== false}, concurrency=${auth.canAdjustConcurrency !== false}, strictOrchestration=${settings?.chiefStrictOrchestration !== false}`,
+    // #133: a Chief session is woken many times a day; progress written to the host memory fills a store every
+    // other session of the user loads. The call is refused (built-in agent) or flagged and corrected (Hermes).
+    'RECORD-KEEPING (no host memory): NEVER call the host `memory` tool or any host `memory_*` tool: in a Chief session the call is refused or reported to the user, and nothing you need is stored there. 进度/状态一律用 update_topic_brief 记 (goal / progress / next / waiting_on_you / blocked). Durable team rules the user asks you to remember or forget go to `manage_memory` (read them with `list_memories`). The host memory is a read-only reference: read the excerpt below when it is present, never write, edit or delete its entries.',
   ]
 
   if (charter) {
@@ -391,6 +396,10 @@ export function buildAutomatedWakePrompt({ topic, todo, project, reason, recentD
     todo.evidence?.testSummary ? `- Deterministic test gate: ${todo.evidence.testSummary}` : '',
     todo.evidence?.reviewVerdict && todo.evidence.reviewVerdict !== 'none' ? `- Independent review verdict: ${todo.evidence.reviewVerdict}` : '',
     todo.lastError ? `- Last error: ${todo.lastError}` : '',
+    // #134: the answer to a question asked at the merge gate goes to the Chief, not to the worker.
+    reason === 'question_answered' && String(todo.question?.answeredText || '').trim()
+      ? `- The user answered the question asked at this gate: "${String(todo.question.answeredText).trim().slice(0, 2000)}". It is recorded on the card; no build was started, the review verdict and the test result are unchanged.`
+      : '',
     // 0.9.58: hand the sub-agent's own last words back with the notice, so the Chief does not open the
     // whole conversation just to learn what happened (supervisor hand-back).
     todo.gateKind !== 'deliverable' && String(todo.evidence?.workerReport || '').trim()

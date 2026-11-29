@@ -38,5 +38,5 @@ test('unified new menu uses compact single-row styles without changing the comma
   assert.doesNotMatch(css, /ot-unified-new-copy/, 'subtitle-only styles are removed')
   assert.match(css, /\.ot-unified-new-item \{ align-items: center !important; height: 34px !important;/)
   assert.doesNotMatch(css, /\.ot-unified-new-item\s+small/)
-  assert.match(read('../src/client/components/CommandPalette.jsx'), /新建总管话题（模型自动命名）/)
+  assert.match(read('../src/client/components/CommandPalette.jsx'), /label: '新建总管话题'/)
 })

@@ -84,7 +84,7 @@ async function setup() {
   const stored = () => ({
     topics: committed('SELECT COUNT(*) AS n FROM topics')[0].n,
     messages: committed('SELECT COUNT(*) AS n FROM topic_messages')[0].n,
-    wakes: committed('SELECT COUNT(*) AS n FROM wake_log')[0].n,
+    wakes: committed('SELECT (SELECT COUNT(*) FROM wake_log) + (SELECT COUNT(*) FROM topic_adopt_keys) AS n') /* C3 (#157): topic-adopt rows live in topic_adopt_keys */[0].n,
     cards: committed('SELECT id, topic_id, revision FROM todos ORDER BY id').map(r => `${r.id}|${r.topic_id}|${r.revision}`),
     watches: committed('SELECT topic_id, todo_id, active FROM todo_watches ORDER BY topic_id, todo_id').map(r => `${r.topic_id}|${r.todo_id}|${r.active}`),
   })

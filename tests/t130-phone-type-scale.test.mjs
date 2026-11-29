@@ -126,9 +126,10 @@ function ratio(value) {
   return out
 }
 
-// The #130 section of the stylesheet: from its header comment to the end of the file.
+// The #130 section of the stylesheet: from its header comment to the next Todo section (or EOF).
 const SECTION_AT = css.indexOf('/* ---------- Todo #130: one phone type scale for the whole plugin')
-const SECTION = css.slice(SECTION_AT)
+const NEXT_SECTION_AT = SECTION_AT >= 0 ? css.indexOf('/* ---------- Todo #', SECTION_AT + 1) : -1
+const SECTION = SECTION_AT >= 0 ? css.slice(SECTION_AT, NEXT_SECTION_AT >= 0 ? NEXT_SECTION_AT : css.length) : ''
 
 // ---------------------------------------------------------------- A. one phone type scale
 test('#130 phones: the two small type steps move to 13 / 15 for every page, titles to 16', () => {
@@ -168,9 +169,10 @@ test('#130 desktop is untouched: every rule of the #130 section sits inside a ph
   for (const ch of top) { if (ch === '{') depth++; else if (ch === '}') depth--; else if (depth === 0) outside += ch }
   const preludes = outside.split('\n').map(s => s.trim()).filter(Boolean)
   assert.deepEqual(preludes, ['@media (max-width: 780px)', '@media (max-width: 359px)'])
-  const first = RULES.find(r => r.selector === '.ot-card-title' && r.media && r.decls['line-height'])
+  const sectionRules = parseRules(SECTION)
+  const first = sectionRules.find(r => r.selector === '.ot-card-title' && r.media && r.decls['line-height'])
   assert.ok(first, 'the section starts with the phone card title rule')
-  const mine = RULES.filter(r => r.order >= first.order)
+  const mine = sectionRules.filter(r => r.order >= first.order)
   assert.ok(mine.length >= 20, `${mine.length} rules in the section`)
   for (const rule of mine) assert.match(rule.media || '', /\(max-width:\s*(780|359)px\)/, `${rule.selector} is phone-only`)
 })

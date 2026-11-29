@@ -104,8 +104,15 @@ export function showBrowserNotification({ title, body, tag = '', onClick } = {})
  * Diff previous and next workbench snapshots to detect newly completed, failed,
  * or human-attention-requiring Todos and Topics.
  */
-export function detectCompletionEvents(prevState, nextState) {
+/**
+ * `opts.messagesOf(topic, side)` ('prev' | 'next') returns the messages the page shows for a topic
+ * (cached history merged with the snapshot tail, #154). Without it the snapshot's own `messages` are used.
+ */
+export function detectCompletionEvents(prevState, nextState, opts = {}) {
   if (!prevState || !nextState) return []
+  const messagesOf = typeof opts?.messagesOf === 'function'
+    ? opts.messagesOf
+    : tp => (Array.isArray(tp?.messages) ? tp.messages : [])
   const events = []
 
   const prevTodos = new Map((prevState.todos || []).map(td => [td.id, td]))
@@ -171,17 +178,27 @@ export function detectCompletionEvents(prevState, nextState) {
       })
     } else if (old.isRunning && !tp.isRunning && !tp.lastError && !newWait) {
       // Only chime softly when a Chief turn finishes cleanly with a new assistant message
-      if ((tp.messages?.length || 0) > (old.messages?.length || 0)) {
-        const lastMsg = tp.messages[tp.messages.length - 1]
-        if (lastMsg?.kind === 'chief') {
-          events.push({
-            id: `chief-done:${tp.id}:${lastMsg.id}`,
-            tone: 'success',
-            title: `大总管已完成回复 · ${tp.title}`,
-            body: String(lastMsg.text || '').replace(/[#*`>\n]+/g, ' ').trim().slice(0, 100),
-            topicId: tp.id,
-          })
-        }
+      // #154: an idle topic without active cards comes back with `messages: []`, so look at the merged view
+      // and fall back to the stored message count when the reply is not in view at all.
+      const lastMsg = messagesOf(tp, 'next')?.at(-1)
+      const oldLast = messagesOf(old, 'prev')?.at(-1)
+      const grew = Number(tp.messageCount || 0) > Number(old.messageCount || 0)
+      if (lastMsg && lastMsg.id !== oldLast?.id && lastMsg.kind === 'chief') {
+        events.push({
+          id: `chief-done:${tp.id}:${lastMsg.id}`,
+          tone: 'success',
+          title: `大总管已完成回复 · ${tp.title}`,
+          body: String(lastMsg.text || '').replace(/[#*`>\n]+/g, ' ').trim().slice(0, 100),
+          topicId: tp.id,
+        })
+      } else if (grew && (!lastMsg || lastMsg.id === oldLast?.id)) {
+        events.push({
+          id: `chief-done:${tp.id}:n${Number(tp.messageCount || 0)}`,
+          tone: 'success',
+          title: `大总管已完成回复 · ${tp.title}`,
+          body: '有新回复，点开查看。',
+          topicId: tp.id,
+        })
       }
     }
   }

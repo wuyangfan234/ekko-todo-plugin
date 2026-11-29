@@ -232,7 +232,7 @@ async function mount(sessions = SESSIONS) {
   await React.act(async () => { root.render(React.createElement(SessionTraceView, { ctx, onBack() {} })) })
   await settle()
   const q = id => walk(container).find(el => el.getAttribute('data-testid') === id) || null
-  const sessionButtons = () => walk(container).filter(el => /^trace-session-/.test(el.getAttribute('data-testid') || ''))
+  const sessionButtons = () => walk(container).filter(el => el.localName === 'button' && /^trace-session-/.test(el.getAttribute('data-testid') || ''))
     .map(el => el.getAttribute('data-testid').slice('trace-session-'.length))
   const click = async el => {
     assert.ok(el, 'element to click exists')
@@ -247,7 +247,7 @@ async function mount(sessions = SESSIONS) {
 const KINDS = ['all', 'chief', 'build', 'review']
 const LABELS = { all: '全部', chief: '总管', build: '构建', review: '审查' }
 
-test('a) the kind bar has exactly four tabs with label and correct count', async () => {
+test('a) the kind bar has exactly four tabs with exact 2-char labels (counts removed by #146)', async () => {
   const v = await mount()
   try {
     const bar = v.q('trace-kind-tabs')
@@ -256,14 +256,11 @@ test('a) the kind bar has exactly four tabs with label and correct count', async
     assert.equal(bar.getAttribute('aria-label'), '会话分类')
     const tabs = walk(bar).filter(el => el.localName === 'button')
     assert.equal(tabs.length, 4)
-    const expected = { all: 6, chief: 1, build: 2, review: 3 }
     for (const [i, k] of KINDS.entries()) {
       const tab = v.q(`trace-kind-tab-${k}`)
       assert.equal(tabs[i], tab, `tab ${k} in position ${i}`)
       assert.equal(tab.getAttribute('role'), 'tab')
-      const text = tab.textContent
-      assert.ok(text.includes(LABELS[k]), `${k} label in "${text}"`)
-      assert.ok(text.replace(LABELS[k], '').includes(String(expected[k])), `${k} count ${expected[k]} in "${text}"`)
+      assert.equal(tab.textContent, LABELS[k], `${k} exact label without count`)
     }
     assert.equal(v.q('trace-kind-tab-all').getAttribute('aria-selected'), 'true')
     assert.equal(v.q('trace-kind-tab-build').getAttribute('aria-selected'), 'false')
@@ -316,7 +313,7 @@ test('e) a kind with zero sessions is shown but disabled; others are enabled', a
     const chief = v.q('trace-kind-tab-chief')
     assert.ok(chief, 'zero-count tab is still rendered')
     assert.equal(chief.hasAttribute('disabled'), true)
-    assert.ok(chief.textContent.includes('0'))
+    assert.equal(chief.textContent, '总管')
     for (const k of ['all', 'build', 'review']) assert.equal(v.q(`trace-kind-tab-${k}`).hasAttribute('disabled'), false, k)
   } finally { await v.unmount() }
 })

@@ -103,8 +103,9 @@ test('v0.9.1: Chief busy-poll (sleep / direct sqlite reads) is warned once then 
     assert.equal(db.getTopic(1, 'default', topic.id).isRunning, true)
 
     // With no unfinished todos: first sleep only warns; a second one (even a short sleep loop) stops.
+    // #158: a bounded sleep of up to 120 s in total is no longer a poll; 300 s still is.
     db.updateTodo(1, 'default', todo.id, { phase: 'done' })
-    fake.sessions.get('sess-chief').messages = [{ role: 'assistant', content: '', tool_calls: [{ id: 'c4', function: { name: 'terminal', arguments: JSON.stringify({ command: 'sleep 60' }) } }] }]
+    fake.sessions.get('sess-chief').messages = [{ role: 'assistant', content: '', tool_calls: [{ id: 'c4', function: { name: 'terminal', arguments: JSON.stringify({ command: 'sleep 300' }) } }] }]
     await orch.handleHostEvent(ev, run)
     assert.deepEqual(fake.stopped, [], 'no pending todo: first strike only warns')
     assert.ok(db.getTopic(1, 'default', topic.id).messages.at(-1).text.startsWith('⚠️ 大总管正在轮询等待'))

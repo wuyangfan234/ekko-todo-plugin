@@ -8,6 +8,25 @@
 
 export const OPEN_LOCAL_FILE_EVENT = 'ekko-todo:open-local-file'
 
+/**
+ * #141: Build headers for the optional direct `/api/studio/uploads` fast path.
+ * Always prioritizes the host-supplied `ctx.identity.profile` over localStorage so
+ * multi-profile / iframe views never send a stale or mismatched `X-Hermes-Profile`.
+ */
+export function buildStudioUploadHeaders({ identityProfile = '', storage = (typeof localStorage !== 'undefined' ? localStorage : null) } = {}) {
+  const headers = {}
+  let apiKey = ''
+  let storedProfile = ''
+  if (storage && typeof storage.getItem === 'function') {
+    try { apiKey = String(storage.getItem('hermes_api_key') || '') } catch {}
+    try { storedProfile = String(storage.getItem('hermes_active_profile_name') || '') } catch {}
+  }
+  const prof = String(identityProfile || '').trim() || storedProfile.trim() || 'default'
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+  if (prof) headers['X-Hermes-Profile'] = prof
+  return headers
+}
+
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|ico|heic)$/i
 const MIME_BY_EXT = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif',

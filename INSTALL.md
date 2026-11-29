@@ -16,7 +16,7 @@ Ekko ToDo 是 Ekko Studio（`hermes-web-ui`）的插件，不是独立网站。�
 
 可选：GitHub CLI（`gh`）。装了可以在插件里浏览自己的仓库；不装也能用仓库地址或本地目录添加项目。
 
-插件声明的 Studio 权限：`ui`、`api.read`、`api.write`、`tools`、`events`、`automation`。这些只限制它能调用哪些 Studio 接口，不是沙箱：插件后端和 Studio 用同一个系统账号运行。只安装你信得过来源的副本。
+插件声明的 Studio 权限：`ui`、`api.read`、`api.write`、`tools`、`events`、`hooks`、`automation`。这些只限制它能调用哪些 Studio 接口，不是沙箱：插件后端和 Studio 用同一个系统账号运行。只安装你信得过来源的副本。
 
 ## 安装
 

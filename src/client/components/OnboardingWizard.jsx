@@ -30,7 +30,7 @@ const TEAM_SCENARIOS = [
     id: 'engineering',
     title: '软件研发团队',
     tag: '软件研发',
-    desc: '大总管拆任务，开发 Agent 写代码，审查 Agent 只读复核',
+    desc: '总管拆单，开发写码，审查只读复核。',
     Icon: Code,
     members: [
       { name: '代码开发', role: '开发执行', avatar: 'notion:eng-builder-a1' },
@@ -65,7 +65,7 @@ const TEAM_SCENARIOS = [
     id: 'assistant',
     title: '个人全能助理',
     tag: '轻量',
-    desc: '大总管处理日常事务，执行助手整理文档，以后可以再加人',
+    desc: '总管管事务，助手理文档，随时可加人。',
     Icon: UserCircle,
     members: [
       { name: '执行助手', role: '通用助理', avatar: 'notion:assist-helper-k9' },
@@ -303,7 +303,7 @@ export function OnboardingWizard({
                       <span>{engineGate.guide}</span>
                       <span>{engineGate.consequence}</span>
                       {engineGate.acknowledged ? (
-                        <span data-testid="onboard-engine-ack-done">你已选择仍要继续：可以点「下一步」，但总管要等这个引擎装好才能工作。</span>
+                        <span data-testid="onboard-engine-ack-done">可先继续，引擎装好后总管即生效。</span>
                       ) : (
                         <span style={{ display: 'inline-flex', gap: 8, flexWrap: 'wrap' }}>
                           {installedEngines[0] && (
@@ -431,7 +431,7 @@ export function OnboardingWizard({
                             <span>{sc.title}</span>
                           </span>
                           <span className={`ot-pill-soft ${active ? 'is-active-tag' : ''}`} style={{ fontSize: 'var(--ot-fs-xs)' }}>
-                            {active ? '✓ 已选' : sc.tag}
+                            {active ? '已选' : sc.tag}
                           </span>
                         </div>
                         <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-text-2)', lineHeight: 1.5 }}>{sc.desc}</div>
@@ -452,7 +452,7 @@ export function OnboardingWizard({
                 <div className="ot-setting-card" style={{ gap: 8, padding: '12px 14px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                     <span style={{ fontSize: 'var(--ot-fs-xs)', fontWeight: 600, color: 'var(--ot-text)' }}>
-                      即将为你组建的团队架构（{activeScenario.title}）
+                      待建团队（{activeScenario.title}）
                     </span>
                     <span style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}>进入工作台后可随时增删成员</span>
                   </div>

@@ -29,6 +29,8 @@ export const todoMachine = createMachine({
         ENQUEUE: 'queued',
         CONFIRM_PLAN: 'building',
         ANSWER_QUESTION: 'building',
+        // #134: the answer to a question asked at the merge gate puts the card back there (no build).
+        ANSWER_AT_GATE: 'review',
         START_BUILD: 'building',
         REQUEST_CHANGES: 'building',
         CANCEL: 'todo',

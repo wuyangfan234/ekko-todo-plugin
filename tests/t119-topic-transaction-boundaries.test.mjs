@@ -86,9 +86,9 @@ async function setup() {
     watches: scalar('SELECT COUNT(*) AS n FROM todo_watches'),
     topics: scalar('SELECT COUNT(*) AS n FROM topics'),
     messages: scalar('SELECT COUNT(*) AS n FROM topic_messages'),
-    wakes: scalar('SELECT COUNT(*) AS n FROM wake_log'),
+    wakes: scalar('SELECT (SELECT COUNT(*) FROM wake_log) + (SELECT COUNT(*) FROM topic_adopt_keys) AS n') /* C3 (#157): topic-adopt rows live in topic_adopt_keys */,
   })
-  const adoptRows = topicId => scalar('SELECT COUNT(*) AS n FROM wake_log WHERE wake_key = ?', `topic-adopt:${topicId}`)
+  const adoptRows = topicId => scalar('SELECT COUNT(*) AS n FROM topic_adopt_keys WHERE wake_key = ?', `topic-adopt:${topicId}`) /* C3 (#157) */
   const topicOf = id => db.getTopic(1, 'default', id)
   const topicsOf = project => db.listTopics(1, 'default', { includeArchived: true }).filter(t => t.projectId === project.id)
   // Replaces one db method by one that throws, for the duration of fn; `hits` counts how often it was reached.

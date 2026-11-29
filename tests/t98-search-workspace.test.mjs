@@ -14,6 +14,7 @@ import { createDatabase } from '../src/server/db.mjs'
 import { createOrchestrator } from '../src/server/orchestrator.mjs'
 import { fitSnapshotBudget } from '../src/server/diff-budget.mjs'
 import { SEARCH_FIELD_SCORES as S } from '../src/server/search.mjs'
+import { coldPayloadText } from '../src/server/retention.mjs'
 import { highlightSegments, makeSnippet, matchesQuery, normalizeSearchQuery, parseNumberQuery, todoSearchFields } from '../src/shared/search-text.mjs'
 import { createSearchRunner, localWorkspaceSearch } from '../src/client/workspace-search-core.js'
 import { validateModel } from '../sdk/harness/contracts.mjs'
@@ -472,6 +473,9 @@ const BASE_TABLES = { todos: ['t', 'idx_todos_scope'], topics: ['tp', 'idx_topic
 
 test('#98 performance (structural): 1000 cards + 10000 timeline rows — one statement per group, scope index, no table scan', () => {
   const { db, raw } = perfFixture()
+  // C3 (#157): the topics statement also reads topic_messages_cold through ekko_cold_text(), a function the
+  // plugin registers on its own connection; the EXPLAIN connection here needs it too.
+  raw.function('ekko_cold_text', { deterministic: true }, coldPayloadText)
   assert.equal(raw.prepare('SELECT count(*) AS n FROM todos t, json_each(t.timeline_json)').get().n, 10000, '10000 timeline rows')
   assert.equal(raw.prepare('SELECT count(*) AS n FROM todos').get().n, 1000, '1000 cards')
   let printed = false

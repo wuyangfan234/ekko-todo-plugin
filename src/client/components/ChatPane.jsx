@@ -1,9 +1,9 @@
-import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as Collapsible from '@radix-ui/react-collapsible'
 import * as Popover from '@radix-ui/react-popover'
 import { m } from 'motion/react'
 import { LocalAwareHtml, LocalAwareText, renderChatMarkdown } from './LocalFilePreview.jsx'
-import { openLocalFile, isImagePath } from '../local-files.js'
+import { openLocalFile, isImagePath, buildStudioUploadHeaders } from '../local-files.js'
 import { LoopLiveNotice, LoopStoppedNotice } from './LoopNotice.jsx'
 import { isLoopStopNotice } from '../../shared/loop-guard.mjs'
 import { TopicScopeNotice } from './TopicScopeNotice.jsx'
@@ -299,7 +299,7 @@ function TopicBriefCard({ topic, busy, onClearWaiting, onOpenDecision }) {
                   disabled={busy}
                   onClick={() => submitReply(opt)}
                   data-testid={`brief-opt-${opt.id}`}
-                  title={`一键批复选择「${opt.label}」并通知大总管`}
+                  title={`批复选择「${opt.label}」并通知大总管`}
                 >
                   <span className="ot-brief-opt-key">{['A', 'B', 'C', 'D'][idx] || idx + 1}</span>
                   <span>{opt.label}</span>
@@ -428,7 +428,7 @@ const ChiefMessage = memo(function ChiefMessage({ message, chiefAgent, topicTitl
       <div className="ot-msg-chief-avatar">
         <AgentAvatar agent={chiefAgent} role="chief" size={26} />
       </div>
-      <div className="ot-msg-chief">
+      <div className="ot-msg-chief" data-testid="msg-chief" data-msg-id={message.id}>
         <div className={`ot-md-wrap ${isLong && !expanded ? 'is-clamped' : ''}`}>
           <LocalAwareHtml className="ot-md" html={html} />
           {isLong && !expanded && <div className="ot-md-fade" aria-hidden="true" />}
@@ -493,10 +493,12 @@ const ChiefMessage = memo(function ChiefMessage({ message, chiefAgent, topicTitl
 
 // The streamed answer of a turn that already ended but is not in the saved message list yet. The server
 // saves it on its own (it polls the host transcript); this copy only bridges the gap so the answer does not
-// vanish for a few seconds. After 8s it says the page keeps retrying and offers "sync now".
+// vanish for a few seconds. After 8s it says the page keeps retrying and offers "sync now". After 90s or 3
+// failed manual syncs it converges to 'unmatched', states the factual diagnosis, and offers two concrete
+// actions: keep as local record of this topic, or refresh the conversation.
 // `sync`: result of the last manual sync { state: 'saving' | 'saved' | 'still-unsaved' | 'failed', reason }.
 // 'saved' is shown briefly as a slim note after the held copy is gone (the answer is in the list by then).
-function HeldReplyBlock({ held, sync, onRetry }) {
+function HeldReplyBlock({ held, sync, onRetry, onKeepLocal, onRefresh, chiefAgent }) {
   const html = useMemo(() => (held?.text ? renderMarkdown(held.text) : ''), [held?.text])
   const syncState = sync?.state || ''
   if (!html) {
@@ -508,51 +510,110 @@ function HeldReplyBlock({ held, sync, onRetry }) {
       </div>
     )
   }
+  const unmatched = held.status === 'unmatched'
   const pending = held.status === 'pending'
   const saving = syncState === 'saving'
-  const showButton = pending || saving || syncState === 'still-unsaved' || syncState === 'failed'
+  const showRetryButton = !unmatched && (pending || saving || syncState === 'still-unsaved' || syncState === 'failed')
   let note = pending ? '这条回复还在同步，页面会自动重试' : '正在保存这条回复…'
-  if (saving) note = '正在同步…'
-  else if (syncState === 'still-unsaved') note = '还没同步上，稍后会自动再试'
-  else if (syncState === 'failed') note = `同步失败：${sync?.reason || ''}`
-  const showReason = syncState === 'still-unsaved' && sync?.reason
+  if (unmatched) {
+    const fact = held.reason || '服务端没有这条回复'
+    note = saving ? '正在刷新对话…' : `已停止自动重试：${fact}`
+  } else if (saving) {
+    note = '正在同步…'
+  } else if (syncState === 'still-unsaved') {
+    note = '还没同步上，稍后会自动再试'
+  } else if (syncState === 'failed') {
+    note = `同步失败：${sync?.reason || ''}`
+  }
+  const showReason = !unmatched && syncState === 'still-unsaved' && sync?.reason
+  const showUnmatchedError = unmatched && syncState === 'failed' && sync?.reason
   return (
-    <div className="ot-msg-chief ot-live-block ot-held-reply" data-testid="held-reply" data-status={held.status} data-sync-state={syncState || 'idle'}>
-      <div className="ot-md">
-        <LocalAwareHtml html={html} thumbnails />
+    <div className="ot-msg-chief-row">
+      <div className="ot-msg-chief-avatar">
+        <AgentAvatar agent={chiefAgent} role="chief" size={26} />
       </div>
-      <div className="ot-held-reply-note" role="status">
-        {syncState && syncState !== 'saving' && syncState !== 'saved'
-          ? (
-            <span data-testid="held-reply-sync-result" data-sync-state={syncState}>
+      <div
+        className={`ot-msg-chief ot-live-block ot-held-reply${unmatched ? ' is-unmatched' : ''}`}
+        data-testid="held-reply"
+        data-status={held.status}
+        data-diagnosis={held.diagnosis || ''}
+        data-sync-state={syncState || 'idle'}
+      >
+        <div className="ot-md">
+          <LocalAwareHtml html={html} thumbnails />
+        </div>
+        <div className="ot-held-reply-note" role="status">
+          {unmatched ? (
+            <span data-testid="held-reply-unmatched-reason" data-diagnosis={held.diagnosis || ''}>
               {note}
-              {showReason && <span className="ot-held-reply-reason">（{sync.reason}）</span>}
+              {showUnmatchedError && <span className="ot-held-reply-reason">（刷新失败：{sync.reason}）</span>}
             </span>
-          )
-          : <span>{note}</span>}
-        {showButton && (
-          <button type="button" className="ot-btn ot-btn--sm" data-testid="held-reply-retry" title="重试同步" disabled={saving} aria-busy={saving || undefined} onClick={saving ? undefined : onRetry}>
-            {saving ? '同步中…' : '立即同步'}
-          </button>
-        )}
+          ) : (syncState && syncState !== 'saving' && syncState !== 'saved'
+            ? (
+              <span data-testid="held-reply-sync-result" data-sync-state={syncState}>
+                {note}
+                {showReason && <span className="ot-held-reply-reason">（{sync.reason}）</span>}
+              </span>
+            )
+            : <span>{note}</span>)}
+          {showRetryButton && (
+            <button type="button" className="ot-btn ot-btn--sm" data-testid="held-reply-retry" title="重试同步" disabled={saving} aria-busy={saving || undefined} onClick={saving ? undefined : onRetry}>
+              {saving ? '同步中…' : '立即同步'}
+            </button>
+          )}
+          {unmatched && (
+            <span className="ot-held-reply-actions">
+              <button type="button" className="ot-btn ot-btn--sm ot-btn--primary" data-testid="held-reply-keep-local" disabled={saving} onClick={saving ? undefined : onKeepLocal}>
+                保留为此话题的本地记录
+              </button>
+              <button type="button" className="ot-btn ot-btn--sm" data-testid="held-reply-refresh" disabled={saving} aria-busy={saving || undefined} onClick={saving ? undefined : onRefresh}>
+                {saving ? '刷新中…' : '刷新对话'}
+              </button>
+            </span>
+          )}
+        </div>
       </div>
     </div>
   )
 }
 
-function LiveStreamBlock({ liveStream, isRunning }) {
-  const [thinkingOpen, setThinkingOpen] = useState(true)
+function usePrefersReducedMotion() {
+  const [reduced, setReduced] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)')?.matches)
+      : false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    if (!mq) return undefined
+    const onChange = e => setReduced(Boolean(e?.matches ?? mq.matches))
+    setReduced(Boolean(mq.matches))
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(onChange)
+      return () => mq.removeListener(onChange)
+    }
+    return undefined
+  }, [])
+  return reduced
+}
+
+function LiveStreamBlock({ liveStream, isRunning, chiefAgent }) {
+  const [thinkingOpen, setThinkingOpen] = useState(false)
   const [elapsedMs, setElapsedMs] = useState(0)
+  const thinkingContentId = useId()
+  const reducedMotion = usePrefersReducedMotion()
   const hasOutputText = Boolean(liveStream?.text)
   const hasReasoning = Boolean(liveStream?.reasoning)
-  // The host's one-line status of the turn (`thinking.delta`); shown in the status bar below, never in the thinking box.
+  const isActivelyThinking = isRunning && !hasOutputText
+  // The host's one-line status of the turn (`thinking.delta`); shown in the status bar below.
   const statusLine = liveStream?.status || ''
   const tools = liveStream?.tools || []
   const usage = liveStream?.usage || null
-
-  useEffect(() => {
-    if (hasOutputText && hasReasoning) setThinkingOpen(false)
-  }, [hasOutputText, hasReasoning])
 
   useEffect(() => {
     if (!isRunning) return
@@ -568,79 +629,107 @@ function LiveStreamBlock({ liveStream, isRunning }) {
 
   return (
     <m.div
-      className="ot-msg-chief ot-live-block"
+      className="ot-msg-chief-row"
       initial={{ opacity: 0, y: 4 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.16 }}
-      data-testid="live-stream-block"
     >
-      {hasReasoning && (
-        <Collapsible.Root open={thinkingOpen} onOpenChange={setThinkingOpen} className="ot-thinking-box">
-          <Collapsible.Trigger asChild>
-            <button type="button" className="ot-thinking-trigger">
-              <span className="ot-thinking-left">
-                <Brain size={13} weight="duotone" className={isRunning && !hasOutputText ? 'ot-pulse-icon' : ''} />
-                <span>{isRunning && !hasOutputText ? '正在深度思考' : '思考过程'}</span>
-                <span className="ot-thinking-meta">
-                  {liveStream.reasoning.length} 字{elapsedMs > 0 ? ` · ${formatDuration(elapsedMs)}` : ''}
+      <div className="ot-msg-chief-avatar">
+        <AgentAvatar agent={chiefAgent} role="chief" size={26} />
+      </div>
+      <div className="ot-msg-chief ot-live-block" data-testid="live-stream-block">
+        {hasReasoning && (
+          <Collapsible.Root
+            open={thinkingOpen}
+            onOpenChange={setThinkingOpen}
+            className="ot-thinking-box"
+            data-testid="thinking-box"
+          >
+            <Collapsible.Trigger asChild>
+              <button
+                type="button"
+                className="ot-thinking-trigger"
+                data-testid="thinking-toggle"
+                aria-controls={thinkingContentId}
+              >
+                <span className="ot-thinking-left">
+                  <Brain
+                    size={13}
+                    weight="duotone"
+                    className={isActivelyThinking && !reducedMotion ? 'ot-pulse-icon' : ''}
+                    style={isActivelyThinking && reducedMotion ? { color: 'var(--ot-tone-deep)' } : undefined}
+                    aria-hidden="true"
+                  />
+                  <span>{isActivelyThinking ? '正在思考' : '思考过程'}</span>
                 </span>
-              </span>
-              {thinkingOpen ? <CaretDown size={12} /> : <CaretRight size={12} />}
-            </button>
-          </Collapsible.Trigger>
-          <Collapsible.Content className="ot-thinking-content">
-            <pre className="ot-thinking-pre">{liveStream.reasoning}</pre>
-          </Collapsible.Content>
-        </Collapsible.Root>
-      )}
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                  <span className="ot-thinking-meta">
+                    {liveStream.reasoning.length} 字{elapsedMs > 0 ? ` · ${formatDuration(elapsedMs)}` : ''}
+                  </span>
+                  {thinkingOpen
+                    ? <CaretDown size={12} aria-hidden="true" />
+                    : <CaretRight size={12} aria-hidden="true" />}
+                </span>
+              </button>
+            </Collapsible.Trigger>
+            <Collapsible.Content
+              id={thinkingContentId}
+              className="ot-thinking-content"
+              data-testid="thinking-content"
+            >
+              <pre className="ot-thinking-pre">{liveStream.reasoning}</pre>
+            </Collapsible.Content>
+          </Collapsible.Root>
+        )}
 
-      {tools.length > 0 && (
-        <div className="ot-tool-strip">
-          {tools.slice(-6).map(t => (
-            <div key={t.callId} className={`ot-tool-pill is-${t.status}`}>
-              {t.status === 'running' ? (
-                <CircleNotch size={12} className="ot-spin" />
-              ) : t.status === 'failed' ? (
-                <WarningCircle size={12} />
-              ) : (
-                <CheckCircle size={12} />
-              )}
-              <Wrench size={11} style={{ opacity: 0.65 }} />
-              <span className="ot-tool-name">{t.name}</span>
-            </div>
-          ))}
-        </div>
-      )}
+        {tools.length > 0 && (
+          <div className="ot-tool-strip">
+            {tools.slice(-6).map(t => (
+              <div key={t.callId} className={`ot-tool-pill is-${t.status}`}>
+                {t.status === 'running' ? (
+                  <CircleNotch size={12} className="ot-spin" />
+                ) : t.status === 'failed' ? (
+                  <WarningCircle size={12} />
+                ) : (
+                  <CheckCircle size={12} />
+                )}
+                <Wrench size={11} style={{ opacity: 0.65 }} />
+                <span className="ot-tool-name">{t.name}</span>
+              </div>
+            ))}
+          </div>
+        )}
 
-      {renderedHtml ? (
-        <div className="ot-md ot-md--streaming">
-          <LocalAwareHtml html={renderedHtml} thumbnails={!isRunning} />
-          {isRunning && <span className="ot-caret" aria-hidden="true" />}
-        </div>
-      ) : null}
+        {renderedHtml ? (
+          <div className="ot-md ot-md--streaming">
+            <LocalAwareHtml html={renderedHtml} thumbnails={!isRunning} />
+            {isRunning && <span className="ot-caret" aria-hidden="true" />}
+          </div>
+        ) : null}
 
-      {liveStream?.loop && <LoopLiveNotice />}
+        {liveStream?.loop && <LoopLiveNotice />}
 
-      {isRunning && (
-        <div className="ot-streaming-bar">
-          <span className="ot-pulse-dot" />
-          <span>
-            {tools.some(t => t.status === 'running')
-              ? `正在调用工具 ${tools.find(t => t.status === 'running')?.name}...`
-              : statusLine
-                ? statusLine
-                : hasReasoning && !hasOutputText
-                  ? '正在推理与拆解方案...'
-                  : '大总管正在响应...'}
-          </span>
-          {elapsedMs > 0 && <span className="ot-stream-stat">{formatDuration(elapsedMs)}</span>}
-          {usage && (usage.inputTokens > 0 || usage.outputTokens > 0) && (
-            <span className="ot-stream-stat">
-              ↑{formatTokens(usage.inputTokens)} ↓{formatTokens(usage.outputTokens)}
+        {isRunning && (
+          <div className="ot-streaming-bar">
+            <span className="ot-pulse-dot" />
+            <span>
+              {tools.some(t => t.status === 'running')
+                ? `正在调用工具 ${tools.find(t => t.status === 'running')?.name}...`
+                : statusLine
+                  ? statusLine
+                  : hasReasoning && !hasOutputText
+                    ? '正在推理与拆解方案...'
+                    : '大总管正在响应...'}
             </span>
-          )}
-        </div>
-      )}
+            {elapsedMs > 0 && <span className="ot-stream-stat">{formatDuration(elapsedMs)}</span>}
+            {usage && (usage.inputTokens > 0 || usage.outputTokens > 0) && (
+              <span className="ot-stream-stat">
+                ↑{formatTokens(usage.inputTokens)} ↓{formatTokens(usage.outputTokens)}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
     </m.div>
   )
 }
@@ -682,8 +771,11 @@ export function ChatPane({
   liveStream,
   pendingSends,
   heldReply,
+  heldReplyEndedAt = 0,
   heldSync,
   onRetryHeldSync,
+  onKeepHeldReply,
+  onRefreshHeldReply,
   showSidebarTrigger,
   boardHidden,
   busy,
@@ -715,6 +807,11 @@ export function ChatPane({
   chiefContext,
   onCompressContext,
   onRunSlashCommand,
+  hasMoreOlderMessages: hasMoreOlderMessagesProp,
+  remainingOlderMessages: remainingOlderMessagesProp,
+  loadingOlderMessages = false,
+  loadingInitialMessages = false,
+  onLoadOlderMessages,
 }) {
   // v0.9.27: the composer is restored from a per-topic localStorage draft, so leaving the chat page
   // (board, quota, settings…) or reloading no longer wipes unsent text and uploaded files.
@@ -747,6 +844,7 @@ export function ChatPane({
   const textareaRef = useRef(null)
   const fileInputRef = useRef(null)
   const autoScrollRef = useRef(true)
+  const prependAnchorRef = useRef(null)
   const composerComposingRef = useRef(false)
   const composerCompEndRef = useRef(0)
   const titleComposingRef = useRef(false)
@@ -824,13 +922,41 @@ export function ChatPane({
   }
 
   useLayoutEffect(() => {
+    prependAnchorRef.current = null
+  }, [topic?.id])
+
+  useLayoutEffect(() => {
     autoScrollRef.current = true
     pinToBottom()
   }, [topic?.id])
 
   useLayoutEffect(() => {
+    const el = streamRef.current
+    const anchor = prependAnchorRef.current
+    if (anchor && el) {
+      prependAnchorRef.current = null
+      const delta = el.scrollHeight - anchor.prevScrollHeight
+      if (delta > 0) el.scrollTop = anchor.prevScrollTop + delta
+      return
+    }
     if (autoScrollRef.current) pinToBottom()
   }, [shownMessages.length, liveStream?.text, liveStream?.reasoning, liveStream?.tools?.length, heldReply?.text, heldReply?.status])
+
+  const effectiveHasMoreOlder = hasMoreOlderMessagesProp !== undefined
+    ? Boolean(hasMoreOlderMessagesProp)
+    : Boolean(onLoadOlderMessages && Number(topic?.messagesOmitted || 0) > 0)
+  const effectiveRemainingOlder = remainingOlderMessagesProp !== undefined
+    ? Math.max(0, Number(remainingOlderMessagesProp || 0))
+    : Math.max(0, Number(topic?.messagesOmitted || 0))
+  const handleLoadOlder = async () => {
+    if (!onLoadOlderMessages || loadingOlderMessages) return
+    const el = streamRef.current
+    autoScrollRef.current = false
+    if (el) {
+      prependAnchorRef.current = { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop }
+    }
+    await onLoadOlderMessages()
+  }
 
   // Content that grows after render (lazy images, entrance animations, expanded blocks) keeps the view pinned.
   useEffect(() => {
@@ -871,11 +997,7 @@ export function ChatPane({
         try {
           const fd = new FormData()
           fd.append('file', file, file.name)
-          const headers = {}
-          const apiKey = typeof localStorage !== 'undefined' ? localStorage.getItem('hermes_api_key') : ''
-          const prof = typeof localStorage !== 'undefined' ? (localStorage.getItem('hermes_active_profile_name') || 'default') : 'default'
-          if (apiKey) headers.Authorization = `Bearer ${apiKey}`
-          if (prof) headers['X-Hermes-Profile'] = prof
+          const headers = buildStudioUploadHeaders({ identityProfile: ctx?.identity?.profile })
           const resp = await fetch('/api/studio/uploads', { method: 'POST', headers, body: fd })
           if (resp.ok) {
             const json = await resp.json()
@@ -1508,11 +1630,18 @@ export function ChatPane({
               </div>
             )}
 
-            {shownMessages.length === 0 && !isStreaming && !heldReply?.text && (
+            {shownMessages.length === 0 && !isStreaming && !heldReply?.text && loadingInitialMessages && (
+              <div className="ot-chat-load-older-wrap" data-testid="chat-loading-initial">
+                <CircleNotch size={14} className="ot-spin" />
+                <span>正在加载最近消息…</span>
+              </div>
+            )}
+
+            {shownMessages.length === 0 && !isStreaming && !heldReply?.text && !loadingInitialMessages && (
               <div className="ot-empty-center">
                 {chiefAgent && <AgentAvatar agent={chiefAgent} size={36} />}
                 <div style={{ fontSize: 'var(--ot-fs-sm)', color: 'var(--ot-text-2)', maxWidth: 300, lineHeight: 1.6, textWrap: 'balance' }}>
-                  输入目标开始，支持 <code className="ot-inline-code">@</code> 指定 Agent、上传文件或拖入任务卡片。
+                  输入目标开始，支持 <code className="ot-inline-code">@</code> 指定 Agent、上传文件或拖入任务。
                 </div>
                 <EmptyChatNext
                   onPickExample={text => { setDraft(text); textareaRef.current?.focus() }}
@@ -1521,24 +1650,58 @@ export function ChatPane({
               </div>
             )}
 
-            {shownMessages.map((msg, idx) => {
-              const prevMsg = idx > 0 ? shownMessages[idx - 1] : null
-              const showTime = msg.kind !== 'system' && shouldShowTimeDivider(prevMsg?.createdAt, msg.createdAt)
-              const timeDividerText = showTime ? formatMessageTimeDivider(msg.createdAt) : ''
+            {effectiveHasMoreOlder && onLoadOlderMessages && shownMessages.length > 0 && (
+              <div className="ot-chat-load-older-wrap" data-testid="chat-load-older-wrap">
+                <button
+                  type="button"
+                  className="ot-btn ot-btn--sm ot-chat-load-older-btn"
+                  disabled={loadingOlderMessages}
+                  onClick={handleLoadOlder}
+                  data-testid="btn-chat-load-older"
+                >
+                  {loadingOlderMessages
+                    ? '正在加载更早消息…'
+                    : effectiveRemainingOlder > 0
+                      ? `加载更早（还有 ${effectiveRemainingOlder} 条）`
+                      : '加载更早'}
+                </button>
+              </div>
+            )}
 
-              if (msg.kind === 'human') {
+            {(() => {
+              const showHeld = Boolean(heldReply?.text || heldSync?.state === 'saved')
+              const anchorTs = Number(heldReplyEndedAt || heldReply?.endedAt || 0)
+              const timelineMessages = shownMessages.filter(m => !m?.queued)
+              const queuedMessages = shownMessages.filter(m => Boolean(m?.queued))
+              const heldBeforeIdx = (showHeld && heldReply?.text && anchorTs > 0)
+                ? timelineMessages.findIndex(m => m?.pending || (Number(m?.createdAt || 0) > anchorTs))
+                : -1
+              const heldNode = showHeld ? (
+                <HeldReplyBlock
+                  key="held-reply-block"
+                  held={heldReply}
+                  sync={heldSync}
+                  onRetry={onRetryHeldSync}
+                  onKeepLocal={onKeepHeldReply}
+                  onRefresh={onRefreshHeldReply}
+                  chiefAgent={chiefAgent}
+                />
+              ) : null
+              const renderHumanRow = (msg, timeDividerText, beforeHeld = null) => {
+                const sendState = sendStateOf(msg, topic.launchingMessageId)
                 return (
                   <React.Fragment key={messageKey(msg)}>
+                    {beforeHeld}
                     {timeDividerText && (
                       <div className="ot-msg-time-divider" data-testid={`msg-time-${msg.id}`}>
                         {timeDividerText}
                       </div>
                     )}
                     <div
-                      className={`ot-msg-human-wrap${msg.pending ? ' is-pending' : ''}${msg.sendError ? ' is-failed' : ''}`}
+                      className={`ot-msg-human-wrap${msg.pending ? ' is-pending' : ''}${msg.queued ? ' is-queued' : ''}${msg.sendError ? ' is-failed' : ''}`}
                       data-testid="msg-human"
                       data-msg-id={msg.id}
-                      data-send-state={sendStateOf(msg, topic.launchingMessageId)}
+                      data-send-state={sendState}
                     >
                       <div className="ot-msg-human" title={formatMessageTimeDivider(msg.createdAt)}>
                         {Array.isArray(msg.attachments) && msg.attachments.length > 0 && (
@@ -1562,10 +1725,13 @@ export function ChatPane({
                         )}
                         <LocalAwareText text={msg.text} thumbnails={false} />
                       </div>
+                      {msg.queued && !msg.sendError && (
+                        <div className="ot-msg-send-state is-queued" data-testid="msg-send-queued">等待发送（排队中，本轮结束后自动送达）</div>
+                      )}
                       {msg.pending && !msg.sendError && (
                         <div className="ot-msg-send-state" data-testid="msg-send-pending">发送中…</div>
                       )}
-                      {sendStateOf(msg, topic.launchingMessageId) === 'starting' && (
+                      {sendState === 'starting' && (
                         <div className="ot-msg-send-state" data-testid="msg-send-starting">已收到，正在启动大总管…</div>
                       )}
                       {msg.sendError && (
@@ -1578,32 +1744,41 @@ export function ChatPane({
                 )
               }
               return (
-                <React.Fragment key={msg.id}>
-                  {timeDividerText && (
-                    <div className="ot-msg-time-divider" data-testid={`msg-time-${msg.id}`}>
-                      {timeDividerText}
-                    </div>
+                <>
+                  {timelineMessages.map((msg, idx) => {
+                    const prevMsg = idx > 0 ? timelineMessages[idx - 1] : null
+                    const showTime = msg.kind !== 'system' && shouldShowTimeDivider(prevMsg?.createdAt, msg.createdAt)
+                    const timeDividerText = showTime ? formatMessageTimeDivider(msg.createdAt) : ''
+                    const beforeHeld = idx === heldBeforeIdx ? heldNode : null
+                    if (msg.kind === 'human') return renderHumanRow(msg, timeDividerText, beforeHeld)
+                    return (
+                      <React.Fragment key={msg.id}>
+                        {beforeHeld}
+                        {timeDividerText && (
+                          <div className="ot-msg-time-divider" data-testid={`msg-time-${msg.id}`}>
+                            {timeDividerText}
+                          </div>
+                        )}
+                        <ChiefMessage
+                          message={msg}
+                          chiefAgent={chiefAgent}
+                          topicTitle={topic.title}
+                          todos={todos}
+                          onOpenTodo={onOpenTodo}
+                          onAnswerQuestion={onAnswerQuestion}
+                          busy={busy}
+                        />
+                      </React.Fragment>
+                    )
+                  })}
+                  {heldBeforeIdx < 0 && heldNode}
+                  {isStreaming && (
+                    <LiveStreamBlock liveStream={liveStream} isRunning={chiefRunning} chiefAgent={chiefAgent} />
                   )}
-                  <ChiefMessage
-                    message={msg}
-                    chiefAgent={chiefAgent}
-                    topicTitle={topic.title}
-                    todos={todos}
-                    onOpenTodo={onOpenTodo}
-                    onAnswerQuestion={onAnswerQuestion}
-                    busy={busy}
-                  />
-                </React.Fragment>
+                  {queuedMessages.map(msg => renderHumanRow(msg, '', null))}
+                </>
               )
-            })}
-
-            {(heldReply?.text || heldSync?.state === 'saved') && (
-              <HeldReplyBlock held={heldReply} sync={heldSync} onRetry={onRetryHeldSync} />
-            )}
-
-            {isStreaming && (
-              <LiveStreamBlock liveStream={liveStream} isRunning={chiefRunning} />
-            )}
+            })()}
           </>
         )}
       </div>
@@ -1617,14 +1792,14 @@ export function ChatPane({
                 <Queue size={13} weight="duotone" style={{ color: 'var(--ot-dot-doing)' }} />
                 <strong>排队等待本轮执行完毕（{topic.queuedItems.length} 条）</strong>
               </span>
-              <span style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}>当前回合结束后按序自动送达</span>
+              <span style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-meta)', whiteSpace: 'nowrap' }}>本轮结束后按序发送</span>
             </div>
             <div className="ot-queue-tray-list">
               {topic.queuedItems.map((qItem, idx) => (
                 <div key={qItem.id} className="ot-queue-item" data-testid={`queue-item-${qItem.id}`}>
                   <span className="ot-queue-idx">#{idx + 1}</span>
                   <span className="ot-queue-text" title={qItem.text}>
-                    {qItem.kind === 'wake' ? '进度通知：' : ''}{qItem.text}
+                    {qItem.kind === 'wake' ? '进度通知' : '待发送消息'}
                   </span>
                   <div className="ot-queue-actions">
                     <button
@@ -1829,7 +2004,7 @@ export function ChatPane({
             onPaste={handlePaste}
             placeholder={chiefRunning
               ? '运行中，发送将自动排队'
-              : '输入目标，@ 指定 Agent，/ 输入命令，可拖入文件'}
+              : '输入目标，@ 选 Agent，/ 输命令'}
             rows={2}
             data-testid="chat-input"
             onKeyDown={e => {

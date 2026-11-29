@@ -261,7 +261,8 @@ test('audit#11 a trimmed snapshot from getSnapshot passes the stateSnapshot cont
     const hunk = Array.from({ length: 500 }, (_, k) => `+${k} ${'b'.repeat(60)}`).join('\n')
     for (let i = 0; i < 20; i += 1) {
       const t = db.createTodo(1, 'default', { projectId: project.id, title: `T${i}` })
-      db.updateTodo(1, 'default', t.id, { phase: 'done', diffs: Array.from({ length: 4 }, (_, j) => ({ path: `src/f${j}.js`, additions: 500, deletions: 0, hunk })) })
+      // Under C6A (#154) done cards are summary-only without diffs; use active review cards so diffs trigger fitSnapshotBudget.
+      db.updateTodo(1, 'default', t.id, { phase: 'review', diffs: Array.from({ length: 4 }, (_, j) => ({ path: `src/f${j}.js`, additions: 500, deletions: 0, hunk })) })
     }
     const snap = await orch.getSnapshot(run)
     assert.equal(snap.snapshotTrimmed, true, 'fixture triggers trimming')

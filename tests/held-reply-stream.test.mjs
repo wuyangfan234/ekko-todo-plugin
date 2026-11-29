@@ -219,5 +219,5 @@ test('App keeps the streamed text at turn end instead of clearing it, and wires 
   assert.match(app, /heldView\.status !== 'saved'\) return[\s\S]{0,400}clearHeldReply\(/, 'cleared only when the saved list has the reply')
   assert.match(app, /heldReply=\{heldView\.status === 'saved' \? null : heldView\}/)
   assert.match(app, /onRetryHeldSync=\{retryHeldSync\}/)
-  assert.match(app, /retryHeldSync = useCallback\([\s\S]{0,300}syncActiveTopic\(heldReply\.topicId\)/)
+  assert.match(app, /retryHeldSync = useCallback\([\s\S]{0,300}syncActiveTopic\(heldReply\.topicId\b/)
 })

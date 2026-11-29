@@ -31,7 +31,7 @@ import { Highlight, MATCHED_FIELD_LABELS, PHASE_LABELS, groupItems, groupMeta, l
 const MODE_SCOPE = { all: 'all', tasks: 'todos', topics: 'topics' }
 const MODE_TITLE = { all: '快捷命令面板', tasks: '搜索任务', topics: '搜索话题' }
 const TITLE_FIELDS = new Set(['title_exact', 'title_prefix', 'title', 'title_terms', 'number', 'number_hash', ''])
-export const SEARCHED_FIELDS_HINT = '已搜索：标题、#编号、任务书、时间线、Agent 对话、分支、标签、Agent、项目、话题标题与简报、话题对话、记忆。'
+export const SEARCHED_FIELDS_HINT = '已搜任务、话题、项目、Agent 与记忆。'
 
 /**
  * ⌘K / ⌘P / ⌘J command palette. Since Todo #98 the task / topic / project / memory rows come from the
@@ -100,10 +100,10 @@ export function CommandPalette({
   }
 
   const actions = mode !== 'all' ? [] : [
-    { id: 'new-topic', group: 'ops', icon: <Plus size={14} />, label: '新建总管话题（模型自动命名）', run: onOpenNewTopic },
-    { id: 'new-task', group: 'ops', icon: <Kanban size={14} />, label: '新建任务卡片', run: onOpenNewTask },
+    { id: 'new-topic', group: 'ops', icon: <Plus size={14} />, label: '新建总管话题', keywords: '模型自动命名', run: onOpenNewTopic },
+    { id: 'new-task', group: 'ops', icon: <Kanban size={14} />, label: '新建任务', run: onOpenNewTask },
     onOpenNewSchedule && { id: 'new-schedule', group: 'ops', icon: <Clock size={14} />, label: '新建定时任务', run: onOpenNewSchedule },
-    onOpenQuotaHub && { id: 'quota', group: 'ops', icon: <Gauge size={14} />, label: '打开用量与配额（订阅余量 / API 余额）', run: onOpenQuotaHub },
+    onOpenQuotaHub && { id: 'quota', group: 'ops', icon: <Gauge size={14} />, label: '打开用量与配额', keywords: '订阅余量 API 余额', run: onOpenQuotaHub },
     onOpenSchedules && { id: 'schedules', group: 'ops', icon: <Clock size={14} />, label: '查看全部定时规则', run: onOpenSchedules },
     { id: 'gh-import', group: 'ops', icon: <GithubLogo size={14} />, label: '从 GitHub 导入并关联本地目录', run: () => onOpenAddProject('github') },
     { id: 'local-repo', group: 'ops', icon: <GitBranch size={14} />, label: '添加本地 Git 仓库', run: () => onOpenAddProject('local') },

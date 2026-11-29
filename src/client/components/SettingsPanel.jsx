@@ -30,6 +30,7 @@ import {
   WarningCircle,
   SpeakerHigh,
   Keyboard,
+  ArrowsClockwise,
 } from '@phosphor-icons/react'
 import {
   getBrowserNotificationPermission,
@@ -56,6 +57,209 @@ import {
   isImeComposingEvent,
 } from '../utils.js'
 import { matchesQuery, normalizeSearchQuery } from '../../shared/search-text.mjs'
+import { retentionView } from '../retention-view.js'
+
+const COMPAT_STATUS_LABEL = {
+  available: '可用',
+  degraded: '降级',
+  unavailable: '不可用',
+}
+
+export function chiefEngineCompatLine(engine) {
+  const id = String(engine || 'hermes').trim() || 'hermes'
+  if (id === 'ekko-agent') return 'Ekko Agent 支持事前钩子与斜杠命令'
+  if (id === 'hermes') return 'Hermes 引擎不触发事前钩子，改事后提醒'
+  return '外部引擎不支持事前钩子与斜杠命令'
+}
+
+/** #141: Read-only Studio host & engine capabilities self-check card. */
+// #158: the latest aborted calls/runs (time / topic / stage / cause), from get-host-capabilities.recentAborts.
+const ABORT_STAGE_LABEL = { launch: '启动', probe: '探活', stream: '运行中', settle: '结算', rpc: '页面调用' }
+const ABORT_CAUSE_LABEL = { 'client-abort': '调用方断开', 'host-timeout': '宿主超时', 'host-cancel': '宿主取消', 'plugin-stop': '插件主动停止' }
+
+export function RecentAbortsCard({ aborts, topics = [] }) {
+  const list = Array.isArray(aborts) ? aborts : []
+  const titleOf = id => (topics.find(t => t.id === id)?.title) || id || '—'
+  const timeOf = at => {
+    const d = new Date(Number(at) || 0)
+    const p = n => String(n).padStart(2, '0')
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+  }
+  return (
+    <div className="ot-setting-card" data-testid="recent-aborts-card">
+      <div style={{ fontSize: 'var(--ot-fs-sm)', fontWeight: 600 }}>最近的中断记录</div>
+      <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)', marginBottom: 6 }}>
+        本次插件运行以来被中止的调用或总管回合（重载后清空）
+      </div>
+      {list.length === 0 ? (
+        <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }} data-testid="recent-aborts-empty">暂无中断记录</div>
+      ) : (
+        <div style={{ display: 'grid', gap: 4 }}>
+          {list.map((a, i) => (
+            <div
+              key={`${a.at}-${i}`}
+              data-testid="recent-abort-row"
+              style={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr) auto auto', gap: 8, alignItems: 'baseline', fontSize: 'var(--ot-fs-xs)' }}
+              title={[a.sessionId && `会话 ${a.sessionId}`, a.runId && `运行 ${a.runId}`, a.rpc && `调用 ${a.rpc}`, a.detail].filter(Boolean).join('\n')}
+            >
+              <span style={{ color: 'var(--ot-muted)', fontVariantNumeric: 'tabular-nums' }}>{timeOf(a.at)}</span>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{titleOf(a.topicId)}</span>
+              <span>{ABORT_STAGE_LABEL[a.stage] || a.stage}</span>
+              <span style={{ color: a.cause === 'plugin-stop' ? 'var(--ot-warn-fg, var(--ot-text))' : 'var(--ot-text)' }}>{ABORT_CAUSE_LABEL[a.cause] || a.cause}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function HostCapabilitiesCard({ report, loading = false, error = '', onRefresh }) {
+  return (
+    <div className="ot-setting-card ot-compat-card" data-testid="host-capabilities-card">
+      <div className="ot-compat-head">
+        <div className="ot-compat-head-left">
+          <ShieldCheck size={17} weight="duotone" style={{ color: 'var(--ot-auto-fg)', marginTop: 1, flexShrink: 0 }} />
+          <div>
+            <div style={{ fontSize: 'var(--ot-fs-sm)', fontWeight: 600 }}>与宿主的能力自检</div>
+            <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}>
+              只读检测当前宿主与引擎能力
+            </div>
+          </div>
+        </div>
+        <div className="ot-compat-head-right">
+          {report?.summary && (
+            <div className="ot-compat-summary" data-testid="host-caps-summary">
+              <span className="ot-compat-count is-available">可用 {report.summary.available}</span>
+              {report.summary.degraded > 0 && (
+                <span className="ot-compat-count is-degraded">降级 {report.summary.degraded}</span>
+              )}
+              {report.summary.unavailable > 0 && (
+                <span className="ot-compat-count is-unavailable">不可用 {report.summary.unavailable}</span>
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            className="ot-btn ot-btn--sm"
+            disabled={loading}
+            onClick={onRefresh}
+            data-testid="btn-refresh-host-capabilities"
+          >
+            <ArrowsClockwise size={12} className={loading ? 'ot-spin' : ''} />
+            <span>{loading ? '检测中' : '重新检测'}</span>
+          </button>
+        </div>
+      </div>
+
+      <LoadError
+        message={error}
+        onRetry={onRefresh}
+        testId="host-caps-error"
+      />
+
+      {report ? (
+        <>
+          <div className="ot-compat-meta" data-testid="host-caps-meta">
+            <span className="ot-compat-meta-item">
+              <span>插件</span>
+              <strong>{report.pluginVersion ? `v${report.pluginVersion}` : '开发版'}</strong>
+            </span>
+            <span className="ot-compat-meta-item">
+              <span>Profile</span>
+              <strong>{report.profile || 'default'}</strong>
+            </span>
+            <span className="ot-compat-meta-item">
+              <span>总管引擎</span>
+              <strong>{ENGINE_LABEL[report.chiefEngine] || report.chiefEngine || 'hermes'}</strong>
+            </span>
+          </div>
+
+          {Array.isArray(report.engineNotes) && report.engineNotes.length > 0 && (
+            <div className="ot-compat-section">
+              <div className="ot-compat-section-label">
+                当前总管引擎差异（{ENGINE_LABEL[report.chiefEngine] || report.chiefEngine || 'hermes'}）
+              </div>
+              <div className="ot-compat-engine-strip" data-testid="host-caps-engine-notes">
+                {report.engineNotes.map(n => (
+                  <div key={n.id} className="ot-compat-engine-cell" data-testid={`host-engine-note-${n.id}`}>
+                    <div className="ot-compat-row-main">
+                      <span className="ot-compat-name">{n.label}</span>
+                      <span className="ot-compat-note">{n.note}</span>
+                    </div>
+                    <span className={`ot-compat-badge is-${n.status}`}>
+                      {COMPAT_STATUS_LABEL[n.status] || n.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="ot-compat-section">
+            <div className="ot-compat-section-label">
+              宿主能力明细（共 {(report.items || []).length} 项）
+            </div>
+            <div className="ot-compat-list" data-testid="host-caps-list">
+              {(report.items || []).map(item => (
+                <div
+                  key={item.id}
+                  className="ot-compat-row"
+                  data-testid={`host-cap-row-${item.id}`}
+                  data-status={item.status}
+                >
+                  <div className="ot-compat-row-main">
+                    <span className="ot-compat-name">{item.name}</span>
+                    <span className="ot-compat-note">{item.note}</span>
+                  </div>
+                  <span className={`ot-compat-badge is-${item.status}`}>
+                    {COMPAT_STATUS_LABEL[item.status] || item.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </>
+      ) : !error && (
+        <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }} data-testid="host-caps-loading">
+          {loading ? '正在读取宿主能力…' : '暂无检测结果'}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** C3 (#157): read-only 「数据保留清理」 card: policy in force and the last run (rows per table, lock, size). */
+export function RetentionCard({ status, error = '' }) {
+  const v = retentionView(status)
+  return (
+    <div className="ot-setting-card" data-testid="retention-card">
+      <div style={{ fontSize: 'var(--ot-fs-sm)', fontWeight: 600 }}>数据保留清理</div>
+      <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)', overflowWrap: 'anywhere' }} data-testid="retention-policy">{v.policy}</div>
+      {error ? (
+        <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-dot-fail)' }} data-testid="retention-load-error">{error}</div>
+      ) : (
+        <>
+          <div style={{ fontSize: 'var(--ot-fs-sm)', marginTop: 6 }} data-testid="retention-last">{v.lastLine}</div>
+          {v.counts.length > 0 && (
+            <div className="ot-meta-strip" data-testid="retention-counts">
+              {v.counts.map(c => (
+                <div className="ot-meta-cell" key={c.id} data-testid={`retention-count-${c.id}`}>
+                  <small>{c.label}</small>
+                  <strong>{c.value.split(' / ').map((part, i) => (
+                    <React.Fragment key={i}>{i ? ' ' : ''}<span style={{ whiteSpace: 'nowrap' }}>{i ? `/ ${part}` : part}</span></React.Fragment>
+                  ))}</strong>
+                </div>
+              ))}
+            </div>
+          )}
+          {v.detail && <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)', overflowWrap: 'anywhere' }} data-testid="retention-detail">{v.detail}</div>}
+          {v.error && <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-dot-fail)', overflowWrap: 'anywhere' }} data-testid="retention-error">{v.error}</div>}
+        </>
+      )}
+    </div>
+  )
+}
 
 const BLANK_MEMORY = {
   id: '',
@@ -109,6 +313,7 @@ export function SettingsContent({
   onDeleteMemory,
   onFetchModelCatalog,
   onFetchHostMemory,
+  onFetchHostCapabilities,
   onRefreshGithubAuth,
   onStartGithubDevice,
   onSaveGithubToken,
@@ -167,6 +372,12 @@ export function SettingsContent({
   const [hostMemory, setHostMemory] = useState(null)
   const [hostMemOpen, setHostMemOpen] = useState(false)
   const [loadingHostMem, setLoadingHostMem] = useState(false)
+  const [hostCaps, setHostCaps] = useState(null)
+  const [hostCapsLoading, setHostCapsLoading] = useState(false)
+  const [hostCapsError, setHostCapsError] = useState('')
+  const [hostCapsTry, setHostCapsTry] = useState(0)
+  const [retention, setRetention] = useState(null)
+  const [retentionError, setRetentionError] = useState('')
   const [memScopeFilter, setMemScopeFilter] = useState('all')
   const [memSearch, setMemSearch] = useState('')
   const [editingMemory, setEditingMemory] = useState(null)
@@ -273,6 +484,33 @@ export function SettingsContent({
       ctx.ui?.notify?.(err?.message || '目录选择器不可用', 'error')
     }
   }
+
+  useEffect(() => {
+    if (tab !== 'runtime') return
+    const fetcher = onFetchHostCapabilities || (ctx?.rpc?.call ? () => ctx.rpc.call('get-host-capabilities') : null)
+    if (!fetcher) return
+    let active = true
+    setHostCapsLoading(true)
+    setHostCapsError('')
+    Promise.resolve()
+      .then(() => fetcher())
+      .then(res => { if (active) setHostCaps(res || null) })
+      .catch(err => { if (active) setHostCapsError(loadErrorText(err, '读取宿主能力失败')) })
+      .finally(() => { if (active) setHostCapsLoading(false) })
+    return () => { active = false }
+  }, [tab, onFetchHostCapabilities, ctx, hostCapsTry])
+
+  // C3 (#157): read-only retention status, loaded with the runtime tab.
+  useEffect(() => {
+    if (tab !== 'runtime' || !ctx?.rpc?.call) return
+    let active = true
+    setRetentionError('')
+    Promise.resolve()
+      .then(() => ctx.rpc.call('get-retention-status'))
+      .then(res => { if (active) setRetention(res || null) })
+      .catch(err => { if (active) setRetentionError(loadErrorText(err, '读取清理状态失败')) })
+    return () => { active = false }
+  }, [tab, ctx])
 
   const loadHostMemoryNow = async () => {
     setLoadingHostMem(true)
@@ -695,6 +933,10 @@ export function SettingsContent({
                   </button>
                 </span>
               )}
+            </div>
+            <div className="ot-chief-compat-note" data-testid="chief-engine-compat-note">
+              <ShieldCheck size={13} weight="duotone" style={{ color: 'var(--ot-auto-fg)', flexShrink: 0 }} />
+              <span>{chiefEngineCompatLine(chiefAgent.engine)}</span>
             </div>
             <EffectNote id="chiefModel" />
           </div>
@@ -1135,7 +1377,7 @@ export function SettingsContent({
               <span style={{ fontSize: 'var(--ot-fs-sm)', fontWeight: 600, color: 'var(--ot-text)' }}>默认 GitHub 克隆根目录</span>
               <input
                 className="ot-input ot-input--sm"
-                placeholder="例如：/path/to/projects（导入克隆时自动填入）"
+                placeholder="例如：/path/to/projects"
                 value={cloneRootDraft}
                 onChange={e => setCloneRootDraft(e.target.value)}
                 data-testid="input-clone-root"
@@ -1492,6 +1734,16 @@ export function SettingsContent({
           </div>
         )}
 
+        <HostCapabilitiesCard
+          report={hostCaps}
+          loading={hostCapsLoading}
+          error={hostCapsError}
+          onRefresh={() => setHostCapsTry(n => n + 1)}
+        />
+
+        <RecentAbortsCard aborts={hostCaps?.recentAborts} topics={state?.topics || []} />
+        <RetentionCard status={retention} error={retentionError} />
+
         <div className="ot-meta-strip">
           <div className="ot-meta-cell">
             <small>Node 运行时</small>
@@ -1503,7 +1755,7 @@ export function SettingsContent({
           </div>
           <div className="ot-meta-cell">
             <small>MCP 总管工具</small>
-            <strong>{rt.mcpServer || 'ekko-todo'} ({rt.mcpToolCount || 26})</strong>
+            <strong>{rt.mcpServer || 'ekko-todo'} ({rt.mcpToolCount ?? 0})</strong>
           </div>
           <div className="ot-meta-cell">
             <small>GitHub 连接</small>

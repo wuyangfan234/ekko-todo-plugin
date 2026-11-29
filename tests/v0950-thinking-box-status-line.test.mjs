@@ -155,7 +155,7 @@ test('control: reasoning.delta chunks still accumulate, answer text and tools ar
   assert.deepEqual(buf.tools, [{ callId: 'c1', name: 'read_file', status: 'done' }])
 })
 
-test('rendered: the thinking box shows the reasoning once; the status line is in the running status bar', async () => {
+test('rendered: default-folded thinking box holds reasoning only (#140); the status line is in the running status bar', async () => {
   assert.equal(typeof events.applyStreamEvent, 'function')
   const render = await loadRenderer()
   const buf = newBuf()
@@ -168,8 +168,13 @@ test('rendered: the thinking box shows the reasoning once; the status line is in
   ])
   const html = render(paneProps({ ...buf, tools: [...buf.tools] }))
   assert.ok(html.includes('data-testid="live-stream-block"'), 'live block rendered')
-  assert.equal(html.split('ot-thinking-pre').length - 1, 1, 'one thinking box')
-  assert.equal(thinkingTextOf(html), REASONING)
+  // #140: thinking box is rendered and folded by default; buffer holds reasoning only.
+  assert.equal(buf.reasoning, REASONING)
+  assert.ok(html.includes('data-testid="thinking-box"'), 'thinking box rendered when reasoning exists')
+  assert.ok(html.includes('aria-expanded="false"'), 'thinking box defaults to collapsed')
+  assert.ok(unescape(html).includes(`${REASONING.length} 字`), 'character count matches reasoning only (no status line)')
+  assert.equal(thinkingTextOf(html), null, 'collapsed thinking box does not paint reasoning text')
+  assert.ok(!unescape(html).includes(REASONING), 'the reasoning text is hidden while collapsed')
   assert.equal(statusBarOf(html)?.startsWith(STATUS), true, `status bar shows the status line, got: ${statusBarOf(html)}`)
   assert.equal(unescape(html).split('pondering').length - 1, 1, 'the status line is on screen once')
   assert.ok(!unescape(html).includes('(·_·) thinking...'), 'the replaced status line is gone')
@@ -182,15 +187,19 @@ test('rendered: a running tool still wins the status bar; without a status line 
   const plain = newBuf()
   feed(plain, [{ event: 'reasoning.delta', data: { text: REASONING } }])
   const plainHtml = render(paneProps(plain))
-  assert.equal(thinkingTextOf(plainHtml), REASONING)
+  assert.ok(plainHtml.includes('data-testid="thinking-box"'), 'thinking box rendered for reasoning (#140)')
+  assert.ok(plainHtml.includes('aria-expanded="false"'), 'thinking box defaults to collapsed (#140)')
+  assert.equal(thinkingTextOf(plainHtml), null, 'collapsed thinking box hides reasoning text')
   assert.equal(statusBarOf(plainHtml)?.startsWith('正在推理与拆解方案...'), true)
 
   const idle = render(paneProps(newBuf()))
+  assert.ok(!idle.includes('data-testid="thinking-box"'), 'no thinking box when idle without reasoning')
   assert.equal(statusBarOf(idle)?.startsWith('大总管正在响应...'), true)
 
   const onlyStatus = newBuf()
   feed(onlyStatus, [{ event: 'thinking.delta', data: { text: STATUS } }])
   const onlyStatusHtml = render(paneProps(onlyStatus))
+  assert.ok(!onlyStatusHtml.includes('data-testid="thinking-box"'), 'no thinking box for a status line alone')
   assert.equal(thinkingTextOf(onlyStatusHtml), null, 'no thinking box for a status line alone')
   assert.equal(statusBarOf(onlyStatusHtml)?.startsWith(STATUS), true)
 
