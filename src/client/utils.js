@@ -1,3 +1,7 @@
+// #164: a card question that waits at the Chief (gateOwner chief, gateKind question).
+export const QUESTION_AT_CHIEF_STATUS = '提问 · 等总管代答'
+export const QUESTION_AT_CHIEF_NOTE = '这个问题先交给总管代答。你也可以直接回答，以你的答复为准。'
+
 export function formatRelativeTime(tsMs) {
   const n = Number(tsMs || 0)
   if (!n) return ''
@@ -406,6 +410,10 @@ export function getTodoCardStateMeta(td) {
     }
   }
   if (td.question?.active) {
+    // #164: a question routed to the Chief waits for its answer; the user may still answer it in the drawer.
+    if (td.gateOwner === 'chief') {
+      return { tone: 'chief', statusText: QUESTION_AT_CHIEF_STATUS, running: false, ready: true }
+    }
     return {
       tone: 'human',
       statusText: '待你回答决策',

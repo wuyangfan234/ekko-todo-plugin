@@ -172,7 +172,7 @@ Authoritative field schemas live in `contracts/plugin.json`. This document summa
     Explicit `topicId`: when it names the very topic G2 found, the call binds as above (`topicResolvedBy: explicit`); any other topic without a project is refused as before. Answer of the tool: `data.topicBoundProjectId` (string, the project id; present only on the call that bound the topic, absent otherwise, no default), `data.topicResolvedBy` is `caller-session`, `caller-tool` or `explicit`, `data.topicRedirectedFrom` is absent, and `content` gets the line `本话题原先没有项目，已绑定到项目 <name>（<projectId>，仓库 <repoPath>），依据是这张卡的 project_id；之后本话题只处理该项目的卡片，现在可以直接对 #<number> 派工（run_build）。如挂错可在话题菜单「改挂项目」更换，请把绑定结果告诉用户。` — the Chief's instructions of that turn were built before the binding and still say that the topic has no project. A host log line `Topic without a project bound to the project of the first card its Chief created` is written. There is no confirmation step: `create_todo` creates a backlog card and opens no worktree; work starts with `run_build`, which the project switch `autoDispatch` still governs. Chief instructions: for a topic whose project was never decided the `PROJECT SCOPE` line reads `this topic has no project yet. The first card you create here fixes it: call create_todo with the correct project_id …` (call the tool by its own name, leave `topic_id` out or pass the topic's own id; since #121 the line goes on with `set_topic_project`, see below); a topic the user detached is not bound by a first card (since #121 its line tells the Chief to call `set_topic_project`; before it read `Ask the user to give it a project …`). Undoing: `update-topic` with another `projectId` or `''` (`改挂项目`), as for any topic; after that the topic is never bound again. Not covered: the binding happens on `create_todo` only, so when the first request in a new topic is about an existing card (`run_build`, `list_todos`, …) the tools refuse as before; since #121 the Chief then binds the topic with `set_topic_project` instead of the user setting the project by hand. Known cost (as with #108): without a session id, a session that the host announced no tool event for (e.g. a build worker) that calls `create_todo` inside the 120 seconds in which the one Chief of an undecided topic has `create_todo` open by name is taken for that Chief, and the topic is bound to the project of that card; the binding is said in the topic and in the tool answer and is undone with `改挂项目`. Calls made through a `tool_call` wrapper without a session id are never bound (the card is redirected as before #118). Downgrading needs nothing: an older version reads the bound topic as a topic with a project and ignores the `topic-adopt` row as before.
   - `set_topic_project` (#121, since 0.9.77). The Chief of a topic sets the project of its own topic itself, so the user no longer opens the topic menu (`改挂项目`) for it. #118 binds on the first card only; three cases were left to the menu and are covered here: the first request in a new topic is about an existing card, a topic is on the wrong project, and a topic the user detached (which #118 never binds). MCP tool only, input `topic_id` (required string, 1–120 chars), `project_id` (required string, at most 120 chars), `reason` (optional string, at most 500 chars, default empty; trimmed and stored in the system message). No column, no model field and no stored value is added; nothing is migrated; a version before 0.9.77 has no such tool and reads the rows it writes as it always did (`topics.project_id`, a `topic-adopt` row, a `system` topic message). `chiefAuthority` is not consulted, as for `rename_topic` and `update_topic_brief`. Guards, checked in this order; every refusal answers `ok: false`, `error: <code>`, a Chinese `content` with the reason and the next step, and writes nothing (no row, no topic change, no message, no `board.updated`):
     - G1 source: the tool is the only entry. No RPC is registered for it; the page keeps `update-topic` (the user's own menu), which is not restricted by the rules below.
-    - G2 only the topic's own Chief: `resolveChiefCaller(run, 'set_topic_project')` must rest on `tier: session` (`run.identity.sessionId` is a topic's `chiefSessionId`) or `tier: by-name` (no session id, and exactly one Chief session has this tool open under its own name while no session that is no Chief has). `tier: wrapper` (a `tool_call` wrapper), `tier: active-run` (a Chief that is merely running), no evidence at all, several candidates, and a Chief together with a session that is no Chief are refused with `CALLER_AMBIGUOUS`. The tool has no `caller_topic_id`: the caller is never taken from its own word. A caller that is no Chief session (a build, review or plain chat session), and a `topic_id` that is not the caller's own topic (also an id that does not exist), are refused with `NOT_TOPIC_CHIEF`.
+    - G2 only the topic's own Chief: `resolveChiefCaller(run, 'set_topic_project')` must rest on `tier: session` (`run.identity.sessionId` is a topic's `chiefSessionId`) or `tier: by-name` (no session id, and exactly one Chief session has this tool open under its own name while no session that is no Chief has). `tier: wrapper` (a `tool_call` wrapper), `tier: active-run` (a Chief that is merely running), no evidence at all, several candidates, and a Chief together with a session that is no Chief are refused with `CALLER_AMBIGUOUS`. The tool has no `caller_topic_id`: the caller is never taken from its own word. Exception (#138, `allowActiveRunDeclaration`): without a session id the `topic_id` given is accepted in `tier: active-run` when that topic is a candidate of that tier — same account and profile, not archived, `isRunning`, and its `chiefSessionId` running — and the topic's own Chief does not hold a `tool_call` wrapper. Evidence that the `chiefSessionId` is running (#163) is either an `activeChiefRuns` entry (host chat events) or, when there is none (the first MCP call of a CLI / external-channel turn arrives before the turn's chat events), the host's own answer: the plugin asks once per call (`sessions.connect` → `resumed.isWorking`, deadline 700 ms, then the `sessions.get` fallback) and only a known `true` counts; "not running", no answer, a host without the query or an ended handle refuse as before (fail-closed). The answer is cached per account, profile and session for 1500 ms (in memory, at most 200 entries) so a retry or a batch of one model step asks once; a call that is accepted from memory, `by-name` or `session` evidence, or refused in `tier: wrapper`, asks the host nothing. The refusal `content` then names the host's answer in brackets after the reason: `宿主核实：该话题的总管会话 <sid> 当前没有在运行`, `插件还没从宿主事件看到该话题的总管会话 <sid> 在运行，且宿主未能答复它是否在运行（…），无法核实`, `宿主核实该话题的总管会话 <sid> 正在运行；话题已归档` / `；话题在插件里未标记为运行中`, `本账号与 Profile 下没有话题 <id>` or `话题 <id> 没有总管会话`. Only `set_topic_project` asks the host; every other tool keeps the synchronous resolver. A caller that is no Chief session (a build, review or plain chat session), and a `topic_id` that is not the caller's own topic (also an id that does not exist), are refused with `NOT_TOPIC_CHIEF`.
     - Archived: an archived topic is refused with `TOPIC_ARCHIVED`.
     - G3 project: `project_id` must name a registered project of the account and profile, else `PROJECT_NOT_FOUND` (`content` lists up to 20 registered ids). An empty `project_id` is refused the same way: the tool never detaches a topic.
     - Same project: when the topic already is of that project the call answers `ok: true`, `data.changed: false`, `content` `话题「<title>」已经是项目 <name>（<id>），未做任何改动。`, and writes nothing (no `topic-adopt` row either).
@@ -413,7 +413,7 @@ A Chief topic session does not use the host's memory tools. Progress and state g
 Two judgments changed. Before, they could leave a code card with no exit: `merge_build` answered `…没有代码可合并` (gate `deliverable`) while `complete_todo` answered `…有未合并改动…` (the branch tip is not in the default branch). No RPC, MCP tool, event or table changed; one optional key is added to the stored question.
 
 - **Stored field `todos.question.askedFrom`** (inside `question_json`, shallow-merged; no column, no migration). Object `{ phase, gateKind, gateOwner }`: the card's `phase`, `gateKind` and `gateOwner` at the moment `ask_user` was called with a `todo_id`. Written on every such call, kept after the answer, overwritten by the next question. Absent (or `null`) on questions stored before 0.9.85. It is part of `question` in `stateSnapshot` and `get-todo-detail`; the `question` object of `get_todo_detail` / `list_todos` (`title`, `why`, `options`) is unchanged.
-- **Asking does not change `kind`.** `ask_user` writes `phase` (`confirm`), `gateOwner: human`, `gateKind: question` and `question` (`active: true`, …, `askedFrom`). Before 0.9.85 it also wrote `kind: question`, and the answer wrote `kind: feature`, so a `bug` or `deploy` card came back as `feature` (and a real `question` card too). An open question is read from `question.active` and `gateKind: question`, not from `kind`.
+- **Asking does not change `kind`.** `ask_user` writes `phase` (`confirm`), `gateOwner` (`human`; since #164 `chief` when routed to the Chief, see below), `gateKind: question` and `question` (`active: true`, …, `askedFrom`). Before 0.9.85 it also wrote `kind: question`, and the answer wrote `kind: feature`, so a `bug` or `deploy` card came back as `feature` (and a real `question` card too). An open question is read from `question.active` and `gateKind: question`, not from `kind`.
 - **Answer to a question asked at the merge gate** (`todo-action` `answer_question`; `askedFrom.phase` is `review`, `askedFrom.gateKind` is `merge`, `deploy`, `changes` or `none`, and the card is still `confirm` / `question` with the question active). Nobody is building, so the answer is not an instruction:
   - Written: `phase: review` (state event `ANSWER_AT_GATE`, new, `confirm -> review`), `gateKind` = `askedFrom.gateKind`, `gateOwner` (for `merge` / `deploy` recomputed from the settings as they are now, the rule of `retry_merge`; otherwise `askedFrom.gateOwner`), `question.active: false`, `question.answeredText`. Timeline: `用户决策：<answer>` (actor `user`) and `提问发自合并关口：已记下决定并回到合并关口，未唤醒执行者，审查结论与门禁结果保持不变` (actor `orchestrator`). The managing topic gets a system message `已记下你对 #N 的决定：<answer>。卡片回到合并关口，没有重新构建。`
   - Not written: `kind`, `spec` (no `User Decision` line is appended), `evidence` (`reviewVerdict`, `reviewDrift`, `testRc`, …), `reviewedSha`, `branch`, `snapshotSha`, `diffs`, `buildSessionId`. No worker run is started and nothing is put into `todo_queue`.
@@ -423,6 +423,93 @@ Two judgments changed. Before, they could leave a code card with no exit: `merge
 - **Text-only round of a code card on an unmerged branch.** A `feature` / `bug` round whose HEAD and tree equal the round baseline and whose reply is a report (`isSubstantiveReport`) was settled as `gateKind: deliverable` with `evidence.gateSkipped: no-new-commit`, whatever the branch carried. Now that happens only when nothing of the branch is outside the default branch: the snapshot shows no changed file against the base and HEAD is an ancestor of the default branch. Otherwise the round is settled as a normal build: the configured test gate runs, the card stops at `phase: review` with `gateKind: merge`, `evidence.gateSkipped` stays `''`, `evidence.deliverable` / `deliverableChars` hold the report, and the timeline gets `本轮没有新提交，执行方给出了带依据的说明（N 字）；分支上还有未合入 <default> 的改动，按普通构建结果停在合并关口（不记为文字验收）`. The review verdict was reset when the round started (`reviewVerdict: none`), so the Chief still needs a fresh `run_review` before `merge_build`; the user's merge keeps its existing confirmation for an unreviewed build. Nothing is merged or approved by this path.
 - **Unchanged.** A code card whose own commits are already in the default branch and that answers a follow-up (`handback: merged`) still goes to the `deliverable` gate and is ended with `complete_todo`; so does a code card that never changed anything and reports why. Replies that are not a report are nudged / fail as idle as before. `question`, `content` and `deploy` cards are judged by `judgeTextDeliverable` as before.
 - **Compatibility.** Cards already stored at `gateKind: deliverable` are not re-judged: a code card parked there with unmerged commits before 0.9.85 keeps both refusals until its next round is settled (any follow-up round whose reply is a report now ends at the merge gate) or the user cancels it. Rolling back to 0.9.84 needs no clean-up: the older code ignores `askedFrom`; a card in `confirm` whose question was asked under 0.9.85 has kept its kind and is answered to the worker.
+
+## Card questions go to the Chief first (Todo #164)
+
+Before, `ask_user` with a `todo_id` always wrote `gateOwner: human`, put an answer box into the topic chat
+(`questionTodoId`) and raised the page notice「执行中遇到决策问题，等你回复」; the project switch
+`autoAnswerRoutine` only allowed the Chief to answer, it never sent the question to it. Now a question is
+routed by `questionGateOwner` (orchestrator) and only a question that needs the user reaches the user.
+
+- **Routing (new questions only).** `gateOwner: chief` when all hold: the card is not under the deploy
+  redline (`kind: deploy` while `project.autopilot.requireHumanForDeploy !== false`; checked first, no setting
+  overrides it), the project's `autoAnswerRoutine` is not `false`, the card has a managing topic of its own
+  project, and that topic is not archived and has a Chief session. Otherwise `gateOwner: human`, as before.
+  Same form as the plan gate of a build start (`topic?.autopilot && !deployRedline ? 'chief' : 'human'`) with the
+  answer switch in place of AUTO. `phase` (`confirm`), `gateKind: question`, `question.active` and `askedFrom`
+  are written as before; no phase and no state event were added.
+- **Delivered to the Chief.** A system message `#N 执行者提问，请总管代答或升级给人：<title>` (no
+  `questionTodoId`, so no answer box) is written in the managing topic, and a wake (reason `question_for_chief`,
+  the question and options quoted) is put in that topic's queue (`topic_queue`, kind `wake`) and drained at once
+  (`drainTopicQueue`): an idle Chief gets a turn now, a busy one after its current turn. The queue item id is
+  `tq-qchief:<todoId>:v<question.version>`; when the queue is drained, such a wake is dropped (timeline
+  `排队中的总管代答唤醒已作废…`) unless that same question version still waits at the Chief (active,
+  `gateOwner: chief`, `gateKind: question`). So a user who answers first is not overridden by a Chief woken later
+  by the stale notice. A wake already delivered to a running Chief turn is handled by the one-time refusal below. Timeline:
+  `发起决策提问 vN：<title>（先交总管代答）`, `提问已交给话题「…」的总管（唤醒已排队）`.
+- **Chief answers** with `message_todo` on the card: the message is the answer (`answerQuestion`, `by: chief`):
+  `question.active: false`, `answeredText`, `answeredBy: chief`, spec line `Chief Decision (vN): …`, timeline
+  `总管代答：…` (actor `chief`), and the worker continues (or, for a question asked at the merge gate, the card
+  goes back to that gate; the Chief is not woken by its own answer). The page shows no answer box at any point.
+- **Who may escalate (rework of #164).** The caller of `ask_user` is identified from `run.identity.sessionId`
+  only (`questionCaller`): the Chief session of the card's managing topic is `chief`; the card's
+  `buildSessionId` / `reviewSessionId` is `worker` / `reviewer` (timeline actor `builder` / `reviewer`); a Chief of
+  another topic, or a call without a session id, is not the card's Chief. While a question waits at the Chief,
+  `ask_user` on that card from anyone but the card's Chief is **refused and writes nothing** (MCP `ok: false`,
+  `error: QUESTION_AT_CHIEF`; the worker is told 上一个问题还在等总管答复，请结束本轮). It is not merged into a
+  new question version: a second question in the same round means the worker did not wait for the answer, and a
+  chain of versions would hide which question the Chief is answering. Cost: a Chief whose call carries no session
+  id cannot escalate; the 15-minute time-out then hands the question to the user. The `发起决策提问` timeline line
+  records the real caller (`builder`, `reviewer`, `chief`, or `system` when unknown) instead of always `chief`.
+- **A question the Chief asks reaches the user (rework 2 of #164).** `questionGateOwner` takes the caller: after the
+  deploy redline (still checked first), a new question asked from the Chief session of the card's managing topic
+  (or, where `chiefTodoScopeCheck` lets it through, another Chief of the project) is `gateOwner: human`
+  (`why: chief-asks`): a `chief` message with `questionTodoId`, timeline actor `chief`, no `question_for_chief`
+  wake. Before this, a Chief that asked the user through `ask_user(todo_id)` (as its prompt says) had the question
+  routed back to itself. This branch only ever sends a question to the user.
+- **Wake already delivered (rework 2 of #164).** A queued wake is dropped when the user answers first (below), but
+  one already delivered to a running Chief turn cannot be taken back. So the first `message_todo` by the Chief after
+  the user answered a question that had been routed to the Chief (`answeredBy: user`, `routedToChiefAt > 0`) is
+  refused once with `#N 的提问已由用户答复：「…」，本条没有发出…` and timeline
+  `总管指令没有发出：该提问已由用户答复（只拦一次）`; `question.chiefToldAnswered` becomes `true`; a second message
+  is sent as a normal instruction. Cost: a legitimate first follow-up right after such an answer needs to be sent
+  twice.
+- **`ask_user` result.** For a card question the result carries `data.gateOwner`. `chief`: `Question for #N
+  handed to the Chief of its topic, waiting for the Chief to answer…`; `human`: unchanged (`…parked at human
+  confirmation gate.`). The tool description no longer says every question lands in 待你处理.
+- **Chief escalates** with `ask_user` on the same card while the question waits at it: `gateOwner: human`,
+  `question.escalated: chief`; title, why and options are kept, the caller's title / why are written as its note
+  (timeline `提问升级给用户（总管判定需要你拍板）：…`). A `chief` message with `questionTodoId` is written in
+  the topic and the page notice fires (gate owner changed to human).
+- **Time-out.** A question at the Chief longer than `CHIEF_QUESTION_TIMEOUT_MS` (15 min, measured from
+  `question.routedToChiefAt`; constructor option `chiefQuestionTimeoutMs` for tests) is escalated by the reconcile
+  tick the same way with `question.escalated: timeout` (timeline `提问升级给用户（总管 N 分钟内未代答）`). A
+  chief-held question without `routedToChiefAt` is escalated at once. 15 min lies below the 20-minute stale-gate
+  reminder (`chiefGateStaleMs`), so the question reaches the user before that reminder.
+- **The user stays in charge.** A question at the Chief is not counted as waiting for the user (待处理 lane head,
+  sidebar and filters count `gateOwner: human`); the card says `提问 · 等总管代答`, and its drawer shows the
+  question with the note `这个问题先交给总管代答。你也可以直接回答，以你的答复为准。` — `answer_question` from the
+  page is accepted whoever holds the question.
+- **Refused for the Chief (behaviour change).** `message_todo` by the Chief on a card whose open question has
+  `gateOwner` other than `chief` (escalated, timed out, deploy redline, switch off, asked before #164) is refused with
+  a Chinese reason and a timeline line `总管代答没有发出：该提问等用户本人答复`; nothing is sent. Before, such a
+  message was sent to the worker and left the question open. **This applies to AUTO topics too: an open question
+  stored before #164 (`gateOwner: human`) is no longer answered by the Chief; the user answers it on the board.**
+- **Host `clarify` of a Chief session.** The host `clarify` tool opens a dialog over any page. Only a
+  `chat.clarification.requested` event of a Chief session of this plugin (`db.findTopicBySessionId` hits) is
+  handled: answered once per `clarify_id` through `sessions.connect(...).interactions.clarify` (which closes the
+  dialog), and the question becomes a decision of that topic (`ask_user` with `topic_id`, 待处理 lane). The answer
+  decides nothing for the user; it points the Chief at `ask_user` / `message_todo`. Every other session — worker
+  and review sessions, the user's own chats, other plugins — is not answered and no handle is opened. Chief and
+  worker prompts say not to use `clarify`. Verified against a test double only; the check on the real host is done
+  by hand after merge.
+- **Stored fields** (inside `question_json`, shallow-merged; no column, no migration, no version change):
+  `routedToChiefAt` (ms epoch, 0 when the question went to the user directly), `escalated` (`''`, `chief`,
+  `timeout`), `answeredBy` (`''`, `user`, `chief`), `chiefToldAnswered` (boolean, default `false`). Written on every new question; absent on questions stored
+  before #164, which read as `0` / `''`.
+- **Compatibility.** Questions stored before #164 keep `gateOwner: human` and are answered as before; nothing is
+  re-routed. Rolling back needs no clean-up: older code ignores the three fields, and a card at `chief/question`
+  is then answered by the user from the drawer (the chat answer box is shown again by the older page).
 
 ## Run ends, probes and running flags (P0 runtime stability, after 0.9.85)
 

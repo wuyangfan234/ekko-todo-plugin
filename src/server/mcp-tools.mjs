@@ -517,7 +517,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
     reg({
     name: 'ask_user',
-    description: 'Park a todo OR a Chief topic at the human decision gate with a structured multi-choice card (2-4 options, recommendation first) visible in the "待你处理" Kanban column.',
+    description: 'Ask a structured multi-choice question (2-4 options, recommendation first). With topic_id: a decision of that topic for the user (board lane 待处理). With todo_id: a question on the card, which goes to the Chief of the card\'s managing topic first (the user sees no answer box until the Chief escalates or 15 minutes pass), or straight to the user under the deploy redline, when the project does not let the Chief answer, or when the card has no managing topic with a Chief. The result says which. Called by that Chief on a card whose question waits for it, it escalates the question to the user unchanged; any other caller is then refused.',
     readOnly: false,
     inputSchema: {
       type: 'object',
@@ -549,18 +549,30 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       if (!input.todo_id && !input.topic_id) {
         return { ok: false, content: '请至少提供 todo_id 或 topic_id 之一。', error: 'MISSING_TARGET' }
       }
-      const res = await orchestrator.askUserQuestion(run, {
-        todoId: input.todo_id || '',
-        topicId: input.topic_id || '',
-        title: input.title,
-        why: input.why || '',
-        recommendation: input.recommendation || '',
-        options: input.options,
-      })
+      let res
+      try {
+        res = await orchestrator.askUserQuestion(run, {
+          todoId: input.todo_id || '',
+          topicId: input.topic_id || '',
+          title: input.title,
+          why: input.why || '',
+          recommendation: input.recommendation || '',
+          options: input.options,
+        })
+      } catch (err) {
+        // #164: a second question while the first waits at the Chief, or an escalation by a caller that is not
+        // the card's Chief: refused, nothing written.
+        if (err?.code === 'QUESTION_AT_CHIEF') return { ok: false, content: err.message, error: 'QUESTION_AT_CHIEF' }
+        throw err
+      }
       if (!input.todo_id) {
         return { ok: true, content: `已在话题 ${input.topic_id} 及看板「待你处理」列发布待批复决策卡片。`, data: res }
       }
-      return { ok: true, content: `Posted question card for #${res.number} and parked at human confirmation gate.`, data: { id: res.id, phase: res.phase } }
+      // #164: the receipt says where the question went; the worker reads it to know who will answer.
+      if (res.gateOwner === 'chief') {
+        return { ok: true, content: `Question for #${res.number} handed to the Chief of its topic, waiting for the Chief to answer (or to escalate it to the user). End your turn now; the answer arrives as a new instruction. Do not ask again.`, data: { id: res.id, phase: res.phase, gateOwner: res.gateOwner } }
+      }
+      return { ok: true, content: `Posted question card for #${res.number} and parked at human confirmation gate.`, data: { id: res.id, phase: res.phase, gateOwner: res.gateOwner } }
     },
   })
 
@@ -838,7 +850,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     async execute(input, run) {
       let done
       try {
-        done = orchestrator.setTopicProject(run, { topicId: input.topic_id, projectId: input.project_id, reason: input.reason })
+        done = await orchestrator.setTopicProject(run, { topicId: input.topic_id, projectId: input.project_id, reason: input.reason })
       } catch (err) {
         if (err?.code) return { ok: false, content: err.message, error: err.code }
         throw err

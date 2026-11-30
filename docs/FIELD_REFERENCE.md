@@ -280,6 +280,12 @@ PLUGIN_LOCALES 是 Studio 与 SDK 共用的只读语言清单，当前包含 en/
 | options | object[] | 选项 { id（至多 120 字符）, label（至多 2000 字符）, recommended }，至多 4 个；默认空数组；必有 |
 | answeredText | string | 用户的答复；未答复为 ''；至多 2000 字符；必有 |
 | askedFrom? | object 或 null | 提问那一刻卡片所在的位置 { phase, gateKind, gateOwner }；每次带 todo_id 的 ask_user 都写入，答复后保留，下一次提问覆盖；0.9.85 之前存下的提问没有该字段（视为旧提问），无默认值 |
+| routedToChiefAt? | integer（毫秒时间戳） | #164：提问交给总管的时刻；直达用户的提问为 0；每次新提问都写入；#164 之前的提问没有该字段，按 0 读；超时（15 分钟）从此刻起算 |
+| escalated? | string | #164：提问是否已从总管转给用户：''（未转）、chief（总管用 ask_user 升级）、timeout（总管超时未代答）；新提问写 ''；旧提问没有该字段，按 '' 读 |
+| answeredBy? | string | #164：谁答复的：''（未答）、user（用户在页面答复）、chief（总管用 message_todo 代答）；新提问写 ''；旧提问没有该字段，按 '' 读 |
+| chiefToldAnswered? | boolean | #164：用户答复了一个曾交给总管的提问后，总管下一条 message_todo 被拦过一次即为 true（只拦一次，之后照常发出）；新提问写 false；旧提问没有该字段，按 false 读 |
+
+归属（#164）：新提问默认交给卡片管理话题的总管（gateOwner chief，gateKind question）；以下任一条成立则直达用户（gateOwner human）：部署红线（kind deploy 且 requireHumanForDeploy 不为 false，最先判断，任何开关都绕不过）、项目关闭 autoAnswerRoutine、卡片没有本项目的管理话题、该话题已归档或没有总管会话。总管用 message_todo 代答即关闭提问并继续；总管自己对卡提问（无未答提问时）直达用户（部署红线仍最先判）；只有该卡管理话题的总管会话（按 run.identity.sessionId 认定）对同卡再调 ask_user 才升级给用户（原问题与选项不变），执行者再次提问或认不出调用方一律拒绝、不写任何东西（QUESTION_AT_CHIEF）；用户先答复后，排队中的总管代答唤醒作废；15 分钟无人代答自动升级。用户在卡片抽屉里随时可以抢先答复。详见 docs/CONTRACTS.md「Card questions go to the Chief first（Todo #164）」。
 
 行为：提问不改卡片 kind。askedFrom.phase 为 review 且 askedFrom.gateKind 为 merge / deploy / changes / none 时，用户答复只记在卡片上，卡片回到该关口（phase review），不启动执行者、不写 kind / spec / evidence；其余情况答复照旧送给执行者继续构建。旧提问（无 askedFrom）且卡片 kind 为 question 时，答复后 kind 仍按旧行为写回 feature。详见 docs/CONTRACTS.md「Answer at the merge gate…（Todo #134）」。
 

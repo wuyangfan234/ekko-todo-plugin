@@ -5,7 +5,7 @@ import { X, ListMagnifyingGlass, ArrowLeft, ArrowRight, GitBranch, TerminalWindo
 import { AgentAvatar, ProjectAvatar } from './AvatarKit.jsx'
 import { DiffViewer } from './DiffViewer.jsx'
 import { LocalAwareHtml, LocalAwareText, renderChatMarkdown } from './LocalFilePreview.jsx'
-import { ENGINE_LABEL, KIND_LABEL, formatModelShort, formatRelativeTime, formatLiveClock, getProjectLabel, getTodoCardStateMeta, isImeComposingEvent, managingTopicOf } from '../utils.js'
+import { ENGINE_LABEL, KIND_LABEL, QUESTION_AT_CHIEF_NOTE, formatModelShort, formatRelativeTime, formatLiveClock, getProjectLabel, getTodoCardStateMeta, isImeComposingEvent, managingTopicOf } from '../utils.js'
 
 // Todo #63: the client-side part of retryMerge's preconditions (orchestrator.mjs): phase failed, gateKind failed,
 // lastError starting with 合并失败, branch and worktree recorded. Whether the worktree directory still exists is
@@ -389,7 +389,10 @@ export function TodoDrawer({ todo: snapTodo, todoId = '', project: propProject, 
                   )}
 
                   {todo.question?.active && (
-                    <div className="ot-qbox">
+                    <div className="ot-qbox" data-testid={`drawer-question-${todo.id}`}>
+                      {todo.gateOwner === 'chief' && (
+                        <div className="ot-qbox-why" data-testid={`question-chief-note-${todo.id}`}>{QUESTION_AT_CHIEF_NOTE}</div>
+                      )}
                       <div className="ot-qbox-title">{todo.question.title}</div>
                       {todo.question.why && <div className="ot-qbox-why">{todo.question.why}</div>}
                       <div className="ot-qbox-opts">

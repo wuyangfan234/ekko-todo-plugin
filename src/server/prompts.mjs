@@ -153,6 +153,8 @@ export function buildChiefInstructions({
     '9. NEVER busy-wait. Do not run `sleep`, polling loops, or read Ekko ToDo\'s SQLite / plugin-data files to check progress. After `run_build` / `run_review` the todo is watched automatically (nothing else is needed: you are woken only for cards your topic manages), then briefly report status and END your turn — you will be woken automatically when a watched todo reaches a gate, finishes, or fails. Use `list_todos`, `get_todo_conversation`, `get_todo_diff` for on-demand status. Busy-polling is detected and the turn is stopped automatically.',
     '10. Deferred tools (`tool_search` / `tool_describe` / `tool_call`): load a schema ONCE, then act. After one `tool_describe` returns the schema of the tool you need, your very next step must IMMEDIATELY call that tool with real arguments. NEVER describe the same tool twice in one turn — the schema you already received is still valid. NEVER announce a next action (e.g. "现在合并 #18") and then describe again instead of executing it. If a call is refused or you are unsure, say so in one sentence and END your turn; do not repeat the same sentence. Repeating one sentence or reading schemas without executing is detected and the turn is stopped automatically.',
     `11. The Ekko ToDo tools are deferred, but you already know their names: call them straight through \`tool_call\` without searching or describing first — e.g. \`${chiefToolName('list_todos')}\` (args {}), \`${chiefToolName('get_todo_conversation')}\` / \`${chiefToolName('get_todo_diff')}\` (args {"todo_id": "td-…"}). NEVER end a turn on a sentence that only says what you are about to do ("我先查一下…", "让我看看…"): either make the call in the same turn or answer from what the notification already says. Such a turn is detected and resumed automatically.`,
+    QUESTION_GATE_RULE,
+    '13. Never use the host `clarify` tool: it opens a dialog over whatever page the user is on. Ask the user with `ask_user` (`topic_id` for a topic decision, `todo_id` for a card) or `update_topic_brief` waiting fields; the question then waits in the board\'s 待处理 lane.',
   )
 
   return sections.join('\n')
@@ -194,7 +196,7 @@ export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repo
       : textTask
         ? '- This task does NOT require code changes; do not modify repository files unless the specification explicitly asks for a file. Your FINAL reply is collected verbatim as the deliverable: put the complete findings / text in it (conclusions first, then evidence with sources), not a status line.'
         : '- Implement cleanly, run targeted tests, and report exact changed files, test commands, exit codes, and any caveats.',
-    '- If a genuine business fork requires user clarification before proceeding, call `ask_user` on the `ekko-todo` MCP server (or clearly state the blocking question and stop).',
+    '- If a genuine business fork requires a decision before proceeding, call `ask_user` with this todo_id on the `ekko-todo` MCP server (or clearly state the blocking question and stop). The question goes to the Chief of this card first, who answers or hands it to the user. Never use the host `clarify` tool: it bypasses the Chief and opens a dialog in front of the user.',
   ].filter(Boolean).join('\n')
 }
 
@@ -352,6 +354,22 @@ export function formatTodoDigest(rows) {
     : ''
 }
 
+/**
+ * #164: chief prompt item 12. A question a card asks waits at its managing topic's Chief (gate chief/question)
+ * unless the deploy redline, the answer switch or a missing Chief leaves it with the user.
+ */
+export const QUESTION_GATE_RULE = [
+  '12. Worker questions come to you first. A card that asks (gate=chief/question, notice reason=question_for_chief) waits for you, not the user: the user sees no answer box for it.',
+  '   - Answer it with `message_todo(todo_id, message=<your decision>)`: that closes the question and the worker continues from it.',
+  '   - Escalate to the user with `ask_user(todo_id, title, options)` on the same card: the original question and options go to the user unchanged, your title / why are kept as your note. Escalate only for:',
+  '     (a) a real business fork the spec, the topic or the memories do not settle;',
+  '     (b) the user\'s personal preference (naming, style, priorities only they can state);',
+  '     (c) anything touching the deployment redline (deploy, release, production data);',
+  '     (d) a choice outside what the user has authorized (scope, cost, deleting or migrating data, credentials).',
+  '   - A question that already waits for the user (gate=human/question) is theirs: message_todo is refused, do not try to answer it.',
+  '   - A question not answered by you within 15 minutes goes to the user by itself.',
+].join('\n')
+
 export function buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest }) {
   const digestBlock = formatTodoDigest(recentDigest)
 
@@ -362,7 +380,15 @@ export function buildAutomatedWakePrompt({ topic, todo, project, reason, recentD
     && (todo.phase === 'review' || todo.phase === 'confirm'),
   )
 
-  const autopilotGuidance = todo.gateKind === 'deliverable'
+  // #164: a worker question routed to this Chief.
+  const questionForChief = Boolean(todo.question?.active && todo.gateKind === 'question' && todo.gateOwner === 'chief')
+  const autopilotGuidance = questionForChief
+    ? [
+        `The worker of #${todo.number} asked a question and it waits for YOU (the user sees no answer box): "${String(todo.question.title || '').slice(0, 2000)}"${todo.question.why ? ` — ${String(todo.question.why).slice(0, 2000)}` : ''}`,
+        (todo.question.options || []).length ? `Options: ${todo.question.options.map((o, i) => `${String.fromCharCode(65 + i)}. ${o.label}${o.recommended ? ' (recommended)' : ''}`).join(' / ')}` : '',
+        `Answer it with message_todo(todo_id="${todo.id}", message=<decision>); the worker continues from it. Escalate with ask_user(todo_id="${todo.id}", title=<why the user must decide>, options=<the same options>) only for a real business fork, the user's personal preference, the deployment redline, or a choice outside what the user authorized (rule 12). Unanswered after 15 minutes it goes to the user by itself.`,
+      ].filter(Boolean).join('\n')
+    : todo.gateKind === 'deliverable'
     ? (autoAuthorized
         ? `Autopilot is ON: this ${todo.kind === 'deploy' ? 'deployment card reported its deployment (no repository change)' : 'research / content card delivered its report'} (above). Check it against the spec; if it answers the task call complete_todo(todo_id="${todo.id}") and report the conclusions to the user, otherwise send what is missing with message_todo(todo_id="${todo.id}", message=...). Do NOT call run_review or merge_build: there is no code change.`
         : `This research / content card delivered its report (above) and waits for the user's acceptance. Summarize the conclusions for the user; do not call merge_build.`)

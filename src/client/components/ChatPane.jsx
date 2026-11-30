@@ -130,7 +130,8 @@ function InlineQuestionCard({ todo, onAnswer, busy }) {
     const rec = (todo.question.options || []).find(o => o.recommended) || (todo.question.options || [])[0]
     setCustom(rec?.label || '')
   }, [todo?.id, todo?.question?.active, todo?.question?.version])
-  if (!todo?.question?.active) return null
+  // #164: a question at the Chief has no answer box in the chat; the user can answer it in the card drawer.
+  if (!todo?.question?.active || todo.gateOwner === 'chief') return null
 
   return (
     <m.div

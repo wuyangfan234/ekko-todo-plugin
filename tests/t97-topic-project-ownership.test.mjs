@@ -531,10 +531,11 @@ test('#97 notify: a question on a card stored in another project\'s topic is not
     const ask = id => orch.askUserQuestion(run, { todoId: id, title: '选哪个方案', options: [{ label: '甲' }, { label: '乙' }] })
     await ask(todo.id)
     assert.equal(db.getTodo(1, 'default', todo.id).question.active, true, 'the question is on the card (board column 待你处理)')
-    assert.equal(db.getTopic(1, 'default', topicA.id).messages.filter(m => /需要你拍板/.test(m.text)).length, 0)
+    assert.equal(db.getTopic(1, 'default', topicA.id).messages.filter(m => /需要你拍板|执行者提问/.test(m.text)).length, 0)
     const clean = (await orch.createTodo(run, { projectId: beta.id, topicId: topicB.id, title: '正常卡' })).todo
     await ask(clean.id)
-    assert.equal(db.getTopic(1, 'default', topicB.id).messages.filter(m => /需要你拍板/.test(m.text)).length, 1)
+    // #164: topic B has a Chief session, so the question goes to its Chief (not to the user's answer box).
+    assert.equal(db.getTopic(1, 'default', topicB.id).messages.filter(m => /执行者提问，请总管代答或升级给人/.test(m.text)).length, 1)
   } finally { ctx.cleanup() }
 })
 

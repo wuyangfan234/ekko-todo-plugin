@@ -469,7 +469,15 @@ function guardDisposedDb(db, isDisposed) {
   })
 }
 
-export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, pluginVersion = '', settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3000, instructionDedupeMs = 60000, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5000, mergeWorktreeBranchImpl = mergeWorktreeBranch }) {
+/**
+ * #164: how long a worker's question may wait at the Chief (gateOwner chief) before it goes to the user.
+ * 15 minutes: a woken Chief answers within one turn (seconds to a few minutes); a queued wake waits for the
+ * Chief's current turn, which rarely runs longer than ten minutes. It stays below the 20-minute stale-gate
+ * reminder (DEFAULT_CHIEF_GATE_STALE_MS), so a question is handed to the user before that reminder fires.
+ */
+export const CHIEF_QUESTION_TIMEOUT_MS = 15 * 60 * 1000
+
+export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, pluginVersion = '', settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3000, instructionDedupeMs = 60000, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5000, mergeWorktreeBranchImpl = mergeWorktreeBranch, chiefQuestionTimeoutMs = CHIEF_QUESTION_TIMEOUT_MS }) {
   let hostStartupCheck = null
   const setStartupCheck = snapshot => { hostStartupCheck = snapshot || null }
   // #68: lifecycle of this instance. `disposeController` aborts the test gates it started; `inflightMerges`
@@ -3141,7 +3149,17 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (topic.isRunning || (topic.chiefSessionId && sessionActivity.get(topic.chiefSessionId)?.running)) {
         return false
       }
-      const queued = db.listTopicQueue(userId, profile, topicId)
+      let queued = db.listTopicQueue(userId, profile, topicId)
+      // #164: a question wake whose question no longer waits at the Chief is dropped, not delivered: a Chief woken
+      // by it would answer with message_todo a question the user has already answered.
+      for (const q of queued) {
+        if (q.kind === 'wake' && !questionWakeStillDue(userId, profile, q)) {
+          db.removeTopicQueueItem(userId, profile, topicId, q.id)
+          const todoId = String(q.id).slice(QUESTION_WAKE_PREFIX.length).replace(/:v\d+$/, '')
+          db.appendTimeline(userId, profile, todoId, '排队中的总管代答唤醒已作废：提问已不在总管关口（已被答复、升级或结束）', 'orchestrator')
+        }
+      }
+      queued = db.listTopicQueue(userId, profile, topicId)
       if (!queued.length) return false
 
       const first = queued[0]
@@ -3907,7 +3925,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // `tier` (#118) names the evidence the answer rests on: 'session' (identity.sessionId), 'by-name' (this
   // tool open under its own name), 'wrapper' (a tool_call wrapper open: some tool, not known which),
   // 'active-run' (a Chief run under way) or 'none'. `by` is 'caller-tool' for both by-name and wrapper.
-  function resolveChiefCaller(run, toolName = '', declaredTopicId = '', { allowActiveRunDeclaration = false } = {}) {
+  // #163: `hostConfirmedSessionId` (allowActiveRunDeclaration only) is a Chief session the host itself has just
+  // reported as running (see confirmDeclaredChiefRun). It joins the active-run candidates like an activeChiefRuns
+  // entry and passes the very same checks below; it is evidence from the host, not from the caller.
+  function resolveChiefCaller(run, toolName = '', declaredTopicId = '', { allowActiveRunDeclaration = false, hostConfirmedSessionId = '' } = {}) {
     const { userId, profile } = run.identity
     adoptOrphanTopics(run, userId, profile)
     const callerSessionId = String(run.identity?.sessionId || '')
@@ -3974,7 +3995,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       return settle('not-chief', [], false, 'wrapper')
     }
     const running = []
-    for (const [sessionId, entry] of [...activeChiefRuns]) {
+    const runEntries = [...activeChiefRuns]
+    const hostSid = allowActiveRunDeclaration ? String(hostConfirmedSessionId || '') : ''
+    const memoryEntry = hostSid ? activeChiefRuns.get(hostSid) : null
+    if (hostSid && (!memoryEntry || Date.now() - memoryEntry.lastSeenAt > ACTIVE_CHIEF_RUN_TTL_MS)) {
+      runEntries.push([hostSid, { startedAt: now, lastSeenAt: Date.now() }])
+    }
+    for (const [sessionId, entry] of runEntries) {
       if (Date.now() - entry.lastSeenAt > ACTIVE_CHIEF_RUN_TTL_MS) continue
       const hit = db.findTopicBySessionId(sessionId)
       if (!hit || hit.userId !== userId || hit.profile !== profile) continue
@@ -4025,11 +4052,76 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // topics.project_id and one system message. A topic without a project is bound whatever cards it holds:
   // none of them is of the topic's project now, so none is made worse; the message counts those that are
   // not of the new project.
-  function setTopicProject(run, { topicId, projectId, reason = '' }) {
+  // #163: the host's own answer to "is the Chief session of the declared topic running right now". activeChiefRuns
+  // is filled only by host chat events; for a CLI / external-channel Chief they reach the plugin after its first MCP
+  // call of a turn, so that call found the table empty and was refused. The host knows the run from its start
+  // (the session's `resumed` snapshot reports isWorking: true before the turn's first tool result), so it is asked
+  // directly. Only a known `true` (probeSessionWorking with known: true) counts as confirmed; "not working",
+  // no answer, a host without the query and an aborted handle all leave the refusal as it was (fail-closed).
+  // Answers are cached per (userId, profile, sessionId) for HOST_RUN_CONFIRM_TTL_MS so a retry or a batch of
+  // calls of one model step asks once. In memory only; bounded like the other session maps.
+  // Returns { state, sessionId, cached }: state is
+  //   'confirmed'     host says the session is running
+  //   'not-working'   host says it is not running
+  //   'unknown'       host gave no usable answer (no query support, timeout, aborted)
+  //   'no-topic'      no topic of that id for this (userId, profile)
+  //   'no-chief'      the topic has no Chief session
+  //   'skipped'       nothing asked (no declared topic, or the call carries identity.sessionId)
+  const HOST_RUN_CONFIRM_TTL_MS = 1500
+  const HOST_RUN_CONFIRM_PROBE_MS = 700
+  const hostRunConfirmations = new Map() // `${userId}:${profile}:${sessionId}` -> { at, state }
+
+  async function confirmDeclaredChiefRun(run, declaredTopicId) {
+    const { userId, profile } = run.identity
+    const declared = String(declaredTopicId || '')
+    if (!declared || run.identity?.sessionId) return { state: 'skipped', sessionId: '', cached: false }
+    const topic = db.getTopic(userId, profile, declared)
+    if (!topic) return { state: 'no-topic', sessionId: '', cached: false }
+    const sessionId = String(topic.chiefSessionId || '')
+    if (!sessionId) return { state: 'no-chief', sessionId: '', cached: false }
+    const key = `${userId}:${profile}:${sessionId}`
+    const hit = hostRunConfirmations.get(key)
+    if (hit && clock() - hit.at <= HOST_RUN_CONFIRM_TTL_MS) return { state: hit.state, sessionId, cached: true }
+    const probe = await probeSessionWorking(run, sessionId, { timeoutMs: HOST_RUN_CONFIRM_PROBE_MS }).catch(() => null)
+    const state = probe?.known === true ? (probe.isWorking === true ? 'confirmed' : 'not-working') : 'unknown'
+    hostRunConfirmations.delete(key)
+    hostRunConfirmations.set(key, { at: clock(), state })
+    if (hostRunConfirmations.size > ACTIVE_CHIEF_RUN_MAX) hostRunConfirmations.delete(hostRunConfirmations.keys().next().value)
+    return { state, sessionId, cached: false }
+  }
+
+  // #163: what the refusal of set_topic_project says about the evidence, so the reason is read in the answer.
+  function hostRunCheckText(userId, profile, wantTopicId, check) {
+    const topic = wantTopicId ? db.getTopic(userId, profile, wantTopicId) : null
+    const state = topic?.archived ? '；话题已归档' : (topic && !topic.isRunning ? '；话题在插件里未标记为运行中' : '')
+    switch (check?.state) {
+      case 'confirmed': return `宿主核实该话题的总管会话 ${check.sessionId} 正在运行${state || '，但它不在可核实的调用方之中'}`
+      case 'not-working': return `宿主核实：该话题的总管会话 ${check.sessionId} 当前没有在运行${state}`
+      case 'unknown': return `插件还没从宿主事件看到该话题的总管会话 ${check.sessionId} 在运行，且宿主未能答复它是否在运行（宿主不支持该查询、超时或连接已结束），无法核实${state}`
+      case 'no-topic': return `本账号与 Profile 下没有话题 ${wantTopicId || '（空）'}`
+      case 'no-chief': return `话题 ${wantTopicId} 没有总管会话`
+      default: return ''
+    }
+  }
+
+  async function setTopicProject(run, { topicId, projectId, reason = '' }) {
     const { userId, profile } = run.identity
     const wantTopicId = String(topicId || '')
     const wantProjectId = String(projectId || '')
-    const caller = resolveChiefCaller(run, 'set_topic_project', wantTopicId, { allowActiveRunDeclaration: true })
+    let caller = resolveChiefCaller(run, 'set_topic_project', wantTopicId, { allowActiveRunDeclaration: true })
+    // #163: a cold turn (no session id, nothing in memory for the declared topic) asks the host once, then the
+    // same resolver decides with the host's answer as active-run evidence. A by-name / wrapper / session answer,
+    // or one that is accepted already, asks nothing.
+    let hostCheck = null
+    const coldDeclared = !run.identity?.sessionId && wantTopicId
+      && (caller.tier === 'none' || caller.tier === 'active-run')
+      && !(caller.tier === 'active-run' && caller.by === 'declared' && !caller.ambiguous)
+    if (coldDeclared) {
+      hostCheck = await confirmDeclaredChiefRun(run, wantTopicId)
+      if (hostCheck.state === 'confirmed') {
+        caller = resolveChiefCaller(run, 'set_topic_project', wantTopicId, { allowActiveRunDeclaration: true, hostConfirmedSessionId: hostCheck.sessionId })
+      }
+    }
     if (!run.identity?.sessionId) {
       try {
         log?.info?.('set_topic_project caller diagnostics', {
@@ -4052,6 +4144,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             declaredRefusal: caller.declaredRefusal || '',
             topics: caller.topics.map(t => t.id),
           },
+          hostCheck: hostCheck ? { state: hostCheck.state, sessionId: hostCheck.sessionId, cached: hostCheck.cached } : null,
         })
       } catch {}
     }
@@ -4067,7 +4160,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           : caller.tier === 'active-run'
             ? '调用未带会话身份，无法确认要修改的是当前正在运行的总管话题'
             : '调用未带会话身份，也没有看到任何活跃或正开着本工具的总管会话'
-      throw codedError('CALLER_AMBIGUOUS', `无法确定调用方话题，未做任何改动：${why}。话题的项目归属只能由该话题自己的总管修改。${direct}`)
+      // #163: the evidence the host gave, when it was asked (a cold turn): told apart from "nothing seen".
+      const hostNote = hostCheck ? hostRunCheckText(userId, profile, wantTopicId, hostCheck) : ''
+      throw codedError('CALLER_AMBIGUOUS', `无法确定调用方话题，未做任何改动：${why}${hostNote ? `（${hostNote}）` : ''}。话题的项目归属只能由该话题自己的总管修改。${direct}`)
     }
     if (caller.declaredUnknown || caller.ambiguous || caller.topics.length > 1) {
       const names = caller.topics.slice(0, 6).map(t => `「${t.title}」（${t.id}）`).join('、')
@@ -7090,7 +7185,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           kind: 'system',
           text: `关注的任务有进展：#${todo.number} ${todo.title}`,
           todoId: todo.id,
-          questionTodoId: todo.question?.active ? todo.id : '',
+          questionTodoId: todo.question?.active && todo.gateOwner === 'human' ? todo.id : '',
           progressNotice: `关注的任务有进展：#${todo.number} → ${wakeStatusLabel(todo.phase)}（本话题没有总管会话，未唤醒总管）`,
         })
         db.appendTimeline(userId, profile, todo.id, `进展已记入话题「${topic.title}」，但该话题没有总管会话，未唤醒总管`, 'system')
@@ -7107,7 +7202,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         kind: 'system',
         text: `关注的任务有进展：#${todo.number} ${todo.title}`,
         todoId: todo.id,
-        questionTodoId: todo.question?.active ? todo.id : '',
+        questionTodoId: todo.question?.active && todo.gateOwner === 'human' ? todo.id : '',
         progressNotice: `关注的任务有进展：#${todo.number} → ${statusLabel}`,
       })
 
@@ -7213,17 +7308,38 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
     const todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
+    const caller = questionCaller(run, todo)
+    // #164: ask_user on a card whose question already waits at the Chief is an escalation, and only the Chief of
+    // the card's managing topic (identified by its session) may escalate. The stored question (title, why,
+    // options) goes to the user unchanged; what the Chief wrote is its note. Any other caller (the card's own
+    // worker asking again, its reviewer, a caller without a session) is refused and nothing is written: the
+    // first question still waits for the Chief, and a second one would only mean the worker did not wait.
+    if (todo.question?.active && todo.gateKind === 'question' && todo.gateOwner === 'chief') {
+      if (caller.kind !== 'chief') {
+        const err = new Error(caller.kind === 'worker'
+          ? `#${todo.number} 上一个问题还在等总管答复，本次提问没有登记。请结束本轮，答复会作为新指令送达。`
+          : `#${todo.number} 的提问正在等总管答复；无法从会话身份确认调用方是这张卡管理话题的总管，本次没有升级、什么都没写。15 分钟内无人代答会自动转给用户。`)
+        err.code = 'QUESTION_AT_CHIEF'
+        throw err
+      }
+      return escalateQuestionToUser(run, todo, { by: 'chief', note: [title, why].filter(Boolean).join(' — ') })
+    }
     const nextPhase = canTransition(todo.phase, 'ASK_QUESTION')
       ? transitionTodoPhase(todo.phase, 'ASK_QUESTION')
       : 'confirm'
     const nextVersion = (todo.question?.version || 0) + 1
+    // #164: a question goes to the Chief of the card's managing topic first; see questionGateOwner. A question
+    // the Chief itself asks goes to the user (it would otherwise be routed back to the Chief that asked it).
+    const project = db.getProject(userId, profile, todo.projectId)
+    const route = questionGateOwner(userId, profile, todo, project, caller)
+    const toChief = route.gateOwner === 'chief'
 
     // #134: the card keeps its kind (a bug / deploy card that asked used to come back as `feature`); the open
     // question is `question.active` + gateKind `question`. `askedFrom` is where the card stood when it asked:
     // the answer to a card that was parked at the merge gate puts it back there (see answerQuestion).
     db.updateTodo(userId, profile, todo.id, {
       phase: nextPhase,
-      gateOwner: 'human',
+      gateOwner: route.gateOwner,
       gateKind: 'question',
       question: {
         active: true,
@@ -7233,11 +7349,25 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         options: cleanOptions,
         answeredText: '',
         askedFrom: { phase: todo.phase, gateKind: todo.gateKind, gateOwner: todo.gateOwner },
+        // #164: written on every question (the stored question is merged, an old value must not survive).
+        routedToChiefAt: toChief ? clock() : 0,
+        escalated: '',
+        answeredBy: '',
+        chiefToldAnswered: false,
       },
     })
-    db.appendTimeline(userId, profile, todo.id, `发起决策提问 v${nextVersion}：${title}`, 'chief')
+    db.appendTimeline(userId, profile, todo.id, `发起决策提问 v${nextVersion}：${title}${toChief ? '（先交总管代答）' : ''}`, caller.actor)
 
-    if (todo.topicId && !todoTopicMismatch(userId, profile, todo)) {
+    if (toChief) {
+      // No questionTodoId: this message is for the Chief, the page shows no answer box for it.
+      db.addTopicMessage(userId, profile, route.topic.id, {
+        kind: 'system',
+        text: `#${todo.number} 执行者提问，请总管代答或升级给人：${title}`,
+        todoId: todo.id,
+        progressNotice: `#${todo.number} 提问 → 等总管代答`,
+      })
+      await wakeChiefForQuestion(run, userId, profile, db.getTodo(userId, profile, todo.id), route.topic, project)
+    } else if (todo.topicId && !todoTopicMismatch(userId, profile, todo)) {
       db.addTopicMessage(userId, profile, todo.topicId, {
         kind: 'chief',
         text: `需要你拍板 **#${todo.number}**：${title}`,
@@ -7248,6 +7378,118 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
     emitUpdated(run, `todo.question.asked:${todo.id}`)
     return db.getTodo(userId, profile, todo.id)
+  }
+
+  /**
+   * #164: who is calling ask_user on a card, from run.identity.sessionId only (the same lookup as
+   * resolveChiefCaller's session tier). `chief`: the Chief session of the card's managing topic. `worker` /
+   * `reviewer`: the card's own build / review session. `other-chief`: the Chief of another topic. `unknown`: no
+   * session id, or a session this plugin does not know. `actor` is what the timeline records.
+   */
+  function questionCaller(run, todo) {
+    const { userId, profile } = run.identity
+    const sid = String(run.identity?.sessionId || '')
+    if (!sid) return { kind: 'unknown', actor: 'system' }
+    if (todo.buildSessionId && sid === todo.buildSessionId) return { kind: 'worker', actor: 'builder' }
+    if (todo.reviewSessionId && sid === todo.reviewSessionId) return { kind: 'reviewer', actor: 'reviewer' }
+    const hit = db.findTopicBySessionId(sid)
+    if (hit && hit.userId === userId && hit.profile === profile) {
+      return todo.topicId && hit.topicId === todo.topicId ? { kind: 'chief', actor: 'chief' } : { kind: 'other-chief', actor: 'chief' }
+    }
+    return { kind: 'unknown', actor: 'system' }
+  }
+
+  /**
+   * #164: who answers a question a card asks. The Chief of the card's managing topic, unless one of these
+   * leaves it with the user: the deploy redline (kind deploy while requireHumanForDeploy is not false; checked
+   * first, nothing overrides it), the project's autoAnswerRoutine switch is off, the card has no managing topic
+   * of its own project, or that topic is archived or has no Chief session. Same form as the plan gate of a
+   * build start (`gateOwner: topic?.autopilot && !deployRedline ? 'chief' : 'human'`), with the answer switch in
+   * place of AUTO: answering is what the switch allows the Chief.
+   */
+  function questionGateOwner(userId, profile, todo, project, caller = null) {
+    if (todo.kind === 'deploy' && project?.autopilot?.requireHumanForDeploy !== false) return { gateOwner: 'human', why: 'deploy-redline' }
+    // #164 rework 2: the Chief asking the user through ask_user(todo_id) (its prompt says to) reaches the user.
+    // After the deploy redline, which stays first; this only ever sends a question to the user, never to a Chief.
+    if (caller && (caller.kind === 'chief' || caller.kind === 'other-chief')) return { gateOwner: 'human', why: 'chief-asks' }
+    if (!project || project.autopilot?.autoAnswerRoutine === false) return { gateOwner: 'human', why: 'auto-answer-off' }
+    if (!todo.topicId || todoTopicMismatch(userId, profile, todo)) return { gateOwner: 'human', why: 'no-topic' }
+    const topic = db.getTopic(userId, profile, todo.topicId)
+    if (!topic || topic.archived || !topic.chiefSessionId) return { gateOwner: 'human', why: 'no-chief' }
+    return { gateOwner: 'chief', topic }
+  }
+
+  // #164: the question is handed to the Chief through the topic queue (the same wake items maybeWakeChief
+  // queues): delivered at once when the Chief is idle, after its current turn when it is busy.
+  async function wakeChiefForQuestion(run, userId, profile, todo, topic, project) {
+    const text = buildAutomatedWakePrompt({ topic, todo, project, reason: 'question_for_chief', recentDigest: [] })
+    // The id names the card and the question version, so drainTopicQueue can drop the wake once the question
+    // no longer waits at the Chief (answered by the user, escalated, timed out, card cancelled).
+    db.enqueueTopicItem(userId, profile, topic.id, { kind: 'wake', text: clampText(text, MAX_QUEUED_TEXT_CHARS), id: questionWakeId(todo) })
+    db.appendTimeline(userId, profile, todo.id, `提问已交给话题「${topic.title}」的总管（唤醒已排队）`, 'orchestrator')
+    emitUpdated(run, `chief.wake.queued:${topic.id}`)
+    if (run?.signal?.aborted) return
+    try {
+      await drainTopicQueue(run, userId, profile, topic.id)
+    } catch (err) {
+      log?.warn?.('Chief wake for a question stays queued', { todoId: todo.id, topicId: topic.id, error: String(err?.message || err).slice(0, 200) })
+    }
+  }
+
+  const QUESTION_WAKE_PREFIX = 'tq-qchief:'
+  function questionWakeId(todo) { return `${QUESTION_WAKE_PREFIX}${todo.id}:v${Number(todo.question?.version || 0)}` }
+  // #164: a queued question wake is still due only while that very question waits at the Chief.
+  function questionWakeStillDue(userId, profile, item) {
+    const id = String(item?.id || '')
+    if (!id.startsWith(QUESTION_WAKE_PREFIX)) return true
+    const m = id.slice(QUESTION_WAKE_PREFIX.length).match(/^(.+):v(\d+)$/)
+    if (!m) return true
+    const todo = db.getTodo(userId, profile, m[1])
+    return Boolean(todo && todo.question?.active && todo.gateKind === 'question' && todo.gateOwner === 'chief'
+      && Number(todo.question.version || 0) === Number(m[2]))
+  }
+
+  /**
+   * #164: a question that waits at the Chief goes to the user: by the Chief (ask_user on the card) or because
+   * no answer came within chiefQuestionTimeoutMs. gateOwner becomes human; title, why and options are kept.
+   */
+  function escalateQuestionToUser(run, todo, { by, note = '', waitedMs = 0 }) {
+    const { userId, profile } = run.identity
+    db.updateTodo(userId, profile, todo.id, { gateOwner: 'human', question: { ...todo.question, escalated: by } })
+    const reason = by === 'timeout'
+      ? `总管 ${Math.max(1, Math.round(waitedMs / 60000))} 分钟内未代答`
+      : '总管判定需要你拍板'
+    db.appendTimeline(userId, profile, todo.id, `提问升级给用户（${reason}）${note ? `：${note}` : ''}`, by === 'timeout' ? 'orchestrator' : 'chief')
+    if (todo.topicId && !todoTopicMismatch(userId, profile, todo)) {
+      db.addTopicMessage(userId, profile, todo.topicId, {
+        kind: 'chief',
+        text: `需要你拍板 **#${todo.number}**：${todo.question.title}\n\n${reason}${note ? `：${note}` : ''}`,
+        todoId: todo.id,
+        questionTodoId: todo.id,
+        progressNotice: `等待确认：#${todo.number} → 待你处理`,
+      })
+    }
+    emitUpdated(run, `todo.question.escalated:${todo.id}`)
+    return db.getTodo(userId, profile, todo.id)
+  }
+
+  // #164: reconcile tick. A question at the Chief longer than chiefQuestionTimeoutMs goes to the user; one
+  // without routedToChiefAt (cannot be timed) goes at once.
+  function escalateStaleChiefQuestions(run) {
+    const { userId, profile } = run.identity
+    let escalated = 0
+    for (const row of db.listChiefGateTodos()) {
+      if (row.user_id !== userId || row.profile !== profile) continue
+      const todo = db.getTodo(userId, profile, row.id)
+      if (!todo || todo.phase !== 'confirm' || todo.gateKind !== 'question' || todo.gateOwner !== 'chief' || !todo.question?.active) continue
+      const since = Number(todo.question.routedToChiefAt || 0)
+      const waitedMs = since ? clock() - since : 0
+      if (since && waitedMs < chiefQuestionTimeoutMs) continue
+      escalateQuestionToUser(run, todo, { by: 'timeout', waitedMs })
+      try { log?.warn?.('Question at the Chief not answered in time; handed to the user', { todoId: todo.id, waitedMs }) } catch {}
+      escalated += 1
+    }
+    return escalated
   }
 
   function instructionKey(todoId, kind, text) {
@@ -7357,42 +7599,48 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     })
   }
 
-  async function answerQuestion(run, { todoId, optionId, note }) {
+  // #164: `by` is who answers: 'user' (the page, also while the Chief holds the question) or 'chief'
+  // (message_todo on a question routed to it). Only the labels on the card and in the topic differ.
+  async function answerQuestion(run, { todoId, optionId, note, by = 'user' }) {
     const { userId, profile } = run.identity
     const todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
     const picked = findOptionById(todo.question?.options || [], optionId)
     const answer = String(note || '').trim() || picked?.label || '按推荐方案推进'
+    const byChief = by === 'chief'
 
     // #134: the question was asked while the card was parked at the merge gate. Nobody is building: the answer
     // is the user's word on the gate, not an instruction to the worker. It is written on the card and the card
     // goes back to the gate it left; no run is started, the review verdict and the test result stay.
-    if (questionAskedAtMergeGate(todo)) return answerAtMergeGate(run, todo, answer)
+    if (questionAskedAtMergeGate(todo)) return answerAtMergeGate(run, todo, answer, { byChief })
 
     // A question stored before #134 changed the card's kind to `question` and has no `askedFrom`.
     const legacyAsk = !todo.question?.askedFrom
     const resumed = await dispatchInstruction(run, todo, {
       kind: 'answer',
       text: answer,
-      label: '用户决策',
-      prompt: `The user answered your blocking question:\n"${answer}"\n\nContinue implementing Todo #${todo.number} in ${todo.worktreePath} based on this decision.`,
+      label: byChief ? '总管代答' : '用户决策',
+      prompt: byChief
+        ? `The Chief answered your blocking question for the user:\n"${answer}"\n\nContinue implementing Todo #${todo.number} in ${todo.worktreePath} based on this decision.`
+        : `The user answered your blocking question:\n"${answer}"\n\nContinue implementing Todo #${todo.number} in ${todo.worktreePath} based on this decision.`,
       record: () => {
         db.updateTodo(userId, profile, todo.id, {
           ...(legacyAsk && todo.kind === 'question' ? { kind: 'feature' } : {}),
-          question: { ...todo.question, active: false, answeredText: answer },
-          spec: `${todo.spec}\n\nUser Decision (v${todo.question?.version || 1}): ${answer}`.trim(),
+          question: { ...todo.question, active: false, answeredText: answer, answeredBy: byChief ? 'chief' : 'user' },
+          spec: `${todo.spec}\n\n${byChief ? 'Chief Decision' : 'User Decision'} (v${todo.question?.version || 1}): ${answer}`.trim(),
         })
-        db.appendTimeline(userId, profile, todo.id, `用户决策：${answer}`, 'user')
+        db.appendTimeline(userId, profile, todo.id, `${byChief ? '总管代答' : '用户决策'}：${answer}`, byChief ? 'chief' : 'user')
       },
     })
+    const whose = byChief ? '总管对' : '你对'
     if (todo.topicId && !resumed.duplicate && !todoTopicMismatch(userId, profile, todo)) {
       db.addTopicMessage(userId, profile, todo.topicId, {
         kind: 'system',
         text: resumed.queued
-          ? `已记下你对 #${todo.number} 的决定，执行者本轮结束后自动送达。`
+          ? `已记下${whose} #${todo.number} 的决定，执行者本轮结束后自动送达。`
           : resumed.launchPending
-            ? `已记下你对 #${todo.number} 的决定，正在后台恢复构建。`
-            : `已将你对 #${todo.number} 的决定同步给执行者并恢复构建。`,
+            ? `已记下${whose} #${todo.number} 的决定，正在后台恢复构建。`
+            : `已将${whose} #${todo.number} 的决定同步给执行者并恢复构建。`,
         todoId: todo.id,
         progressNotice: `关注的任务有进展：#${todo.number} → 执行中`,
       })
@@ -7417,7 +7665,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
    * through maybeWakeChief (reason `question_answered`): in an AUTO topic its Chief reads the answer and goes
    * on with merge_build, which checks every merge condition again; no merge is done here.
    */
-  async function answerAtMergeGate(run, todo, answer) {
+  async function answerAtMergeGate(run, todo, answer, { byChief = false } = {}) {
     const { userId, profile } = run.identity
     const key = instructionKey(todo.id, 'answer', answer)
     pruneRecentInstructions(Date.now())
@@ -7435,21 +7683,22 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         phase: transitionTodoPhase(todo.phase, 'ANSWER_AT_GATE'),
         gateOwner,
         gateKind,
-        question: { ...todo.question, active: false, answeredText: answer },
+        question: { ...todo.question, active: false, answeredText: answer, answeredBy: byChief ? 'chief' : 'user' },
       })
       recentInstructions.set(key, Date.now())
-      db.appendTimeline(userId, profile, todo.id, `用户决策：${answer}`, 'user')
+      db.appendTimeline(userId, profile, todo.id, `${byChief ? '总管代答' : '用户决策'}：${answer}`, byChief ? 'chief' : 'user')
       db.appendTimeline(userId, profile, todo.id, '提问发自合并关口：已记下决定并回到合并关口，未唤醒执行者，审查结论与门禁结果保持不变', 'orchestrator')
       if (todo.topicId && !todoTopicMismatch(userId, profile, todo)) {
         db.addTopicMessage(userId, profile, todo.topicId, {
           kind: 'system',
-          text: `已记下你对 #${todo.number} 的决定：${answer}。卡片回到合并关口，没有重新构建。`,
+          text: `已记下${byChief ? '总管对' : '你对'} #${todo.number} 的决定：${answer}。卡片回到合并关口，没有重新构建。`,
           todoId: todo.id,
           progressNotice: `关注的任务有进展：#${todo.number} → 待你处理`,
         })
       }
       const settled = db.getTodo(userId, profile, todo.id)
-      if (project) await maybeWakeChief(run, userId, profile, settled, project, 'question_answered')
+      // #164: the Chief that answered is not woken by its own answer.
+      if (project && !byChief) await maybeWakeChief(run, userId, profile, settled, project, 'question_answered')
       emitUpdated(run, `todo.question.answered:${todo.id}`)
       return settled
     } finally {
@@ -7506,6 +7755,27 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       db.appendTimeline(userId, profile, todo.id, `补充指令没有发出：内容 ${text.length} 字，超过上限 ${MAX_TODO_MESSAGE_CHARS} 字（未截断、未送达）`, 'system')
       emitUpdated(run, `todo.message.failed:${todo.id}`)
       throw new Error(`#${todo.number} 的补充指令没有发出：内容 ${text.length} 字，超过上限 ${MAX_TODO_MESSAGE_CHARS} 字。请精简后重发，或用 update_todo 写进任务书后再 run_build。`)
+    }
+    // #164: the Chief's message to a card with an open question is its answer to that question, and only a
+    // question routed to the Chief may be answered so. One that waits for the user (escalated, timed out,
+    // deploy redline, answer switch off, asked before #164) is the user's: nothing is sent.
+    if (caller === 'chief' && todo.question?.active) {
+      if (todo.gateOwner !== 'chief') {
+        db.appendTimeline(userId, profile, todo.id, '总管代答没有发出：该提问等用户本人答复', 'system')
+        emitUpdated(run, `todo.message.failed:${todo.id}`)
+        throw new Error(`#${todo.number} 的提问等用户本人答复（已升级给用户、部署红线或项目关闭了总管代答），总管不能代答；请在话题里向用户说明。`)
+      }
+      return answerQuestion(run, { todoId: todo.id, note: text, by: 'chief' })
+    }
+    // #164 rework 2: a wake already delivered to a running Chief turn cannot be taken back. The first message the
+    // Chief sends after the user answered a question routed to it is refused once (it is likely the answer the
+    // wake asked for, and would contradict the user); a second message goes through as a normal instruction.
+    if (caller === 'chief' && todo.question && !todo.question.active && todo.question.answeredBy === 'user'
+      && Number(todo.question.routedToChiefAt || 0) > 0 && !todo.question.chiefToldAnswered) {
+      db.updateTodo(userId, profile, todo.id, { question: { ...todo.question, chiefToldAnswered: true } })
+      db.appendTimeline(userId, profile, todo.id, '总管指令没有发出：该提问已由用户答复（只拦一次）', 'system')
+      emitUpdated(run, `todo.message.failed:${todo.id}`)
+      throw new Error(`#${todo.number} 的提问已由用户答复：「${clampText(String(todo.question.answeredText || ''), 200)}」，本条没有发出。若这不是对该提问的代答、仍需补充指令，请再发一次。`)
     }
     return dispatchInstruction(run, todo, {
       kind: 'message',
@@ -8348,6 +8618,71 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (hostEventAt.size > 600) hostEventAt.delete(hostEventAt.keys().next().value)
   }
 
+  // #164: the host `clarify` tool opens a dialog in front of whatever page the user is on, bypassing the board.
+  // Only a clarify of a Chief session of this plugin (db.findTopicBySessionId) is touched: it is answered at once
+  // (which closes the dialog), once per clarify id, and its question is registered as a decision of that topic
+  // (待处理 lane). The answer only points the Chief at ask_user / message_todo; it decides nothing for the user.
+  // Every other session (workers, reviewers, the user's own chats, other plugins) is left alone.
+  const redirectedClarifies = new Set()
+  const CLARIFY_ANSWER_MS = 5000
+  async function redirectHostClarification(run, sessionId, fields) {
+    const clarifyId = String(fields.clarify_id || fields.clarifyId || '')
+    const question = clampText(String(fields.question || fields.description || '').trim(), MAX_QUESTION_TEXT_CHARS)
+    if (!clarifyId || !question || redirectedClarifies.has(clarifyId)) return null
+    const topicHit = db.findTopicBySessionId(sessionId)
+    if (!topicHit) return null
+    redirectedClarifies.add(clarifyId)
+    if (redirectedClarifies.size > 400) redirectedClarifies.delete(redirectedClarifies.values().next().value)
+    const scopedRun = { ...run, identity: { ...run.identity, userId: topicHit.userId, profile: topicHit.profile } }
+    const options = (Array.isArray(fields.choices) ? fields.choices : [])
+      .map(c => String(c || '').trim()).filter(Boolean).slice(0, 4)
+      .map((label, idx) => ({ id: `opt-${idx + 1}`, label, recommended: idx === 0 }))
+    let routed = 'none'
+    let response
+    try {
+      await askUserQuestion(scopedRun, { topicId: topicHit.topicId, title: question, options })
+      routed = 'topic'
+      response = '没有替用户作答。这个问题已登记为本话题的待确认事项（看板「待处理」），用户答复后会作为新消息送达，请结束本轮。以后向用户提问用 ask_user（topic_id 或卡片的 todo_id），回答卡片提问用 message_todo，不要用 clarify。'
+    } catch (err) {
+      log?.warn?.('Host clarify could not be moved onto the board', { sessionId, error: String(err?.message || err).slice(0, 200) })
+      response = '没有替用户作答，这个问题也没能登记到看板。请改用 ask_user（topic_id 或 todo_id）向用户提问、用 message_todo 回答卡片提问，然后结束本轮；不要用 clarify。'
+    }
+    const answered = await answerHostClarify(run, sessionId, clarifyId, response)
+    try { log?.info?.('Host clarify redirected', { sessionId, routed, answered }) } catch {}
+    emitUpdated(run, `clarify.redirected:${sessionId}`)
+    return { routed, answered }
+  }
+
+  async function answerHostClarify(run, sessionId, clarifyId, response) {
+    if (typeof run?.host?.sessions?.connect !== 'function') return false
+    let handle = null
+    let timer = null
+    let over = false
+    try {
+      const work = (async () => {
+        const h = await run.host.sessions.connect(sessionId, () => {})
+        // A handle that arrives after the time-out is closed at once.
+        if (over) { try { h?.close?.() } catch {} return false }
+        handle = h
+        if (typeof handle?.interactions?.clarify !== 'function') return false
+        await handle.interactions.clarify(clarifyId, response)
+        return true
+      })().catch(err => {
+        log?.warn?.('Host clarify answer failed', { sessionId, error: String(err?.message || err).slice(0, 200) })
+        return false
+      })
+      const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), CLARIFY_ANSWER_MS) })
+      return await Promise.race([work, timeout])
+    } catch (err) {
+      log?.warn?.('Host clarify answer failed', { sessionId, error: String(err?.message || err).slice(0, 200) })
+      return false
+    } finally {
+      over = true
+      clearTimeout(timer)
+      try { handle?.close?.() } catch {}
+    }
+  }
+
   async function handleHostEvent(event, run) {
     const { data, payload, sessionId } = readHostEventFields(event)
     if (!sessionId) return
@@ -8366,6 +8701,12 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const watchedTodoId = stallSessions.get(sessionId)
     if (watchedTodoId && !isStallHeartbeat(type)) noteStallActivity(watchedTodoId, sessionId)
     const now = Date.now()
+
+    // #164: a host `clarify` of a session of this plugin is moved onto the board (see redirectHostClarification).
+    if (type === 'chat.clarification.requested') {
+      await redirectHostClarification(run, sessionId, { ...payload, ...data })
+      return
+    }
 
     if (type === 'chat.run.started' || type === 'chat.run.queued') {
       clearChiefLoopState(sessionId)
@@ -9413,6 +9754,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
 
     // #105: cards waiting too long at a gate the Chief owns get one reminder (no wake, no repeat).
+    syncedCount += escalateStaleChiefQuestions(run)
     syncedCount += remindStaleChiefGates(run)
 
     // Drain any queued todos if concurrency slots are available
