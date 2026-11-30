@@ -1,0 +1,3 @@
+name: ekko-todo-memory-guard
+version: "1.0"
+description: Ekko ToDo 会话只读 memory——拦截总管、执行者与审查者发起的 memory 写入

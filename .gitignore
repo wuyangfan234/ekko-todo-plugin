@@ -8,3 +8,5 @@ node_modules
 release/
 coverage/
 .private-denylist.json
+__pycache__/
+*.pyc
