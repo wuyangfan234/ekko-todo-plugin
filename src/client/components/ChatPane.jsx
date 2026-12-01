@@ -59,6 +59,8 @@ import {
   Lightning,
   ShieldCheck,
   ListMagnifyingGlass,
+  ArrowsOutSimple,
+  ArrowsInSimple,
 } from '@phosphor-icons/react'
 import { QuickChiefPopover } from './QuickChiefPopover.jsx'
 import { BrandLogo } from './BrandLogo.jsx'
@@ -843,6 +845,10 @@ export function ChatPane({
 
   const streamRef = useRef(null)
   const textareaRef = useRef(null)
+  // #197: the composer can grow into a large editing surface. Same textarea, only its frame changes, so draft,
+  // caret, attachments, mentions and quoted cards are untouched. Not persisted: a reload starts collapsed.
+  const [composerExpanded, setComposerExpanded] = useState(false)
+  const [composerKbInset, setComposerKbInset] = useState(0)
   const fileInputRef = useRef(null)
   const autoScrollRef = useRef(true)
   const prependAnchorRef = useRef(null)
@@ -1110,11 +1116,47 @@ export function ChatPane({
   useEffect(() => {
     const el = textareaRef.current
     if (!el) return
+    if (composerExpanded) {
+      // #197: expanded, the CSS frame sets the size (≥60vh desktop, full pane on phone); the textarea scrolls inside.
+      el.style.height = ''
+      el.style.overflowY = 'auto'
+      return
+    }
     el.style.height = 'auto'
     const max = Math.max(120, Math.round(window.innerHeight * 0.4))
     el.style.height = `${Math.min(el.scrollHeight + 2, max)}px`
     el.style.overflowY = el.scrollHeight + 2 > max ? 'auto' : 'hidden'
-  }, [draft])
+  }, [draft, composerExpanded])
+
+  // #197: on phone the expanded surface fills the chat pane; lift its bottom edge above the soft keyboard
+  // (visualViewport shrinks while the keyboard is open) so the send button stays reachable.
+  useEffect(() => {
+    if (!composerExpanded || typeof window === 'undefined' || !window.visualViewport) return undefined
+    const vv = window.visualViewport
+    const update = () => setComposerKbInset(Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)))
+    update()
+    vv.addEventListener('resize', update)
+    vv.addEventListener('scroll', update)
+    return () => {
+      vv.removeEventListener('resize', update)
+      vv.removeEventListener('scroll', update)
+      setComposerKbInset(0)
+    }
+  }, [composerExpanded])
+
+  // #197: toggling keeps the caret/selection where it was and focus in the textarea.
+  const toggleComposerExpanded = () => {
+    const el = textareaRef.current
+    const start = el ? el.selectionStart : draft.length
+    const end = el ? el.selectionEnd : start
+    setComposerExpanded(v => !v)
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current
+      if (!ta) return
+      ta.focus()
+      try { ta.setSelectionRange(start, end) } catch {}
+    })
+  }
 
   const insertAgentMention = agent => {
     if (!agent) return
@@ -1784,7 +1826,11 @@ export function ChatPane({
         )}
       </div>
 
-      <div className="ot-composer-wrap">
+      <div
+        className={`ot-composer-wrap${composerExpanded ? ' is-expanded' : ''}${chiefRunning && (draft.trim() || attachedCards.length > 0 || sendableFileCount > 0) ? ' has-queue' : ''}`}
+        data-testid="composer-wrap"
+        style={composerExpanded ? { '--ot-composer-kb': `${composerKbInset}px` } : undefined}
+      >
         {/* Serialized Chief Follow-up Queue Tray (Todos-grade: never interrupts active turn!) */}
         {topic && Array.isArray(topic.queuedItems) && topic.queuedItems.length > 0 && (
           <div className="ot-queue-tray" data-testid="chief-queue-tray">
@@ -1839,25 +1885,33 @@ export function ChatPane({
             onOpenSettingsTab={onOpenSettingsTab}
             onOpenAgents={onOpenAgents}
           />
-          <button
-            type="button"
-            className={`ot-auto-pill ${topic ? (topic.autopilot ? 'is-on' : '') : 'is-on'}`}
-            onClick={() => topic && onToggleAutopilot(topic.id, !topic.autopilot)}
-            disabled={!topic}
-            title={topic?.autopilot ? 'AUTO 开启：总管自动推进（部署仍需人工确认）' : '手动把关：方案与合并前暂停确认'}
-            data-testid="btn-toggle-auto"
-            aria-pressed={topic ? Boolean(topic.autopilot) : true}
-          >
-            {(topic ? topic.autopilot : true) ? 'AUTO 开' : 'AUTO 关'}
-          </button>
         </div>
 
         <div
-          className={`ot-composer ${dragOver ? 'is-dragover' : ''}`}
+          className={`ot-composer ${dragOver ? 'is-dragover' : ''}${composerExpanded ? ' is-expanded' : ''}`}
           onDragOver={e => { e.preventDefault(); setDragOver(true) }}
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
+          onKeyDown={e => {
+            // #197: Esc collapses the expanded editor, unless an open picker already used this Esc or IME is composing.
+            if (e.key !== 'Escape' || !composerExpanded || e.defaultPrevented) return
+            if (composerComposingRef.current || e.nativeEvent?.isComposing) return
+            e.preventDefault()
+            toggleComposerExpanded()
+          }}
         >
+          <button
+            type="button"
+            className="ot-composer-expand"
+            onMouseDown={e => e.preventDefault()}
+            onClick={toggleComposerExpanded}
+            aria-expanded={composerExpanded}
+            aria-label={composerExpanded ? '收起编辑' : '展开编辑'}
+            title={composerExpanded ? '收起编辑（Esc）' : '展开编辑'}
+            data-testid="btn-composer-expand"
+          >
+            {composerExpanded ? <ArrowsInSimple size={14} weight="bold" /> : <ArrowsOutSimple size={14} weight="bold" />}
+          </button>
           {slashQuery !== null && (
             <SlashCommandPanel
               query={slashQuery}
@@ -2098,14 +2152,17 @@ export function ChatPane({
               >
                 <At size={15} weight="regular" />
               </button>
+              {/* #195: AUTO lives in the composer tool row (after upload and @), not on the model line above. */}
               <button
                 type="button"
-                className="ot-icon-btn"
-                onClick={onOpenCreateTask}
-                title="新建任务"
-                aria-label="新建任务"
+                className={`ot-auto-pill ${topic ? (topic.autopilot ? 'is-on' : '') : 'is-on'}`}
+                onClick={() => topic && onToggleAutopilot(topic.id, !topic.autopilot)}
+                disabled={!topic}
+                title={topic?.autopilot ? 'AUTO 开启：总管自动推进（部署仍需人工确认）' : '手动把关：方案与合并前暂停确认'}
+                data-testid="btn-toggle-auto"
+                aria-pressed={topic ? Boolean(topic.autopilot) : true}
               >
-                <Plus size={14} weight="regular" />
+                {(topic ? topic.autopilot : true) ? 'AUTO 开' : 'AUTO 关'}
               </button>
             {/* v0.9.43: context of this Chief session + manual compress, right-aligned next to send. */}
             {topic?.chiefSessionId && (
@@ -2129,6 +2186,7 @@ export function ChatPane({
                     disabled={busy || uploadingCount > 0}
                     onClick={() => submit()}
                     title="加入队列，本轮结束后执行"
+                    aria-label="排队"
                     data-testid="btn-queue-send-chat"
                   >
                     <Queue size={12} weight="bold" />

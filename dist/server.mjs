@@ -18491,6 +18491,92 @@ function judgeTextDeliverable({ text, kind = "", toolCalls = 0 } = {}) {
   return { ok: true, reason: "", hint: "" };
 }
 
+// src/server/acceptance.mjs
+var ACCEPTANCE_LIMITS = Object.freeze({
+  maxItems: 8,
+  minItemChars: 4,
+  maxItemChars: 300,
+  maxEvidenceChars: 1e3,
+  timelineEvidenceChars: 120
+});
+function normalizeAcceptance(list) {
+  if (list === void 0 || list === null) return [];
+  if (!Array.isArray(list)) throw new Error("acceptance \u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u6570\u7EC4\uFF081\u20138 \u6761\u53EF\u6838\u9A8C\u7684\u68C0\u67E5\u9879\uFF09");
+  const L2 = ACCEPTANCE_LIMITS;
+  const out = [];
+  for (const raw of list) {
+    if (typeof raw !== "string") throw new Error("acceptance \u7684\u6BCF\u4E00\u6761\u90FD\u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
+    const text = raw.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    if (text.length < L2.minItemChars) throw new Error(`acceptance \u7B2C ${out.length + 1} \u6761\u592A\u77ED\uFF08\u81F3\u5C11 ${L2.minItemChars} \u4E2A\u5B57\u7B26\uFF09\uFF1A\u300C${text}\u300D`);
+    if (text.length > L2.maxItemChars) throw new Error(`acceptance \u7B2C ${out.length + 1} \u6761\u8D85\u8FC7 ${L2.maxItemChars} \u4E2A\u5B57\u7B26`);
+    if (!out.includes(text)) out.push(text);
+  }
+  if (out.length > L2.maxItems) throw new Error(`acceptance \u6700\u591A ${L2.maxItems} \u6761\uFF0C\u6536\u5230 ${out.length} \u6761`);
+  return out;
+}
+function cardAcceptance(todo) {
+  const list = todo?.evidence?.acceptance;
+  return Array.isArray(list) ? list.filter((s) => typeof s === "string" && s) : [];
+}
+function judgeAcceptanceResults(acceptance, results, { number = 0, now = Date.now(), by = "chief" } = {}) {
+  const L2 = ACCEPTANCE_LIMITS;
+  const total = acceptance.length;
+  const head = `#${number} \u6709 ${total} \u6761\u9A8C\u6536\u6E05\u5355`;
+  const list = acceptance.map((t2, i) => `${i + 1}. ${t2}`).join("\uFF1B");
+  const incomplete = (why) => ({
+    ok: false,
+    code: "INCOMPLETE",
+    message: `${head}\uFF0C${why}\u3002\u8BF7\u9010\u6761\u6838\u5BF9\u540E\u5E26\u4E0A acceptance_results\uFF08\u6BCF\u6761\uFF1Aitem=\u5E8F\u53F7\u3001result=pass/fail\u3001evidence=\u4F9D\u636E\uFF09\u518D\u8C03\u7528\u3002\u6E05\u5355\uFF1A${list}\u3002\u672C\u6B21\u6CA1\u6709\u6267\u884C\u3002`
+  });
+  if (!Array.isArray(results) || results.length === 0) return incomplete("\u4F46\u6CA1\u6709\u63D0\u4EA4\u9010\u6761\u6838\u5BF9\u7ED3\u679C acceptance_results");
+  const seen = /* @__PURE__ */ new Map();
+  const bad = [];
+  for (const r2 of results) {
+    const item = Number(r2?.item);
+    if (!Number.isInteger(item) || item < 1 || item > total) {
+      bad.push(`\u5E8F\u53F7 ${r2?.item} \u4E0D\u5728 1\u2013${total} \u5185`);
+      continue;
+    }
+    if (seen.has(item)) {
+      bad.push(`\u7B2C ${item} \u6761\u91CD\u590D\u63D0\u4EA4`);
+      continue;
+    }
+    if (r2?.result !== "pass" && r2?.result !== "fail") {
+      bad.push(`\u7B2C ${item} \u6761\u7684 result \u5FC5\u987B\u662F pass \u6216 fail`);
+      continue;
+    }
+    const evidence = String(r2?.evidence ?? "").trim();
+    if (!evidence) {
+      bad.push(`\u7B2C ${item} \u6761\u7F3A\u5C11\u4F9D\u636E evidence`);
+      continue;
+    }
+    seen.set(item, { item, text: acceptance[item - 1], result: r2.result, evidence: evidence.slice(0, L2.maxEvidenceChars) });
+  }
+  if (bad.length) return incomplete(`\u6838\u5BF9\u7ED3\u679C\u6709\u8BEF\uFF1A${bad.join("\uFF1B")}`);
+  const missing = [];
+  for (let i = 1; i <= total; i++) if (!seen.has(i)) missing.push(i);
+  if (missing.length) return incomplete(`\u7F3A\u7B2C ${missing.join("\u3001")} \u6761\u7684\u6838\u5BF9\u7ED3\u679C`);
+  const items = [...seen.values()].sort((a, b2) => a.item - b2.item);
+  const passed = items.filter((i) => i.result === "pass").length;
+  const record = { at: now, by, total, passed, items };
+  if (passed === total) return { ok: true, record };
+  const failed = items.filter((i) => i.result === "fail").map((i) => `\u7B2C ${i.item} \u6761\u300C${i.text}\u300D\u2014\u2014${i.evidence}`);
+  return {
+    ok: false,
+    code: "FAILED",
+    record,
+    message: `#${number} \u9A8C\u6536\u6838\u5BF9 ${passed}/${total} \u901A\u8FC7\uFF0C\u672A\u901A\u8FC7\uFF1A${failed.join("\uFF1B")}\u3002\u6838\u5BF9\u7ED3\u679C\u5DF2\u8BB0\u5728\u5361\u4E0A\uFF1B\u8BF7\u7528 message_todo \u8FD4\u5DE5\uFF0C\u65B0\u6210\u679C\u5230\u8FBE\u540E\u91CD\u65B0\u9010\u6761\u6838\u5BF9\u3002\u672C\u6B21\u6CA1\u6709\u6267\u884C\u3002`
+  };
+}
+function acceptanceTimelineLine(record) {
+  const L2 = ACCEPTANCE_LIMITS;
+  const head = `\u9A8C\u6536\u6838\u5BF9 ${record.passed}/${record.total} \u901A\u8FC7`;
+  const failed = record.items.filter((i) => i.result === "fail");
+  if (!failed.length) return head;
+  return `${head}\uFF1A${failed.map((i) => `\u7B2C ${i.item} \u6761\u672A\u901A\u8FC7\u2014\u2014${i.evidence.slice(0, L2.timelineEvidenceChars)}`).join("\uFF1B")}`;
+}
+
 // src/shared/chief-guard.mjs
 function baseToolName(name) {
   const raw = String(name || "").trim();
@@ -19582,7 +19668,7 @@ function chiefRoleSection(chiefAgent, charter) {
 var CHIEF_LOOP_SECTION = [
   "## LOOP\uFF08\u7406\u89E3 \u2192 \u62C6\u89E3 \u2192 \u6D3E\u53D1 \u2192 \u89C2\u5BDF \u2192 \u6536\u53E3\uFF09",
   "\u3010\u7406\u89E3\u3011",
-  "- \u505A\uFF1A\u6D3E\u5DE5\u524D\u5148\u5199\u4E00\u53E5\u300C\u505A\u5B8C\u662F\u4EC0\u4E48\u6837\u300D\uFF08\u4E00\u6761\u53EF\u89C2\u5BDF\u7684\u5B8C\u6210\u5F62\u6001\uFF09\uFF1B\u9A8C\u6536\u5224\u636E\u7684\u5177\u4F53\u6761\u76EE\u5F52 worker / \u5BA1\u67E5\u8005\uFF0C\u4F60\u53EA\u5199\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u7528\u6237\u81EA\u5DF1\u7ED9\u4E86\u5224\u636E\u624D\u7167\u5F55\uFF09\u3002",
+  "- \u505A\uFF1A\u6D3E\u5DE5\u524D\u5148\u5199\u4E00\u53E5\u300C\u505A\u5B8C\u662F\u4EC0\u4E48\u6837\u300D\uFF08\u4E00\u6761\u53EF\u89C2\u5BDF\u7684\u5B8C\u6210\u5F62\u6001\uFF09\uFF0C\u5EFA\u5361\u65F6\u62C6\u6210 create_todo \u7684 acceptance\uFF081\u20138 \u6761\u53EF\u6838\u9A8C\u68C0\u67E5\u9879\uFF0C\u7528\u6237\u7ED9\u4E86\u5224\u636E\u5C31\u9010\u5B57\u7167\u5F55\uFF09\uFF1B\u9A8C\u6536\u65F6\u9010\u6761\u6838\u5BF9\uFF0Ccomplete_todo / merge_build \u5E26 acceptance_results\uFF0C\u6709\u4E00\u6761\u4E0D\u8FC7\u5C31 message_todo \u8FD4\u5DE5\u3002",
   "- \u5224\u636E\uFF1A\u4E8B\u5B9E\u5206\u4E09\u7EA7\u2014\u2014\u7528\u6237\u539F\u8BDD\uFF08\u5F15\u8FF0\uFF09/ \u5DF2\u6838\u5B9E\uFF08\u5E26\u51FA\u5904\uFF1A\u6587\u4EF6:\u884C\u3001\u547D\u4EE4\u4E0E\u5176\u8F93\u51FA\uFF09/ \u63A8\u6D4B\uFF08\u5FC5\u987B\u6807\u6CE8\uFF09\u3002\u80FD\u53EA\u8BFB\u6838\u5B9E\u7684\u81EA\u5DF1\u6838\u3002",
   "- \u7981\uFF1A\u63A8\u6D4B\u5199\u6210\u4E8B\u5B9E\uFF1B\u7528\u5047\u8BBE\u586B\u7A7A\u3002\u6838\u4E0D\u4E86\u53C8\u5F71\u54CD\u505A\u6CD5 \u2192 ask_user \u6216 brief \u7684 waiting \u5B57\u6BB5\u95EE\u4E00\u53E5\u3002",
   "\u3010\u62C6\u89E3\u3011",
@@ -19796,11 +19882,32 @@ function buildChiefCarryPack({ charter = "", brief = null, memories = [], memory
   } else lines.push("\uFF08\u65E0\uFF09");
   return lines.join("\n");
 }
+function acceptanceListOf(todo) {
+  const list = todo?.evidence?.acceptance;
+  return Array.isArray(list) ? list.filter((t2) => typeof t2 === "string" && t2) : [];
+}
+function formatAcceptanceList(list) {
+  return list.map((t2, i) => `${i + 1}. ${t2}`).join("\n");
+}
+function acceptanceCheckInstruction(todo, tool) {
+  const list = acceptanceListOf(todo);
+  if (!list.length && todo?.evidence?.acceptanceMissing === true) {
+    return `This card was created WITHOUT an acceptance checklist (acceptanceMissing): ${tool} is refused (ACCEPTANCE_MISSING) until it has one. First add 1-8 checkable items with update_todo(todo_id="${todo.id}", acceptance=[...]) (keep the user's own criteria word for word), then check the result against every item and call ${tool} with acceptance_results.`;
+  }
+  if (!list.length) return "";
+  return `Acceptance checklist of this card:
+${formatAcceptanceList(list)}
+Check the result against EVERY item before ${tool}: pass acceptance_results=[{item: <number>, result: "pass"|"fail", evidence: <what you checked: file:line, command and output, report passage>}] covering all ${list.length} items. Without it, or with any item missing, the call is refused (ACCEPTANCE_INCOMPLETE); any "fail" is recorded on the card and refused (ACCEPTANCE_FAILED): then send the failed items as rework with message_todo(todo_id="${todo.id}", message=...).`;
+}
 function buildWorkerPrompt({ todo, project, withPlan, memories = [], repoGuidelines = "", linkedDeps = [] }) {
   const textTask = !withPlan && (todo.kind === "question" || todo.kind === "content");
   const deployTask = !withPlan && todo.kind === "deploy";
   const header = withPlan ? `Prepare an implementation plan ONLY (do not modify repository files yet) for Todo #${todo.number}: "${todo.title}".` : textTask ? `Complete ${todo.kind === "content" ? "the writing task" : "the research / investigation task"} Todo #${todo.number}: "${todo.title}".` : `Implement Todo #${todo.number}: "${todo.title}".`;
   const memBlock = formatMemoryBlock(memories, 1800);
+  const acceptance = acceptanceListOf(todo);
+  const acceptanceBlock = acceptance.length ? `
+Acceptance Checklist (the Chief checks your result against every item; in your final report give, per item number, the evidence that it holds: file:line, command and output, or the passage of the report):
+${formatAcceptanceList(acceptance)}` : "";
   return [
     header,
     "",
@@ -19812,6 +19919,7 @@ function buildWorkerPrompt({ todo, project, withPlan, memories = [], repoGuideli
     "",
     "Task Specification:",
     todo.spec || todo.title,
+    acceptanceBlock,
     todo.plan ? `
 Approved Plan:
 ${todo.plan}` : "",
@@ -19980,14 +20088,16 @@ function buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest }
     `The worker of #${todo.number} asked a question and it waits for YOU (the user sees no answer box): "${String(todo.question.title || "").slice(0, 2e3)}"${todo.question.why ? ` \u2014 ${String(todo.question.why).slice(0, 2e3)}` : ""}`,
     (todo.question.options || []).length ? `Options: ${todo.question.options.map((o2, i) => `${String.fromCharCode(65 + i)}. ${o2.label}${o2.recommended ? " (recommended)" : ""}`).join(" / ")}` : "",
     `Answer it with message_todo(todo_id="${todo.id}", message=<decision>); the worker continues from it. Escalate with ask_user(todo_id="${todo.id}", title=<why the user must decide>, options=<the same options>) only for a real business fork, the user's personal preference, the deployment redline, or a choice outside what the user authorized (rule 12). Unanswered after 15 minutes it goes to the user by itself.`
-  ].filter(Boolean).join("\n") : todo.gateKind === "deliverable" ? autoAuthorized ? `Autopilot is ON: this ${todo.kind === "deploy" ? "deployment card reported its deployment (no repository change)" : "research / content card delivered its report"} (above). Check it against the spec; if it answers the task call complete_todo(todo_id="${todo.id}") and report the conclusions to the user, otherwise send what is missing with message_todo(todo_id="${todo.id}", message=...). Do NOT call run_review or merge_build: there is no code change.` : `This research / content card delivered its report (above) and waits for the user's acceptance. Summarize the conclusions for the user; do not call merge_build.` : autoAuthorized && todo.gateKind === "changes" ? [
+  ].filter(Boolean).join("\n") : todo.gateKind === "deliverable" ? autoAuthorized ? `Autopilot is ON: this ${todo.kind === "deploy" ? "deployment card reported its deployment (no repository change)" : "research / content card delivered its report"} (above). Check it against the spec; if it answers the task call complete_todo(todo_id="${todo.id}") and report the conclusions to the user, otherwise send what is missing with message_todo(todo_id="${todo.id}", message=...). Do NOT call run_review or merge_build: there is no code change.${acceptanceCheckInstruction(todo, "complete_todo") ? `
+${acceptanceCheckInstruction(todo, "complete_todo")}` : ""}` : `This research / content card delivered its report (above) and waits for the user's acceptance. Summarize the conclusions for the user; do not call merge_build.` : autoAuthorized && todo.gateKind === "changes" ? [
     "Autopilot is ON for this topic: the independent review REQUESTED CHANGES.",
     `The review findings are quoted above (open get_todo_conversation(todo_id="${todo.id}") only if they are cut off), then send concrete rework instructions to the builder with message_todo(todo_id="${todo.id}", message=...).`,
     "Do NOT call merge_build for this todo until a new build passes a fresh run_review with VERDICT: APPROVED."
   ].join(" ") : autoAuthorized ? [
     "Autopilot is ON for this topic: this gate is yours to advance without waiting on the user.",
     `The worker's final report is quoted above; check it and the change list with get_todo_diff(todo_id="${todo.id}") (get_todo_conversation only if the report is missing or cut off).`,
-    todo.phase === "confirm" ? `If the plan matches the user's goal, call confirm_plan(todo_id="${todo.id}") to start implementation.` : project.autopilot.autoMergeAfterReview ? `If independent review is not yet approved, call run_review(todo_id="${todo.id}"). If review is already APPROVED and test gate passed, call merge_build(todo_id="${todo.id}") and proceed with any follow-up steps.` : `Run independent review via run_review(todo_id="${todo.id}") if not yet done. Note: auto-merge is OFF for ${project.name}, so after review passes, summarize the verified result clearly for the user to approve merge.`
+    todo.phase === "confirm" ? `If the plan matches the user's goal, call confirm_plan(todo_id="${todo.id}") to start implementation.` : project.autopilot.autoMergeAfterReview ? `If independent review is not yet approved, call run_review(todo_id="${todo.id}"). If review is already APPROVED and test gate passed, call merge_build(todo_id="${todo.id}") and proceed with any follow-up steps.${acceptanceCheckInstruction(todo, "merge_build") ? `
+${acceptanceCheckInstruction(todo, "merge_build")}` : ""}` : `Run independent review via run_review(todo_id="${todo.id}") if not yet done. Note: auto-merge is OFF for ${project.name}, so after review passes, summarize the verified result clearly for the user to approve merge.`
   ].join(" ") : `This item is parked for human attention (${todo.gateKind}) or settled (${todo.phase}). Update the topic brief via update_topic_brief if relevant and summarize concisely for the user.`;
   const failStreak = consecutiveFailedRounds(todo);
   const streakGuidance = todo.phase === "failed" && failStreak >= 2 ? `This card has now failed ${failStreak} rounds in a row (last error above). Do NOT call run_build again unchanged: first read the build conversation (get_todo_conversation), then change what caused it (a valid model in configure_agent, a smaller or clearer spec, another agent), or ask the user.` : "";
@@ -24760,6 +24870,7 @@ ${w2.text}`).join("\n\n")}`;
     for (const key of ["agentId", "reviewerId", "topicId"]) assertMaxLength(key, String(input[key] || ""), MAX_AGENT_REF_CHARS);
     const VALID_KINDS = ["feature", "bug", "question", "deploy", "content"];
     const kind = VALID_KINDS.includes(input.kind) ? input.kind : inferTodoKind(input.title);
+    const acceptance = normalizeAcceptance(input.acceptance);
     const turnLink = linkTurnMessage ? turnMessageOf(run, "create_todo") : null;
     const store = (pending) => db.transaction(() => {
       const resolved2 = pending.pick ? pickTodoTopic(userId, profile, project, input, pending.pick) : pending;
@@ -24768,13 +24879,21 @@ ${w2.text}`).join("\n\n")}`;
         if (!db.claimWakeKey(topicAdoptKey(topicId2), "", topicId2)) return null;
         db.updateTopic(userId, profile, topicId2, { projectId: project.id });
       }
+      const { acceptance: _rawAcceptance, ...cardInput } = input;
       const todo2 = db.createTodo(userId, profile, {
-        ...input,
+        ...cardInput,
         kind,
         projectId: project.id,
         topicId: topicId2,
         actor: input.actor || "user"
       });
+      if (acceptance.length) {
+        db.updateTodo(userId, profile, todo2.id, { evidence: { acceptance } });
+        db.appendTimeline(userId, profile, todo2.id, `\u9A8C\u6536\u6E05\u5355 ${acceptance.length} \u6761`, input.actor || "user");
+      } else if (input.actor === "chief" && db.getTopic(userId, profile, topicId2)?.autopilot) {
+        db.updateTodo(userId, profile, todo2.id, { evidence: { acceptanceMissing: true } });
+        db.appendTimeline(userId, profile, todo2.id, "\u5EFA\u5361\u65F6\u6CA1\u6709\u9A8C\u6536\u6E05\u5355\uFF1AAUTO \u4E0B\u603B\u7BA1\u9A8C\u6536\u5C06\u65E0\u9010\u6761\u5224\u636E\uFF0C\u53EF\u7528 update_todo \u8865 acceptance", "system");
+      }
       db.watchTodo(userId, profile, topicId2, todo2.id, "Created todo");
       if (turnLink && turnLink.topicId === topicId2) db.linkTopicMessageToTodo(userId, profile, turnLink.topicId, turnLink.messageId, todo2.id);
       for (const note of notes) db.appendTimeline(userId, profile, todo2.id, note, "system");
@@ -25191,7 +25310,9 @@ ${w2.text}`).join("\n\n")}`;
         testRc: -1,
         testSummary: "",
         testFailures: [],
-        testFailureCount: 0
+        testFailureCount: 0,
+        // #192: a new round's result is checked again; the checklist itself (evidence.acceptance) stays.
+        acceptanceResults: null
       }
     });
     if (!roundBase) db.appendTimeline(userId, profile, todo.id, "\u672C\u8F6E\u65E0\u6CD5\u786E\u5B9A\u57FA\u7EBF\uFF0C\u8DF3\u8FC7\u4EA7\u51FA\u6821\u9A8C", "orchestrator");
@@ -27271,7 +27392,7 @@ Fix the issues in the worktree and re-run tests.`,
       log?.warn?.(`\u5408\u5E76\u5DF2\u5E9F\u5F03\uFF1A\u63D2\u4EF6\u5B9E\u4F8B\u5DF2\u5378\u8F7D\uFF08dispose\uFF09\uFF0C#${token.number} \u7684\u5728\u9014\u5408\u5E76\u4E0D\u518D\u5199\u5361\u7247`, { todoId: token.todoId });
     }
   }
-  async function mergeBuild(run, { todoId, commitMessage, caller = "user", asyncMode = false }) {
+  async function mergeBuild(run, { todoId, commitMessage, caller = "user", asyncMode = false, acceptanceResults }) {
     const { userId, profile } = run.identity;
     let todo = db.getTodo(userId, profile, todoId);
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
@@ -27292,6 +27413,12 @@ Fix the issues in the worktree and re-run tests.`,
       todo = db.getTodo(userId, profile, todoId);
       if (!todo) throw new Error(`Todo not found: ${todoId}`);
       assertMergeAllowed(userId, profile, todo, project, caller);
+      const checked = acceptanceGate(run, todo, acceptanceResults, caller);
+      if (checked) {
+        db.updateTodo(userId, profile, todo.id, { evidence: { acceptanceResults: checked } });
+        db.appendTimeline(userId, profile, todo.id, acceptanceTimelineLine(checked), "chief");
+        todo = db.getTodo(userId, profile, todoId);
+      }
       mergingPhase = canTransition(todo.phase, "START_MERGE") ? transitionTodoPhase(todo.phase, "START_MERGE") : "merging";
       transitionTodoPhase(mergingPhase, "MERGE_COMPLETED");
       mergingTodos.add(todoId);
@@ -27670,7 +27797,48 @@ Fix the issues in the worktree and re-run tests.`,
     }
     return "";
   }
-  async function completeTodo(run, { todoId, caller = "user" }) {
+  function acceptanceGate(run, todo, results, caller) {
+    const { userId, profile } = run.identity;
+    if (caller !== "chief") return null;
+    const acceptance = cardAcceptance(todo);
+    if (!acceptance.length && todo.evidence?.acceptanceMissing !== true) return null;
+    const topic = todo.topicId ? db.getTopic(userId, profile, todo.topicId) : null;
+    if (!topic?.autopilot) return null;
+    if (!acceptance.length) {
+      log?.info?.("acceptance check refused", { todoId: todo.id, code: "MISSING" });
+      throw Object.assign(new Error(`#${todo.number} \u5EFA\u5361\u65F6\u6CA1\u6709\u9A8C\u6536\u6E05\u5355\uFF0CAUTO \u4E0B\u4E0D\u80FD\u76F4\u63A5\u5B8C\u6210\u6216\u5408\u5E76\u3002\u8BF7\u5148 update_todo(todo_id="${todo.id}", acceptance=[\u2026]) \u8865 1\u20138 \u6761\u53EF\u6838\u9A8C\u7684\u68C0\u67E5\u9879\uFF0C\u518D\u5E26 acceptance_results \u9010\u6761\u6838\u5BF9\u540E\u8C03\u7528\u3002\u672C\u6B21\u6CA1\u6709\u6267\u884C\u3002`), { acceptanceRefused: true, code: "ACCEPTANCE_MISSING" });
+    }
+    const verdict = judgeAcceptanceResults(acceptance, results, { number: todo.number });
+    if (verdict.ok) return verdict.record;
+    if (verdict.code === "FAILED") {
+      db.updateTodo(userId, profile, todo.id, { evidence: { acceptanceResults: verdict.record } });
+      db.appendTimeline(userId, profile, todo.id, acceptanceTimelineLine(verdict.record), "chief");
+      emitUpdated(run, `todo.acceptance:${todo.id}`);
+    }
+    log?.info?.("acceptance check refused", { todoId: todo.id, code: verdict.code });
+    throw Object.assign(new Error(verdict.message), { acceptanceRefused: true, code: `ACCEPTANCE_${verdict.code}` });
+  }
+  function setTodoAcceptance(run, { todoId, acceptance, actor = "chief", patch = {} }) {
+    const { userId, profile } = run.identity;
+    const todo = db.getTodo(userId, profile, todoId);
+    if (!todo) throw new Error(`Todo not found: ${todoId}`);
+    const list = normalizeAcceptance(acceptance);
+    if (!list.length) throw new Error("acceptance \u81F3\u5C11 1 \u6761\uFF1A\u9A8C\u6536\u6E05\u5355\u53EA\u80FD\u8865\u5145\u6216\u4FEE\u6539\uFF0C\u4E0D\u80FD\u6E05\u7A7A");
+    if (todo.phase === "merging" || mergingTodos.has(todo.id)) throw new Error("\u4EFB\u52A1\u6B63\u5728\u5408\u5E76\uFF0C\u5B8C\u6210\u540E\u518D\u64CD\u4F5C");
+    if (["done", "closed"].includes(todo.phase)) throw new Error(`#${todo.number} \u5F53\u524D\u9636\u6BB5\u4E3A\u300C${todo.phase}\u300D\uFF0C\u4E0D\u80FD\u518D\u4FEE\u6539\u9A8C\u6536\u6E05\u5355`);
+    const writeLock = lockTodoForWrite(run, todo, "\u4FEE\u6539\u9A8C\u6536\u6E05\u5355", "\u4FEE\u6539\u9A8C\u6536\u6E05\u5355\u6CA1\u6709\u6267\u884C");
+    try {
+      db.transaction(() => {
+        db.updateTodo(userId, profile, todo.id, { ...patch, evidence: { acceptance: list, acceptanceMissing: false, acceptanceResults: null } });
+        db.appendTimeline(userId, profile, todo.id, `\u9A8C\u6536\u6E05\u5355\u5DF2\u66F4\u65B0\uFF08${list.length} \u6761\uFF09`, actor);
+      });
+      emitUpdated(run, `todo.acceptance:${todo.id}`);
+      return db.getTodo(userId, profile, todo.id);
+    } finally {
+      dropTodoWriteLock(todo.id, writeLock);
+    }
+  }
+  async function completeTodo(run, { todoId, caller = "user", acceptanceResults }) {
     const { userId, profile } = run.identity;
     const todo = db.getTodo(userId, profile, todoId);
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
@@ -27687,7 +27855,9 @@ Fix the issues in the worktree and re-run tests.`,
       }
       if (!stillOwnsWrite(todo.id, writeLock)) return discardStaleWrite(run, userId, profile, todo.id, "\u6807\u8BB0\u5B8C\u6210");
       const nextPhase = transitionTodoPhase(todo.phase, "COMPLETE");
-      db.updateTodo(userId, profile, todo.id, { phase: nextPhase, gateOwner: "none", gateKind: "none" });
+      const checked = acceptanceGate(run, db.getTodo(userId, profile, todo.id) || todo, acceptanceResults, caller);
+      if (checked) db.appendTimeline(userId, profile, todo.id, acceptanceTimelineLine(checked), "chief");
+      db.updateTodo(userId, profile, todo.id, { phase: nextPhase, gateOwner: "none", gateKind: "none", ...checked ? { evidence: { acceptanceResults: checked } } : {} });
       db.appendTimeline(userId, profile, todo.id, byChief ? "\u603B\u7BA1\u6807\u8BB0\u5B8C\u6210" : "\u6807\u8BB0\u5B8C\u6210", byChief ? "chief" : "user");
       db.clearWatchesForTodo(userId, profile, todo.id);
       await releaseCleanWorktree(run, userId, profile, todo.id, writeLock);
@@ -29456,6 +29626,7 @@ Fix the issues in the worktree and re-run tests.`,
     TODO_QUEUE_DROP_PHASES,
     cancelBuild,
     completeTodo,
+    setTodoAcceptance,
     closeTodo,
     reopenTodo,
     refreshTodoDiff,
@@ -29557,6 +29728,8 @@ function todoDetailToolResult(db, identity, todo) {
   const q3 = todo.question?.active ? todo.question : null;
   const question = q3 ? { title: String(q3.title || ""), why: String(q3.why || ""), options: (Array.isArray(q3.options) ? q3.options : []).map((o2) => ({ label: String(o2?.label ?? ""), recommended: Boolean(o2?.recommended) })) } : null;
   const lastError = String(todo.lastError || "");
+  const acceptance = Array.isArray(todo.evidence?.acceptance) ? todo.evidence.acceptance.map(String) : [];
+  const acceptanceResults = todo.evidence?.acceptanceResults && Array.isArray(todo.evidence.acceptanceResults.items) ? todo.evidence.acceptanceResults : null;
   const data = {
     id: todo.id,
     number: todo.number,
@@ -29584,7 +29757,11 @@ function todoDetailToolResult(db, identity, todo) {
     topicMessagesTotal: found.total,
     topicMessagesTruncated,
     ...question ? { question } : {},
-    ...lastError ? { lastError } : {}
+    ...lastError ? { lastError } : {},
+    // #192: present only on a card that has them.
+    ...acceptance.length ? { acceptance } : {},
+    ...todo.evidence?.acceptanceMissing ? { acceptanceMissing: true } : {},
+    ...acceptanceResults ? { acceptanceResults } : {}
   };
   const count = (total, shown, truncated) => truncated ? `\u5171 ${total} \u6761\uFF0C\u663E\u793A\u6700\u8FD1 ${shown} \u6761` : `${total} \u6761`;
   const managerLine = managingTopic ? `\u7BA1\u7406\u8BDD\u9898\uFF1A\u8BDD\u9898\u300C${managingTopic.title}\u300D\uFF08${managingTopic.id}${managingTopic.archived ? "\uFF0C\u5DF2\u5F52\u6863" : ""}\uFF09` : todo.topicId ? `\u7BA1\u7406\u8BDD\u9898\uFF1A\u65E0\uFF08\u539F\u8BDD\u9898 ${todo.topicId} \u5DF2\u4E0D\u5B58\u5728\uFF09` : "\u7BA1\u7406\u8BDD\u9898\uFF1A\u65E0";
@@ -29593,6 +29770,9 @@ function todoDetailToolResult(db, identity, todo) {
     managerLine,
     ...question ? [`\u5728\u7B49\u7528\u6237\u7B54\u590D\uFF1A${detailLine(question.title, DETAIL_LINE_CHARS.error)}${question.options.length ? `\uFF08\u9009\u9879\uFF1A${question.options.map((o2) => detailLine(o2.label, 80)).join(" / ")}\uFF09` : ""}`] : [],
     ...lastError ? [`\u6700\u8FD1\u9519\u8BEF\uFF1A${detailLine(lastError, DETAIL_LINE_CHARS.error)}`] : [],
+    ...acceptance.length ? [`\u9A8C\u6536\u6E05\u5355\uFF08${acceptance.length} \u6761\uFF09\uFF1A`, ...acceptance.map((t2, i) => `  ${i + 1}. ${t2}`)] : [],
+    ...todo.evidence?.acceptanceMissing && !acceptance.length ? ["\u9A8C\u6536\u6E05\u5355\uFF1A\u7F3A\uFF08\u5EFA\u5361\u65F6\u672A\u63D0\u4F9B\uFF0C\u53EF\u7528 update_todo \u8865 acceptance\uFF09"] : [],
+    ...acceptanceResults ? [`\u9A8C\u6536\u6838\u5BF9\uFF08${detailStamp(acceptanceResults.at)}\uFF09\uFF1A${acceptanceResults.passed}/${acceptanceResults.total} \u901A\u8FC7`, ...acceptanceResults.items.map((r2) => `  ${r2.item}. [${r2.result}] ${detailLine(r2.evidence, DETAIL_LINE_CHARS.timeline)}`)] : [],
     spec ? `Spec:
 ${spec}` : "Spec: \uFF08\u7A7A\uFF09",
     ...specTruncated ? [`\uFF08\u4EFB\u52A1\u4E66\u5171 ${rawSpec.length} \u5B57\uFF0C\u5DF2\u622A\u65AD\uFF0C\u53EA\u663E\u793A\u524D ${L2.specChars} \u5B57\uFF09`] : [],
@@ -29757,12 +29937,16 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
         spec: { type: "string", maxLength: 2e4, description: "Detailed specification with verified facts and constraints (at most 20,000 characters)." },
         kind: { type: "string", enum: ["feature", "bug", "question", "deploy", "content"], description: "Task type. Use 'question' for research / investigation / evaluation / decision memos that deliver a written report and need no code change (the worker's final reply is the deliverable; a round without commits is NOT a failure for it). 'content' = written content. When omitted, a research-style title becomes 'question', otherwise 'feature'." },
         with_plan: { type: "boolean", description: "If true, worker prepares a plan for confirmation before editing files." },
-        agent_id: { type: "string", maxLength: 120, description: "Optional builder agent ID." }
+        agent_id: { type: "string", maxLength: 120, description: "Optional builder agent ID." },
+        acceptance: { type: "array", maxItems: 8, items: { type: "string", minLength: 4, maxLength: 300 }, description: "#192: optional acceptance checklist, 1-8 items, each one checkable sentence (4-300 characters; whitespace is collapsed, duplicates dropped). Stored on the card as evidence.acceptance and shown to the builder. In an AUTO topic complete_todo / merge_build by the Chief then need acceptance_results covering every item. Leave it out only when no checkable item can be stated: an AUTO-topic card created without it is marked acceptanceMissing (the call is not refused)." }
       },
       required: ["project_id", "title"],
       additionalProperties: false
     },
     async execute(input, run) {
+      if (input.acceptance !== void 0 && !normalizeAcceptance(input.acceptance).length) {
+        return { ok: false, content: "acceptance \u81F3\u5C11 1 \u6761\u53EF\u6838\u9A8C\u7684\u68C0\u67E5\u9879\uFF1B\u6CA1\u6709\u53EF\u6838\u9A8C\u9879\u65F6\u4E0D\u8981\u4F20 acceptance \u5B57\u6BB5", error: "ACCEPTANCE_INVALID" };
+      }
       const { todo, topicResolvedBy, topicCandidates = 0, topicRedirectedFrom = null, topicBoundProject = null } = await orchestrator.createTodo(run, {
         projectId: input.project_id,
         topicId: input.topic_id || "",
@@ -29771,6 +29955,7 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
         kind: input.kind || "",
         withPlan: Boolean(input.with_plan),
         agentId: input.agent_id || "",
+        ...input.acceptance !== void 0 ? { acceptance: input.acceptance } : {},
         startImmediately: false,
         actor: "chief"
       }, { bindCallerTopic: true, linkTurnMessage: true });
@@ -29782,10 +29967,13 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
 \u672A\u80FD\u8BC6\u522B\u8C03\u7528\u65B9\u8BDD\u9898\uFF0C\u5361\u7247\u6302\u5728\u6CA1\u6709\u603B\u7BA1\u4F1A\u8BDD\u7684\u8BDD\u9898 ${todo.topicId}\uFF0C\u8FDB\u5C55\u4E0D\u4F1A\u5524\u9192\u603B\u7BA1\u3002\u8BF7\u663E\u5F0F\u4F20 topic_id \u91CD\u65B0\u6307\u5B9A\u3002` : "";
       const ambiguousHint = topicResolvedBy === "active-run" && topicCandidates > 1 ? `
 \u5F53\u524D\u6709 ${topicCandidates} \u4E2A\u603B\u7BA1\u4F1A\u8BDD\u5728\u8FD0\u884C\uFF0C\u65E0\u6CD5\u786E\u5B9A\u5EFA\u5361\u5F52\u5C5E\uFF0C\u8BF7\u663E\u5F0F\u4F20 topic_id\u3002\u5361\u7247\u6682\u6302\u5728\u8BDD\u9898 ${todo.topicId}\uFF08\u53D6\u6700\u8FD1\u5F00\u59CB\u7684\u603B\u7BA1\u8FD0\u884C\uFF09\uFF0C\u53EF\u80FD\u4E0D\u662F\u4F60\u7684\u8BDD\u9898\u3002` : "";
+      const acceptanceCount = Array.isArray(todo.evidence?.acceptance) ? todo.evidence.acceptance.length : 0;
+      const acceptanceHint = todo.evidence?.acceptanceMissing ? `
+\u672C\u5361\u6CA1\u6709\u9A8C\u6536\u6E05\u5355\uFF08acceptance\uFF09\uFF1AAUTO \u4E0B\u9A8C\u6536\u5C06\u6CA1\u6709\u9010\u6761\u5224\u636E\u3002\u8BF7\u7528 update_todo(todo_id="${todo.id}", acceptance=[...]) \u8865 1\u20138 \u6761\u53EF\u6838\u9A8C\u7684\u68C0\u67E5\u9879\u3002` : "";
       return {
         ok: true,
-        content: `Created #${todo.number} (${todo.id}): ${todo.title}${boundHint}${redirectHint}${unattendedHint}${ambiguousHint}`,
-        data: { id: todo.id, number: todo.number, phase: todo.phase, topicId: todo.topicId, topicResolvedBy, ...topicRedirectedFrom ? { topicRedirectedFrom: topicRedirectedFrom.topicId } : {}, ...topicBoundProject ? { topicBoundProjectId: topicBoundProject.id } : {} }
+        content: `Created #${todo.number} (${todo.id}): ${todo.title}${acceptanceCount ? `\uFF08\u9A8C\u6536\u6E05\u5355 ${acceptanceCount} \u6761\uFF09` : ""}${boundHint}${redirectHint}${unattendedHint}${ambiguousHint}${acceptanceHint}`,
+        data: { id: todo.id, number: todo.number, phase: todo.phase, topicId: todo.topicId, topicResolvedBy, acceptanceCount, ...todo.evidence?.acceptanceMissing ? { acceptanceMissing: true } : {}, ...topicRedirectedFrom ? { topicRedirectedFrom: topicRedirectedFrom.topicId } : {}, ...topicBoundProject ? { topicBoundProjectId: topicBoundProject.id } : {} }
       };
     }
   });
@@ -29799,17 +29987,28 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
         todo_id: { type: "string", description: "Todo ID." },
         title: { type: "string", maxLength: 200, description: "Updated title (at most 200 characters)." },
         spec: { type: "string", maxLength: 2e4, description: "Updated specification (at most 20,000 characters)." },
-        kind: { type: "string", enum: ["feature", "bug", "question", "deploy", "content"], description: "Updated task type ('question' = research / no code change, see create_todo)." }
+        kind: { type: "string", enum: ["feature", "bug", "question", "deploy", "content"], description: "Updated task type ('question' = research / no code change, see create_todo)." },
+        acceptance: { type: "array", maxItems: 8, items: { type: "string", minLength: 4, maxLength: 300 }, description: "#192: replace the acceptance checklist (1-8 checkable items, see create_todo). It can be added or changed, not removed. Clears acceptanceMissing and voids the previous check (acceptanceResults). Refused for a card that is done, merging or closed. Keep the user's own criteria word for word; never make the list easier to pass." }
       },
       required: ["todo_id"],
       additionalProperties: false
     },
     async execute(input, run) {
-      const updated = db.updateTodo(run.identity.userId, run.identity.profile, input.todo_id, {
+      const fields = {
         ...input.title !== void 0 ? { title: input.title } : {},
         ...input.spec !== void 0 ? { spec: input.spec } : {},
         ...input.kind !== void 0 ? { kind: input.kind } : {}
-      });
+      };
+      let updated;
+      if (input.acceptance !== void 0) {
+        try {
+          updated = orchestrator.setTodoAcceptance(run, { todoId: input.todo_id, acceptance: input.acceptance, actor: "chief", patch: fields });
+        } catch (err) {
+          return { ok: false, content: err?.message || String(err), error: "ACCEPTANCE_INVALID" };
+        }
+      } else {
+        updated = db.updateTodo(run.identity.userId, run.identity.profile, input.todo_id, fields);
+      }
       return { ok: true, content: `Updated #${updated.number} (${updated.id})`, data: { id: updated.id, revision: updated.revision } };
     }
   });
@@ -30044,7 +30243,22 @@ ${d2.hunk}`)
       type: "object",
       properties: {
         todo_id: { type: "string", description: "Todo ID." },
-        commit_message: { type: "string", description: "Optional merge commit message." }
+        commit_message: { type: "string", description: "Optional merge commit message." },
+        acceptance_results: {
+          type: "array",
+          maxItems: 8,
+          description: "#192: your item-by-item check of the card's acceptance checklist (see get_todo_detail). Required, covering every item once, when the Chief calls this on a card that has a checklist in an AUTO topic: missing / incomplete \u2192 ok: false, error: ACCEPTANCE_INCOMPLETE, nothing written; every item covered but one failed \u2192 ok: false, error: ACCEPTANCE_FAILED, the results and one timeline line are written; all pass \u2192 the call goes on. A card marked acceptanceMissing that still has no checklist \u2192 ACCEPTANCE_MISSING, nothing written: add one with update_todo first. Ignored for cards created before #192 (no checklist, no mark).",
+          items: {
+            type: "object",
+            properties: {
+              item: { type: "integer", minimum: 1, maximum: 8, description: "1-based number of the checklist item." },
+              result: { type: "string", enum: ["pass", "fail"], description: "pass = verified true; fail = not met." },
+              evidence: { type: "string", maxLength: 1e3, description: "What it was checked against: file:line, command and its output, report passage (at most 1,000 characters)." }
+            },
+            required: ["item", "result", "evidence"],
+            additionalProperties: false
+          }
+        }
       },
       required: ["todo_id"],
       additionalProperties: false
@@ -30056,9 +30270,11 @@ ${d2.hunk}`)
           todoId: input.todo_id,
           commitMessage: input.commit_message || "",
           caller: "chief",
-          asyncMode: false
+          asyncMode: false,
+          ...input.acceptance_results !== void 0 ? { acceptanceResults: input.acceptance_results } : {}
         });
       } catch (err) {
+        if (err?.acceptanceRefused) return { ok: false, content: err.message, error: err.code };
         return { ok: false, content: err?.message || String(err), error: "MERGE_REFUSED" };
       }
       return mergeBuildToolResult(todo);
@@ -30142,16 +30358,34 @@ ${d2.hunk}`)
     readOnly: false,
     inputSchema: {
       type: "object",
-      properties: { todo_id: { type: "string", description: "Todo ID." } },
+      properties: {
+        todo_id: { type: "string", description: "Todo ID." },
+        acceptance_results: {
+          type: "array",
+          maxItems: 8,
+          description: "#192: your item-by-item check of the card's acceptance checklist (see get_todo_detail). Required, covering every item once, when the Chief calls this on a card that has a checklist in an AUTO topic: missing / incomplete \u2192 ok: false, error: ACCEPTANCE_INCOMPLETE, nothing written; every item covered but one failed \u2192 ok: false, error: ACCEPTANCE_FAILED, the results and one timeline line are written; all pass \u2192 the call goes on. A card marked acceptanceMissing that still has no checklist \u2192 ACCEPTANCE_MISSING, nothing written: add one with update_todo first. Ignored for cards created before #192 (no checklist, no mark).",
+          items: {
+            type: "object",
+            properties: {
+              item: { type: "integer", minimum: 1, maximum: 8, description: "1-based number of the checklist item." },
+              result: { type: "string", enum: ["pass", "fail"], description: "pass = verified true; fail = not met." },
+              evidence: { type: "string", maxLength: 1e3, description: "What it was checked against: file:line, command and its output, report passage (at most 1,000 characters)." }
+            },
+            required: ["item", "result", "evidence"],
+            additionalProperties: false
+          }
+        }
+      },
       required: ["todo_id"],
       additionalProperties: false
     },
     async execute(input, run) {
       let todo;
       try {
-        todo = await orchestrator.completeTodo(run, { todoId: input.todo_id, caller: "chief" });
+        todo = await orchestrator.completeTodo(run, { todoId: input.todo_id, caller: "chief", ...input.acceptance_results !== void 0 ? { acceptanceResults: input.acceptance_results } : {} });
       } catch (err) {
         if (err?.completeRefused) return { ok: false, content: err.message, error: "COMPLETE_REFUSED" };
+        if (err?.acceptanceRefused) return { ok: false, content: err.message, error: err.code };
         throw err;
       }
       if (!todo) return { ok: true, content: "\u5361\u7247\u5DF2\u4E0D\u5B58\u5728\uFF0C\u672C\u6B21\u6807\u8BB0\u5B8C\u6210\u5DF2\u4E22\u5F03", data: { id: input.todo_id, discarded: true } };

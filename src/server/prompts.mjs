@@ -52,7 +52,7 @@ function chiefRoleSection(chiefAgent, charter) {
 const CHIEF_LOOP_SECTION = [
   '## LOOP（理解 → 拆解 → 派发 → 观察 → 收口）',
   '【理解】',
-  '- 做：派工前先写一句「做完是什么样」（一条可观察的完成形态）；验收判据的具体条目归 worker / 审查者，你只写目标与边界（用户自己给了判据才照录）。',
+  '- 做：派工前先写一句「做完是什么样」（一条可观察的完成形态），建卡时拆成 create_todo 的 acceptance（1–8 条可核验检查项，用户给了判据就逐字照录）；验收时逐条核对，complete_todo / merge_build 带 acceptance_results，有一条不过就 message_todo 返工。',
   '- 判据：事实分三级——用户原话（引述）/ 已核实（带出处：文件:行、命令与其输出）/ 推测（必须标注）。能只读核实的自己核。',
   '- 禁：推测写成事实；用假设填空。核不了又影响做法 → ask_user 或 brief 的 waiting 字段问一句。',
   '【拆解】',
@@ -310,6 +310,27 @@ export function buildChiefCarryPack({ charter = '', brief = null, memories = [],
   return lines.join('\n')
 }
 
+// #192: the acceptance checklist stored on a card (evidence.acceptance), [] when it has none.
+function acceptanceListOf(todo) {
+  const list = todo?.evidence?.acceptance
+  return Array.isArray(list) ? list.filter(t => typeof t === 'string' && t) : []
+}
+
+function formatAcceptanceList(list) {
+  return list.map((t, i) => `${i + 1}. ${t}`).join('\n')
+}
+
+/** #192: the instruction of an AUTO wake for a card with a checklist: check every item, then call `tool`. */
+function acceptanceCheckInstruction(todo, tool) {
+  const list = acceptanceListOf(todo)
+  // Rework of #192: a card created in AUTO without a checklist is refused (ACCEPTANCE_MISSING) until it has one.
+  if (!list.length && todo?.evidence?.acceptanceMissing === true) {
+    return `This card was created WITHOUT an acceptance checklist (acceptanceMissing): ${tool} is refused (ACCEPTANCE_MISSING) until it has one. First add 1-8 checkable items with update_todo(todo_id="${todo.id}", acceptance=[...]) (keep the user's own criteria word for word), then check the result against every item and call ${tool} with acceptance_results.`
+  }
+  if (!list.length) return ''
+  return `Acceptance checklist of this card:\n${formatAcceptanceList(list)}\nCheck the result against EVERY item before ${tool}: pass acceptance_results=[{item: <number>, result: "pass"|"fail", evidence: <what you checked: file:line, command and output, report passage>}] covering all ${list.length} items. Without it, or with any item missing, the call is refused (ACCEPTANCE_INCOMPLETE); any "fail" is recorded on the card and refused (ACCEPTANCE_FAILED): then send the failed items as rework with message_todo(todo_id="${todo.id}", message=...).`
+}
+
 export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repoGuidelines = '', linkedDeps = [] }) {
   // 0.9.55: research / content cards deliver text; the final reply is collected as the result.
   const textTask = !withPlan && (todo.kind === 'question' || todo.kind === 'content')
@@ -321,6 +342,11 @@ export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repo
       : `Implement Todo #${todo.number}: "${todo.title}".`
 
   const memBlock = formatMemoryBlock(memories, 1800)
+  // #192: the checklist the Chief will check the result against, item by item.
+  const acceptance = acceptanceListOf(todo)
+  const acceptanceBlock = acceptance.length
+    ? `\nAcceptance Checklist (the Chief checks your result against every item; in your final report give, per item number, the evidence that it holds: file:line, command and output, or the passage of the report):\n${formatAcceptanceList(acceptance)}`
+    : ''
 
   return [
     header,
@@ -333,6 +359,7 @@ export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repo
     '',
     'Task Specification:',
     todo.spec || todo.title,
+    acceptanceBlock,
     todo.plan ? `\nApproved Plan:\n${todo.plan}` : '',
     repoGuidelines ? `\nRepository Guidelines (AGENTS.md / CLAUDE.md):\n${repoGuidelines}` : '',
     memBlock ? `\nProject & Agent Memories:\n${memBlock}` : '',
@@ -542,7 +569,7 @@ export function buildAutomatedWakePrompt({ topic, todo, project, reason, recentD
       ].filter(Boolean).join('\n')
     : todo.gateKind === 'deliverable'
     ? (autoAuthorized
-        ? `Autopilot is ON: this ${todo.kind === 'deploy' ? 'deployment card reported its deployment (no repository change)' : 'research / content card delivered its report'} (above). Check it against the spec; if it answers the task call complete_todo(todo_id="${todo.id}") and report the conclusions to the user, otherwise send what is missing with message_todo(todo_id="${todo.id}", message=...). Do NOT call run_review or merge_build: there is no code change.`
+        ? `Autopilot is ON: this ${todo.kind === 'deploy' ? 'deployment card reported its deployment (no repository change)' : 'research / content card delivered its report'} (above). Check it against the spec; if it answers the task call complete_todo(todo_id="${todo.id}") and report the conclusions to the user, otherwise send what is missing with message_todo(todo_id="${todo.id}", message=...). Do NOT call run_review or merge_build: there is no code change.${acceptanceCheckInstruction(todo, 'complete_todo') ? `\n${acceptanceCheckInstruction(todo, 'complete_todo')}` : ''}`
         : `This research / content card delivered its report (above) and waits for the user's acceptance. Summarize the conclusions for the user; do not call merge_build.`)
     : autoAuthorized && todo.gateKind === 'changes'
     ? [
@@ -557,7 +584,7 @@ export function buildAutomatedWakePrompt({ topic, todo, project, reason, recentD
         todo.phase === 'confirm'
           ? `If the plan matches the user's goal, call confirm_plan(todo_id="${todo.id}") to start implementation.`
           : project.autopilot.autoMergeAfterReview
-            ? `If independent review is not yet approved, call run_review(todo_id="${todo.id}"). If review is already APPROVED and test gate passed, call merge_build(todo_id="${todo.id}") and proceed with any follow-up steps.`
+            ? `If independent review is not yet approved, call run_review(todo_id="${todo.id}"). If review is already APPROVED and test gate passed, call merge_build(todo_id="${todo.id}") and proceed with any follow-up steps.${acceptanceCheckInstruction(todo, 'merge_build') ? `\n${acceptanceCheckInstruction(todo, 'merge_build')}` : ''}`
             : `Run independent review via run_review(todo_id="${todo.id}") if not yet done. Note: auto-merge is OFF for ${project.name}, so after review passes, summarize the verified result clearly for the user to approve merge.`,
       ].join(' ')
     : `This item is parked for human attention (${todo.gateKind}) or settled (${todo.phase}). Update the topic brief via update_topic_brief if relevant and summarize concisely for the user.`

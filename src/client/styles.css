@@ -897,7 +897,9 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-composer textarea { width: 100%; min-height: 36px; max-height: 112px; border: 0; padding: 0; resize: none; background: transparent; color: var(--ot-text); font-family: inherit; font-size: var(--ot-fs-sm); line-height: 1.45; outline: none; }
 .ot-composer textarea::placeholder { color: var(--ot-muted); }
 .ot-composer-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--ot-sp-2); }
-.ot-composer-tools { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; flex: 1; }
+/* #195: the tool row (upload, @, AUTO, context capsule) stays on one line; the context capsule is the part that
+   shrinks (its label ellipsizes / goes compact), so AUTO and the icons are never pushed to a second row. */
+.ot-composer-tools { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 5px; min-width: 0; flex: 1; }
 .ot-auto-pill { min-height: 32px; padding: 0 11px 0 9px; border-radius: 999px; font-size: var(--ot-fs-xs); font-weight: 700; letter-spacing: 0.03em; border: 1.5px dashed var(--ot-border); background: transparent; color: var(--ot-muted); flex: none; display: inline-flex; align-items: center; gap: 6px; transition: background 140ms ease, color 140ms ease, border-color 140ms ease; }
 .ot-auto-pill::before { content: ''; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid currentColor; box-sizing: border-box; flex: none; }
 .ot-auto-pill:hover:not(:disabled) { color: var(--ot-text-2); border-color: var(--ot-text-2); }
@@ -3810,7 +3812,7 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-chief-line-model { font-family: var(--ot-mono); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ot-chief-line-effort { display: inline-flex; align-items: center; gap: 3px; font-weight: 600; flex: none; }
 .ot-chief-line-caret { color: var(--ot-muted); flex: none; }
-.ot-composer-context .ot-auto-pill { flex: none; }
+.ot-composer-tools .ot-auto-pill { flex: none; white-space: nowrap; }
 
 .ot-chief-sheet-overlay { z-index: 64; }
 .ot-chief-sheet {
@@ -3830,7 +3832,7 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 @media (max-width: 600px) {
   .ot-chief-line { min-height: 40px; }
   .ot-chief-line-name, .ot-chief-line-sep { display: none; }
-  .ot-composer-context .ot-auto-pill { min-height: 40px; }
+  .ot-composer-tools .ot-auto-pill { min-height: 40px; }
   .ot-chief-sheet {
     top: auto; left: 0; right: 0; width: 100%; max-height: 90vh;
     border-left: 0; border-top: 1px solid var(--ot-border); border-radius: 16px 16px 0 0;
@@ -5136,4 +5138,177 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   .ot-am-wrap--page.is-detail.is-chief-assist .ot-am-detail .ot-am-section {
     display: none;
   }
+}
+
+/* ---------- Todo 195: AUTO in the composer tool row, narrow chat column ----------
+   (card number written without the hash sign: tests/t142 scans everything after its section for hex colours.)
+   Upload, @, AUTO and the context capsule share one row with the send button. Measured in the built page: below a
+   300px column the capsule is squeezed out (row overflow 14px at 280, 54px at 240). Here the row gives the room back
+   instead of wrapping: smaller icon hit areas, AUTO without its dot and letter-spacing (its 开/关 text, outline and
+   colour still carry the state), the capsule shows only its compress button (the label stays in its title). */
+@container ot-chat (max-width: 300px) {
+  .ot-composer { padding-left: 8px; padding-right: 8px; }
+  .ot-composer-bar { gap: 4px; }
+  .ot-composer-tools .ot-icon-btn { width: 26px; min-width: 26px; }
+  .ot-composer-tools .ot-auto-pill { padding: 0 6px; gap: 0; letter-spacing: 0; }
+  .ot-composer-tools .ot-auto-pill::before { display: none; }
+  .ot-composer-tools .ot-ctx-capsule { padding: 0 1px; }
+  .ot-composer-tools .ot-ctx-capsule-label { display: none; }
+}
+
+/* Immersive mode (Todo 198): switch in the desktop rail head and the phone bar. */
+.ot-rail-head-end { margin-left: auto; display: inline-flex; align-items: center; }
+.ot-immersive-btn.is-unapplied { color: var(--ot-amber-fg); box-shadow: inset 0 0 0 1px var(--ot-amber-border); }
+/* Title bar hidden on a phone: Studio's own navigation button (fixed, top-left) now floats over the plugin, so the
+   phone bar leaves room for it and for the safe area the host header used to pad. Values come from the live button. */
+@media (max-width: 780px) {
+  .ot-shell[data-host-immersive="nav"] { padding-top: var(--ot-host-safe-top, 0px); }
+  .ot-shell[data-host-immersive="nav"] .ot-mobile-bar { padding-left: var(--ot-host-nav-inset, 56px); min-height: 56px; }
+}
+
+/* ---------- Todo 197: expand the composer into a large editing surface ----------
+   (card number written without the hash sign, see the Todo 195 block above.)
+   The toggle sits in the composer's top-right corner, outside the tool row, so it never squeezes upload / @ / AUTO /
+   the context capsule or overlaps send. Expanded is the same textarea in a taller frame (in place, not an overlay):
+   on desktop the composer takes 60vh and the stream above shrinks but stays visible; on phone the composer wrap
+   is position: fixed and fills the plugin viewport (a full-screen editor). .ot-chat's inline-size container only
+   sizes container queries, it does not create a containing block for positioned children, so the viewport is named
+   explicitly instead of relying on no ancestor being positioned. Its bottom edge follows the soft keyboard via
+   --ot-composer-kb, set from visualViewport in ChatPane. */
+.ot-composer-expand {
+  position: absolute; top: 6px; right: 6px; z-index: 2;
+  width: 26px; height: 26px; min-width: 26px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--ot-r-row); background: transparent; color: var(--ot-meta); cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.ot-composer-expand:hover { background: var(--ot-bg-hover); color: var(--ot-text); }
+.ot-composer-expand:focus-visible { outline: none; box-shadow: var(--ot-focus-ring); }
+.ot-composer > textarea,
+.ot-composer > textarea:focus,
+.ot-composer > textarea:focus-visible { padding-right: 30px; }
+.ot-composer > .ot-attached-chips { padding-right: 30px; }
+.ot-composer-wrap.is-expanded .ot-composer { height: 60vh; min-height: 0; }
+.ot-composer-wrap.is-expanded .ot-composer > textarea { flex: 1 1 auto; min-height: 0; height: auto; overflow-y: auto; }
+.ot-composer-wrap.is-expanded .ot-mention-popover { top: auto; bottom: 52px; left: 8px; right: 8px; }
+@media (max-width: 780px) {
+  .ot-composer-wrap.is-expanded {
+    position: fixed; top: 0; left: 0; right: 0; bottom: var(--ot-composer-kb, 0px); z-index: 40;
+    display: flex; flex-direction: column;
+    background: var(--ot-canvas);
+    padding-top: max(10px, env(safe-area-inset-top));
+  }
+  .ot-composer-wrap.is-expanded .ot-composer { flex: 1 1 auto; height: auto; }
+  /* touch target ≥40px (v0.9.3 standard); the button keeps to the composer's corner padding + reserved strip. */
+  .ot-composer-expand { width: 40px; height: 40px; min-width: 40px; top: 0; right: 0; }
+}
+
+/* ---------- Todo 199: tool row while the Chief runs with a draft waiting (queue button shown) ----------
+   (card number written without the hash sign, see the Todo 195 block above.)
+   While a turn runs, a non-empty draft adds 「排队」 next to stop. The row stays one line (Todo 195), so that
+   extra pill used to be paid for by the context capsule and AUTO (390 phone: 34px over, the capsule cut to 「上」;
+   240 column: 63px over, AUTO cut to 「AUT」). ChatPane marks the composer wrap with .has-queue exactly when the
+   queue pill renders; every rule below is scoped to it, so the idle / no-draft row is unchanged. The row gives
+   room back in steps as the chat column narrows:
+   - 420: the queue pill shows only its icon (排队 stays in its title and aria-label).
+   - 380: the capsule drops its long label and shows the short percent (「42%」) instead. While it compresses
+     (.is-busy) the label keeps 「压缩中 Ns」 and the compress button, disabled until it finishes, steps aside.
+   - 350: AUTO without its dot and letter spacing (its 开/关 text, outline and colour still carry the state),
+     26px icon hit areas, and the percent / 「压缩中 Ns」 shown again where the Todo 195 300px block hides the label;
+     while compressing, the spinner goes and the words 「压缩中 Ns」 carry the state.
+   - 300: tighter paddings and gaps; 280: the label is hidden as a whole, except 「压缩中 Ns」.
+   Wherever the label is hidden (280 here, the Todo 195 300px block for the idle row, the phone, which never shows
+   it) the usage is still on the compress button: its title and aria-label carry the capsule label, and on the
+   phone the button itself shows the percent. The Todo 195 block keeps its own meaning for the idle row. */
+/* Desktop only (min-width: 781px, the complement of the phone block below): the phone capsule is a different
+   shape (one 40px button holding the percent, label hidden), so none of these may reach it. Re-showing the label
+   at 350 on a phone pushed the row out by 3px+ at 335-350. */
+@media (min-width: 781px) {
+  @container ot-chat (max-width: 420px) {
+    .ot-composer-wrap.has-queue .ot-queue-send-pill { padding: 0 7px; gap: 0; justify-content: center; }
+    .ot-composer-wrap.has-queue .ot-queue-send-pill > span { display: none; }
+  }
+  @container ot-chat (max-width: 380px) {
+    .ot-composer-wrap.has-queue .ot-ctx-capsule { padding: 0 1px 0 6px; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule:not(.is-busy) .ot-ctx-capsule-long { display: none; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule:not(.is-busy) .ot-ctx-capsule-short { display: inline; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule.is-busy { padding-right: 6px; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule.is-busy .ot-ctx-compress-btn { display: none; }
+  }
+  @container ot-chat (max-width: 350px) {
+    .ot-composer-wrap.has-queue .ot-composer-bar { gap: 4px; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-icon-btn { width: 26px; min-width: 26px; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-auto-pill { padding: 0 4px; gap: 0; letter-spacing: 0; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-auto-pill::before { display: none; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-ctx-capsule { padding-left: 3px; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-ctx-capsule .ot-ctx-capsule-label { display: inline-flex; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule.is-busy .ot-ctx-capsule-label .ot-spin { display: none; }
+  }
+  /* Below 300px the paddings around the row go too: the wrap and composer side paddings, the gaps (the tool row gap
+     and the queue / stop group gap are set with !important / inline elsewhere) and the hit areas (24px icons). */
+  @container ot-chat (max-width: 300px) {
+    .ot-composer-wrap.has-queue { padding-left: 6px; padding-right: 6px; }
+    .ot-composer-wrap.has-queue .ot-composer { padding-left: 6px; padding-right: 6px; }
+    .ot-composer-wrap.has-queue .ot-composer-tools { gap: 2px !important; }
+    .ot-composer-wrap.has-queue .ot-composer-bar > div:not(.ot-composer-tools) { gap: 4px !important; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-icon-btn { width: 24px; min-width: 24px; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-auto-pill { padding: 0 4px; }
+    .ot-composer-wrap.has-queue .ot-queue-send-pill { padding: 0 5px; }
+    .ot-composer-wrap.has-queue .ot-send-circle.is-compact-stop { min-width: 26px; min-height: 26px; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule.is-busy { padding-right: 3px; }
+  }
+  /* Below 280px the percent no longer fits: the label is hidden as a whole (usage stays on the compress button). */
+  @container ot-chat (max-width: 280px) {
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-ctx-capsule:not(.is-busy) .ot-ctx-capsule-label { display: none; }
+  }
+}
+/* Phone: 40px touch targets (v0.9.3) leave less room, so the same steps start at wider columns. The phone capsule
+   is the compress button holding the percent (its label is hidden there, see the phone header block), so the
+   desktop steps above are kept out by their min-width: 781px wrapper; the queue pill icon-only step and the busy
+   spinner step are repeated here. While it compresses, the disabled compress button steps aside from
+   420 down, because the phone label 「压缩中 Ns」 is wider. */
+@media (max-width: 780px) {
+  .ot-composer-wrap.has-queue .ot-queue-send-pill { min-width: 40px; }
+  @container ot-chat (max-width: 420px) {
+    .ot-composer-wrap.has-queue .ot-queue-send-pill { padding: 0 7px; gap: 0; justify-content: center; }
+    .ot-composer-wrap.has-queue .ot-queue-send-pill > span { display: none; }
+    .ot-composer-wrap.has-queue .ot-composer-bar { gap: 4px; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-auto-pill { padding: 0 8px; gap: 0; letter-spacing: 0; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-auto-pill::before { display: none; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule.is-busy .ot-ctx-compress-btn { display: none; }
+  }
+  @container ot-chat (max-width: 380px) {
+    .ot-composer-wrap.has-queue .ot-composer-tools { gap: 2px !important; }
+    .ot-composer-wrap.has-queue .ot-composer-tools .ot-auto-pill { padding: 0 4px; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule,
+    .ot-composer-wrap.has-queue .ot-ctx-capsule.is-busy { padding: 0; }
+    .ot-composer-wrap.has-queue .ot-ctx-compress-btn { padding: 0 4px; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule.is-busy .ot-ctx-capsule-label { padding: 0 2px; }
+  }
+  /* 350 and below the 40px targets no longer fit with the percent: the side paddings around the row and the
+     queue / stop group gap (inline 6px) give the room back instead; touch targets stay 40px. */
+  @container ot-chat (max-width: 350px) {
+    .ot-composer-wrap.has-queue { padding-left: 8px; padding-right: 8px; }
+    .ot-composer-wrap.has-queue .ot-composer { padding-left: 8px; padding-right: 8px; }
+    .ot-composer-wrap.has-queue .ot-composer-bar > div:not(.ot-composer-tools) { gap: 4px !important; }
+    .ot-composer-wrap.has-queue .ot-ctx-capsule.is-busy .ot-ctx-capsule-label .ot-spin { display: none; }
+  }
+  /* 330 and below the phone row is wider than the column even when idle (40px targets); the percent leaves the
+     button first, the usage stays in its title and aria-label. */
+  @container ot-chat (max-width: 330px) {
+    .ot-composer-wrap.has-queue .ot-ctx-compress-pct { display: none; }
+  }
+}
+
+/* ---------- Todo 199: immersive mode + phone expanded editor ----------
+   The Todo 197 phone editor is position: fixed over the whole plugin viewport, which the Todo 198 rules for
+   .ot-shell / .ot-mobile-bar do not reach. With the host title bar hidden, Studio's navigation button floats over
+   its top-left corner, on the first row (the Chief model line, or the queue tray above it when it shows). Only in
+   that state: the top padding also honours the host safe area, and those rows start right of the button
+   (--ot-host-nav-inset = button right edge + 8px, written by App from the live rect; 14px = the wrap's own left
+   padding). The rows below it start under the button already. Non-immersive phone editing is unchanged. */
+@media (max-width: 780px) {
+  .ot-shell[data-host-immersive="nav"] .ot-composer-wrap.is-expanded { padding-top: max(10px, env(safe-area-inset-top), var(--ot-host-safe-top, 0px)); }
+  .ot-shell[data-host-immersive="nav"] .ot-composer-wrap.is-expanded > .ot-queue-tray,
+  .ot-shell[data-host-immersive="nav"] .ot-composer-wrap.is-expanded > .ot-composer-context { margin-left: max(2px, calc(var(--ot-host-nav-inset, 56px) - 14px)); }
 }

@@ -69,12 +69,14 @@ test('#175 budget: LOOP + OBSERVE ≥ 1,600, and every protocol section within i
   assert.deepEqual(checkChiefPromptBudget(text), [])
 })
 
-test('#175 understand: three levels of fact, unverified guesses marked, acceptance items belong to worker/reviewer', () => {
+test('#175 understand: three levels of fact, unverified guesses marked, acceptance checklist written by the Chief (#192)', () => {
   const loop = section(render(), 'LOOP')
   assert.match(loop, /事实分三级——用户原话（引述）\/ 已核实（带出处：文件:行、命令与其输出）\/ 推测（必须标注）/)
   assert.match(loop, /禁：推测写成事实；用假设填空/)
   assert.match(loop, /做完是什么样/)
-  assert.match(loop, /验收判据的具体条目归 worker \/ 审查者，你只写目标与边界/)
+  // #192: the Chief now writes the checklist itself (create_todo acceptance) and checks it item by item.
+  assert.match(loop, /create_todo 的 acceptance（1–8 条可核验检查项，用户给了判据就逐字照录）/)
+  assert.match(loop, /complete_todo \/ merge_build 带 acceptance_results/)
 })
 
 test('#175 dispatch: the spec is self-contained (no "see a later message" placeholder) in four fixed parts', () => {

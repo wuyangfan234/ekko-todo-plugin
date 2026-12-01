@@ -56,6 +56,7 @@ import { checkModelInCatalog, normalizeModelRef } from '../shared/model-ref.mjs'
 import { DEFAULT_AGENT_TURNS, hostTurnBudget, turnRunOptions } from '../shared/turn-budget.mjs'
 import { MAX_DELIVERABLE_CHARS, hasTextDeliverable, inferTodoKind, isNoCodeKind, isSubstantiveReport } from '../shared/todo-kind.mjs'
 import { judgeTextDeliverable } from './text-deliverable.mjs'
+import { acceptanceTimelineLine, cardAcceptance, judgeAcceptanceResults, normalizeAcceptance } from './acceptance.mjs'
 import { CHIEF_IDLE_BREAK_AT, CHIEF_IDLE_HINT_AT, classifyChiefRound, formatChiefIdleBreak, formatChiefIdleHint, formatChiefReadOnlyNudge, formatChiefResumeExhausted } from '../shared/chief-guard.mjs'
 import { CHIEF_MAX_ANNOUNCE_NUDGES, baseToolName, capReasoningEffort, createChiefTurnTracker, detectEkkoToolsMissing, formatChiefAnnounceNotice, formatChiefAnnounceNudge, formatChiefGuardNotice, formatEkkoToolsMissingNotice, isCommandInspectableTool, isHostEmptyPlaceholder, observeChiefTool } from '../shared/chief-guard.mjs'
 import { CHIEF_MAX_MEMORY_CORRECTIONS, formatChiefHostMemoryDeny, formatChiefMemoryCorrection, formatChiefMemoryNotice, hostMemoryToolIn, observeChiefHostMemory } from '../shared/chief-guard.mjs'
@@ -5868,6 +5869,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
     const VALID_KINDS = ['feature', 'bug', 'question', 'deploy', 'content']
     const kind = VALID_KINDS.includes(input.kind) ? input.kind : inferTodoKind(input.title)
+    // #192: checked before anything is stored, so a malformed checklist leaves no card behind.
+    const acceptance = normalizeAcceptance(input.acceptance)
     // One transaction (#118): the topic-adopt row and the topic's project of a binding, the card, its watch,
     // the timeline notes and the topic messages; since #119 also the topic that is created for the card when
     // its project has none. A failure stores none of them and the call can be repeated.
@@ -5880,13 +5883,22 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         if (!db.claimWakeKey(topicAdoptKey(topicId), '', topicId)) return null
         db.updateTopic(userId, profile, topicId, { projectId: project.id })
       }
+      const { acceptance: _rawAcceptance, ...cardInput } = input
       const todo = db.createTodo(userId, profile, {
-        ...input,
+        ...cardInput,
         kind,
         projectId: project.id,
         topicId,
         actor: input.actor || 'user',
       })
+      // #192: the checklist goes onto the card; a Chief card in an AUTO topic without one is marked, not refused.
+      if (acceptance.length) {
+        db.updateTodo(userId, profile, todo.id, { evidence: { acceptance } })
+        db.appendTimeline(userId, profile, todo.id, `验收清单 ${acceptance.length} 条`, input.actor || 'user')
+      } else if (input.actor === 'chief' && db.getTopic(userId, profile, topicId)?.autopilot) {
+        db.updateTodo(userId, profile, todo.id, { evidence: { acceptanceMissing: true } })
+        db.appendTimeline(userId, profile, todo.id, '建卡时没有验收清单：AUTO 下总管验收将无逐条判据，可用 update_todo 补 acceptance', 'system')
+      }
       db.watchTodo(userId, profile, topicId, todo.id, 'Created todo')
       // #125: only when the card stays in the caller's own topic.
       if (turnLink && turnLink.topicId === topicId) db.linkTopicMessageToTodo(userId, profile, turnLink.topicId, turnLink.messageId, todo.id)
@@ -6424,6 +6436,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         testSummary: '',
         testFailures: [],
         testFailureCount: 0,
+        // #192: a new round's result is checked again; the checklist itself (evidence.acceptance) stays.
+        acceptanceResults: null,
       },
     })
     if (!roundBase) db.appendTimeline(userId, profile, todo.id, '本轮无法确定基线，跳过产出校验', 'orchestrator')
@@ -9017,7 +9031,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
-  async function mergeBuild(run, { todoId, commitMessage, caller = 'user', asyncMode = false }) {
+  async function mergeBuild(run, { todoId, commitMessage, caller = 'user', asyncMode = false, acceptanceResults }) {
     const { userId, profile } = run.identity
     let todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
@@ -9046,6 +9060,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       todo = db.getTodo(userId, profile, todoId)
       if (!todo) throw new Error(`Todo not found: ${todoId}`)
       assertMergeAllowed(userId, profile, todo, project, caller)
+      // #192: only after every merge check above passed; it adds a refusal, it never replaces one.
+      const checked = acceptanceGate(run, todo, acceptanceResults, caller)
+      if (checked) {
+        db.updateTodo(userId, profile, todo.id, { evidence: { acceptanceResults: checked } })
+        db.appendTimeline(userId, profile, todo.id, acceptanceTimelineLine(checked), 'chief')
+        todo = db.getTodo(userId, profile, todoId)
+      }
       mergingPhase = canTransition(todo.phase, 'START_MERGE')
         ? transitionTodoPhase(todo.phase, 'START_MERGE')
         : 'merging'
@@ -9574,8 +9595,72 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return ''
   }
 
+  /**
+   * #192: the Chief's item-by-item check of the card's acceptance checklist, for complete_todo and
+   * merge_build. Applies only when the caller is the Chief, the card carries a checklist and its topic is
+   * AUTO; otherwise returns null and nothing changes (the user's own completion / merge, cards without a
+   * checklist, topics without AUTO). Only ever adds a refusal; it never lets through what another check refuses.
+   *  - results missing / incomplete / malformed: throws (acceptanceRefused, code ACCEPTANCE_INCOMPLETE), nothing written;
+   *  - every item covered, one or more failed: writes evidence.acceptanceResults and one timeline line, then
+   *    throws (code ACCEPTANCE_FAILED), so the user sees which item failed and why;
+   *  - every item passed: returns the record; the caller writes it with its own write.
+   * Call it while holding the card's write lock, on the card as stored now.
+   */
+  function acceptanceGate(run, todo, results, caller) {
+    const { userId, profile } = run.identity
+    if (caller !== 'chief') return null
+    const acceptance = cardAcceptance(todo)
+    // A card stored before #192 has neither a checklist nor the mark: not checked, nothing in flight is blocked.
+    if (!acceptance.length && todo.evidence?.acceptanceMissing !== true) return null
+    const topic = todo.topicId ? db.getTopic(userId, profile, todo.topicId) : null
+    if (!topic?.autopilot) return null
+    // Rework of #192: a card created in AUTO without a checklist may not skip the check. Nothing is written.
+    if (!acceptance.length) {
+      log?.info?.('acceptance check refused', { todoId: todo.id, code: 'MISSING' })
+      throw Object.assign(new Error(`#${todo.number} 建卡时没有验收清单，AUTO 下不能直接完成或合并。请先 update_todo(todo_id="${todo.id}", acceptance=[…]) 补 1–8 条可核验的检查项，再带 acceptance_results 逐条核对后调用。本次没有执行。`), { acceptanceRefused: true, code: 'ACCEPTANCE_MISSING' })
+    }
+    const verdict = judgeAcceptanceResults(acceptance, results, { number: todo.number })
+    if (verdict.ok) return verdict.record
+    if (verdict.code === 'FAILED') {
+      db.updateTodo(userId, profile, todo.id, { evidence: { acceptanceResults: verdict.record } })
+      db.appendTimeline(userId, profile, todo.id, acceptanceTimelineLine(verdict.record), 'chief')
+      emitUpdated(run, `todo.acceptance:${todo.id}`)
+    }
+    log?.info?.('acceptance check refused', { todoId: todo.id, code: verdict.code })
+    throw Object.assign(new Error(verdict.message), { acceptanceRefused: true, code: `ACCEPTANCE_${verdict.code}` })
+  }
+
+  /**
+   * #192: replace a card's acceptance checklist (update_todo), together with the other fields of the same call
+   * (`patch`: title / spec / kind) in ONE card write, so a failure never leaves the checklist changed and the
+   * check voided while the rest was not written (or the other way round). The list must hold 1-8 items: a
+   * checklist can be added or changed, never removed. A new list voids the previous check (acceptanceResults:
+   * null) and clears acceptanceMissing. Refused, with nothing written, for a card that is done, merging (also
+   * a merge in flight, mergingTodos) or closed, and while another write holds the card (same lock as complete).
+   */
+  function setTodoAcceptance(run, { todoId, acceptance, actor = 'chief', patch = {} }) {
+    const { userId, profile } = run.identity
+    const todo = db.getTodo(userId, profile, todoId)
+    if (!todo) throw new Error(`Todo not found: ${todoId}`)
+    const list = normalizeAcceptance(acceptance)
+    if (!list.length) throw new Error('acceptance 至少 1 条：验收清单只能补充或修改，不能清空')
+    if (todo.phase === 'merging' || mergingTodos.has(todo.id)) throw new Error('任务正在合并，完成后再操作')
+    if (['done', 'closed'].includes(todo.phase)) throw new Error(`#${todo.number} 当前阶段为「${todo.phase}」，不能再修改验收清单`)
+    const writeLock = lockTodoForWrite(run, todo, '修改验收清单', '修改验收清单没有执行')
+    try {
+      db.transaction(() => {
+        db.updateTodo(userId, profile, todo.id, { ...patch, evidence: { acceptance: list, acceptanceMissing: false, acceptanceResults: null } })
+        db.appendTimeline(userId, profile, todo.id, `验收清单已更新（${list.length} 条）`, actor)
+      })
+      emitUpdated(run, `todo.acceptance:${todo.id}`)
+      return db.getTodo(userId, profile, todo.id)
+    } finally {
+      dropTodoWriteLock(todo.id, writeLock)
+    }
+  }
+
   // `caller`: 'user' (the page) or 'chief' (the tool complete_todo); it is the actor written on the timeline.
-  async function completeTodo(run, { todoId, caller = 'user' }) {
+  async function completeTodo(run, { todoId, caller = 'user', acceptanceResults }) {
     const { userId, profile } = run.identity
     const todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
@@ -9595,7 +9680,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       // The check awaited git: a card taken over meanwhile is not written.
       if (!stillOwnsWrite(todo.id, writeLock)) return discardStaleWrite(run, userId, profile, todo.id, '标记完成')
       const nextPhase = transitionTodoPhase(todo.phase, 'COMPLETE')
-      db.updateTodo(userId, profile, todo.id, { phase: nextPhase, gateOwner: 'none', gateKind: 'none' })
+      // #192: after every earlier refusal, on the card as stored now (the lock is still ours).
+      const checked = acceptanceGate(run, db.getTodo(userId, profile, todo.id) || todo, acceptanceResults, caller)
+      if (checked) db.appendTimeline(userId, profile, todo.id, acceptanceTimelineLine(checked), 'chief')
+      db.updateTodo(userId, profile, todo.id, { phase: nextPhase, gateOwner: 'none', gateKind: 'none', ...(checked ? { evidence: { acceptanceResults: checked } } : {}) })
       db.appendTimeline(userId, profile, todo.id, byChief ? '总管标记完成' : '标记完成', byChief ? 'chief' : 'user')
       // #104: a finished card wakes nobody any more.
       db.clearWatchesForTodo(userId, profile, todo.id)
@@ -11694,6 +11782,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     TODO_QUEUE_DROP_PHASES,
     cancelBuild,
     completeTodo,
+    setTodoAcceptance,
     closeTodo,
     reopenTodo,
     refreshTodoDiff,

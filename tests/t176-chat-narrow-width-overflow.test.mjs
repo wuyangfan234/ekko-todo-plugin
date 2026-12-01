@@ -109,7 +109,11 @@ test('thinking trigger, streaming bar and run banner wrap instead of overflowing
 })
 
 test('composer rows wrap and shrink instead of clipping their own buttons', () => {
-  assert.equal(decl('.ot-composer-tools', 'flex-wrap'), 'wrap')
+  // #195: the tool row now carries AUTO and must stay on one line (user request: AUTO must not drop to another row).
+  // It still does not clip its own buttons: the context capsule is the shrinking item (asserted next line) and the
+  // icons / AUTO are flex: none, so the capsule gives up width first.
+  assert.equal(decl('.ot-composer-tools', 'flex-wrap'), 'nowrap')
+  assert.equal(decl('.ot-composer-tools .ot-auto-pill', 'flex'), 'none')
   assert.notEqual(decl('.ot-composer-tools .ot-ctx-capsule', 'flex'), 'none', 'the context capsule must be able to shrink')
   assert.equal(decl('.ot-composer-context', 'flex-wrap'), 'wrap')
   assert.equal(decl('.ot-chief-line', 'max-width'), '100%')

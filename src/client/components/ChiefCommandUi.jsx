@@ -73,8 +73,9 @@ export function ChiefContextCapsule({ info, gateState, compressing, compressStar
         className="ot-ctx-compress-btn"
         onClick={onCompress}
         disabled={compressing || !gate.ok}
-        title={compressing ? '正在压缩' : (gate.ok ? '手动压缩大总管上下文' : gate.reason)}
-        aria-label={compressing ? '正在压缩上下文' : (gate.ok ? '压缩上下文' : `压缩不可用：${gate.reason}`)}
+        // #199: the usage rides on this button too, because narrow tool rows hide the label (and its title) above.
+        title={compressing ? '正在压缩' : (gate.ok ? `${capsule.label}。手动压缩大总管上下文` : `${capsule.label}。${gate.reason}`)}
+        aria-label={compressing ? '正在压缩上下文' : (gate.ok ? `压缩上下文（${capsule.label}）` : `压缩不可用：${gate.reason}（${capsule.label}）`)}
         data-testid="btn-compress-context"
       >
         <ArrowsInSimple size={13} weight="bold" />

@@ -41,6 +41,8 @@ import { useChiefContext } from './use-chief-context.js'
 import { applyStreamEvent } from './stream-events.js'
 import { STALE_WORKING_MS, WATCHDOG_TICK_MS, shouldClearStaleWorking } from './stream-watchdog.js'
 import { SIDEBAR_WIDTH, SIDEBAR_RAIL_WIDTH, readSidebarMode, writeSidebarMode } from './layout.js'
+import { createImmersiveController, readImmersivePref, writeImmersivePref } from './immersive-chrome.js'
+import { ImmersiveToggle } from './components/ImmersiveToggle.jsx'
 import { setLocalFileRpc } from './local-files.js'
 import { chiefEffortToast, createTaskWithTopic } from './trust-view.js'
 import { repairScopeResult } from './topic-scope.js'
@@ -314,6 +316,27 @@ export function App({ ctx }) {
   const swipeTouchRef = useRef(null)
 
   useEffect(() => { writeSidebarMode(sidebarStorage(), sidebarCollapsed ? 'rail' : 'expanded') }, [sidebarCollapsed])
+
+  // Immersive mode (#198): hide the Studio title bar above the plugin frame. On by default, remembered in
+  // localStorage. The controller writes to the host page only when the expected title bar is found, and removes
+  // everything it wrote on unmount / page hide / when turned off.
+  const [immersiveOn, setImmersiveOn] = useState(() => readImmersivePref(sidebarStorage()))
+  const [immersive, setImmersive] = useState({ status: 'off', hostNav: null })
+  const immersiveRef = useRef(null)
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const controller = createImmersiveController(window, { onStatus: setImmersive })
+    immersiveRef.current = controller
+    return () => { controller.dispose(); immersiveRef.current = null }
+  }, [])
+  useEffect(() => {
+    writeImmersivePref(sidebarStorage(), immersiveOn)
+    immersiveRef.current?.setEnabled(immersiveOn)
+  }, [immersiveOn])
+  const toggleImmersive = useCallback(() => setImmersiveOn(v => !v), [])
+  const shellImmersiveStyle = immersive.status === 'on' && immersive.hostNav
+    ? { '--ot-host-nav-inset': `${immersive.hostNav.right + 8}px`, '--ot-host-safe-top': `${Math.max(0, immersive.hostNav.top - 10)}px` }
+    : undefined
 
   // Responsive viewport tracker so narrow desktop & mobile always expose a working sidebar drawer
   useEffect(() => {
@@ -1538,7 +1561,12 @@ export function App({ ctx }) {
     <MotionConfig reducedMotion="user">
       <LazyMotion features={domMax}>
         <Tooltip.Provider delayDuration={300}>
-          <div className="ot-shell" data-testid="ekko-todo-app">
+          <div
+            className="ot-shell"
+            data-testid="ekko-todo-app"
+            data-host-immersive={immersive.status === 'on' ? (immersive.hostNav ? 'nav' : 'on') : undefined}
+            style={shellImmersiveStyle}
+          >
             <div className="ot-mobile-bar" data-testid="mobile-switcher">
               <button
                 type="button"
@@ -1575,6 +1603,7 @@ export function App({ ctx }) {
               >
                 <MagnifyingGlass size={17} />
               </button>
+              <ImmersiveToggle enabled={immersiveOn} status={immersive.status} onToggle={toggleImmersive} size={17} testId="btn-mobile-immersive" />
               <button type="button" className="ot-icon-btn" onClick={() => openSettingsWithTab('projects')} aria-label="设置">
                 <GearSix size={17} />
               </button>
@@ -1630,6 +1659,7 @@ export function App({ ctx }) {
                 onOpenSettings={openSettingsWithTab}
                 onOpenCommandPalette={() => { setCmdkMode('all'); setCmdkOpen(true) }}
                 onCollapse={() => setSidebarCollapsed(v => !v)}
+                immersiveToggle={<ImmersiveToggle enabled={immersiveOn} status={immersive.status} onToggle={toggleImmersive} />}
               />
 
               {activeView === 'project' && activeProjectForWs ? (

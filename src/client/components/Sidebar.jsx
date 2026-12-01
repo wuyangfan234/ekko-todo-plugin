@@ -71,6 +71,7 @@ export const Sidebar = memo(function Sidebar({
   onOpenSettings,
   onOpenCommandPalette,
   onCollapse,
+  immersiveToggle = null,
   rail = false,
 }) {
   // Desktop only: the drawer (phone / narrow desktop) always shows the full sidebar.
@@ -338,6 +339,7 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               </RailTip>
               <span className="ot-rail-brand ot-rail-label" aria-hidden={isRail}>Ekko ToDo</span>
+              {!isRail && immersiveToggle ? <span className="ot-rail-head-end">{immersiveToggle}</span> : null}
             </div>
             <div className="ot-rail-top">
               <RailTip enabled={isRail && !createMenuOpen} label="新建">

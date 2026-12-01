@@ -1,4 +1,5 @@
 import { formatScheduleRuleLabel } from './schedule-engine.mjs'
+import { normalizeAcceptance } from './acceptance.mjs'
 
 /**
  * Registers 34 MCP tools on the dedicated `ekko-todo` MCP server:
@@ -117,6 +118,8 @@ export function todoDetailToolResult(db, identity, todo) {
   const q = todo.question?.active ? todo.question : null
   const question = q ? { title: String(q.title || ''), why: String(q.why || ''), options: (Array.isArray(q.options) ? q.options : []).map(o => ({ label: String(o?.label ?? ''), recommended: Boolean(o?.recommended) })) } : null
   const lastError = String(todo.lastError || '')
+  const acceptance = Array.isArray(todo.evidence?.acceptance) ? todo.evidence.acceptance.map(String) : []
+  const acceptanceResults = todo.evidence?.acceptanceResults && Array.isArray(todo.evidence.acceptanceResults.items) ? todo.evidence.acceptanceResults : null
 
   const data = {
     id: todo.id, number: todo.number, title: todo.title, kind: todo.kind, phase: todo.phase,
@@ -129,6 +132,10 @@ export function todoDetailToolResult(db, identity, todo) {
     topicMessages, topicMessagesTotal: found.total, topicMessagesTruncated,
     ...(question ? { question } : {}),
     ...(lastError ? { lastError } : {}),
+    // #192: present only on a card that has them.
+    ...(acceptance.length ? { acceptance } : {}),
+    ...(todo.evidence?.acceptanceMissing ? { acceptanceMissing: true } : {}),
+    ...(acceptanceResults ? { acceptanceResults } : {}),
   }
 
   const count = (total, shown, truncated) => truncated ? `共 ${total} 条，显示最近 ${shown} 条` : `${total} 条`
@@ -140,6 +147,9 @@ export function todoDetailToolResult(db, identity, todo) {
     managerLine,
     ...(question ? [`在等用户答复：${detailLine(question.title, DETAIL_LINE_CHARS.error)}${question.options.length ? `（选项：${question.options.map(o => detailLine(o.label, 80)).join(' / ')}）` : ''}`] : []),
     ...(lastError ? [`最近错误：${detailLine(lastError, DETAIL_LINE_CHARS.error)}`] : []),
+    ...(acceptance.length ? [`验收清单（${acceptance.length} 条）：`, ...acceptance.map((t, i) => `  ${i + 1}. ${t}`)] : []),
+    ...(todo.evidence?.acceptanceMissing && !acceptance.length ? ['验收清单：缺（建卡时未提供，可用 update_todo 补 acceptance）'] : []),
+    ...(acceptanceResults ? [`验收核对（${detailStamp(acceptanceResults.at)}）：${acceptanceResults.passed}/${acceptanceResults.total} 通过`, ...acceptanceResults.items.map(r => `  ${r.item}. [${r.result}] ${detailLine(r.evidence, DETAIL_LINE_CHARS.timeline)}`)] : []),
     spec ? `Spec:\n${spec}` : 'Spec: （空）',
     ...(specTruncated ? [`（任务书共 ${rawSpec.length} 字，已截断，只显示前 ${L.specChars} 字）`] : []),
     `时间线（${count(allTimeline.length, timeline.length, timelineTruncated)}）：`,
@@ -328,11 +338,17 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         kind: { type: 'string', enum: ['feature', 'bug', 'question', 'deploy', 'content'], description: "Task type. Use 'question' for research / investigation / evaluation / decision memos that deliver a written report and need no code change (the worker's final reply is the deliverable; a round without commits is NOT a failure for it). 'content' = written content. When omitted, a research-style title becomes 'question', otherwise 'feature'." },
         with_plan: { type: 'boolean', description: 'If true, worker prepares a plan for confirmation before editing files.' },
         agent_id: { type: 'string', maxLength: 120, description: 'Optional builder agent ID.' },
+        acceptance: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 4, maxLength: 300 }, description: '#192: optional acceptance checklist, 1-8 items, each one checkable sentence (4-300 characters; whitespace is collapsed, duplicates dropped). Stored on the card as evidence.acceptance and shown to the builder. In an AUTO topic complete_todo / merge_build by the Chief then need acceptance_results covering every item. Leave it out only when no checkable item can be stated: an AUTO-topic card created without it is marked acceptanceMissing (the call is not refused).' },
       },
       required: ['project_id', 'title'],
       additionalProperties: false,
     },
     async execute(input, run) {
+      // #193: the host schema whitelist has no minimum item count, so "at least 1 item" is checked here: an acceptance list that is
+      // given but empty (or only blank items) is refused, nothing is created. Leaving the field out is still allowed.
+      if (input.acceptance !== undefined && !normalizeAcceptance(input.acceptance).length) {
+        return { ok: false, content: 'acceptance 至少 1 条可核验的检查项；没有可核验项时不要传 acceptance 字段', error: 'ACCEPTANCE_INVALID' }
+      }
       // #118: only this tool may bind a topic without a project to the card's project (the page RPC never
       // does). There is deliberately no caller_topic_id here: the calling topic is taken from host evidence
       // only, never from the caller's own word, because the binding is written into the topic.
@@ -344,6 +360,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         kind: input.kind || '',
         withPlan: Boolean(input.with_plan),
         agentId: input.agent_id || '',
+        ...(input.acceptance !== undefined ? { acceptance: input.acceptance } : {}),
         startImmediately: false,
         actor: 'chief',
       }, { bindCallerTopic: true, linkTurnMessage: true })
@@ -363,10 +380,15 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       const ambiguousHint = topicResolvedBy === 'active-run' && topicCandidates > 1
         ? `\n当前有 ${topicCandidates} 个总管会话在运行，无法确定建卡归属，请显式传 topic_id。卡片暂挂在话题 ${todo.topicId}（取最近开始的总管运行），可能不是你的话题。`
         : ''
+      // #192: an AUTO-topic card without a checklist is created, and the answer says what it lacks.
+      const acceptanceCount = Array.isArray(todo.evidence?.acceptance) ? todo.evidence.acceptance.length : 0
+      const acceptanceHint = todo.evidence?.acceptanceMissing
+        ? `\n本卡没有验收清单（acceptance）：AUTO 下验收将没有逐条判据。请用 update_todo(todo_id="${todo.id}", acceptance=[...]) 补 1–8 条可核验的检查项。`
+        : ''
       return {
         ok: true,
-        content: `Created #${todo.number} (${todo.id}): ${todo.title}${boundHint}${redirectHint}${unattendedHint}${ambiguousHint}`,
-        data: { id: todo.id, number: todo.number, phase: todo.phase, topicId: todo.topicId, topicResolvedBy, ...(topicRedirectedFrom ? { topicRedirectedFrom: topicRedirectedFrom.topicId } : {}), ...(topicBoundProject ? { topicBoundProjectId: topicBoundProject.id } : {}) },
+        content: `Created #${todo.number} (${todo.id}): ${todo.title}${acceptanceCount ? `（验收清单 ${acceptanceCount} 条）` : ''}${boundHint}${redirectHint}${unattendedHint}${ambiguousHint}${acceptanceHint}`,
+        data: { id: todo.id, number: todo.number, phase: todo.phase, topicId: todo.topicId, topicResolvedBy, acceptanceCount, ...(todo.evidence?.acceptanceMissing ? { acceptanceMissing: true } : {}), ...(topicRedirectedFrom ? { topicRedirectedFrom: topicRedirectedFrom.topicId } : {}), ...(topicBoundProject ? { topicBoundProjectId: topicBoundProject.id } : {}) },
       }
     },
   })
@@ -382,16 +404,28 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         title: { type: 'string', maxLength: 200, description: 'Updated title (at most 200 characters).' },
         spec: { type: 'string', maxLength: 20000, description: 'Updated specification (at most 20,000 characters).' },
         kind: { type: 'string', enum: ['feature', 'bug', 'question', 'deploy', 'content'], description: "Updated task type ('question' = research / no code change, see create_todo)." },
+        acceptance: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 4, maxLength: 300 }, description: '#192: replace the acceptance checklist (1-8 checkable items, see create_todo). It can be added or changed, not removed. Clears acceptanceMissing and voids the previous check (acceptanceResults). Refused for a card that is done, merging or closed. Keep the user\'s own criteria word for word; never make the list easier to pass.' },
       },
       required: ['todo_id'],
       additionalProperties: false,
     },
     async execute(input, run) {
-      const updated = db.updateTodo(run.identity.userId, run.identity.profile, input.todo_id, {
+      const fields = {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.spec !== undefined ? { spec: input.spec } : {}),
         ...(input.kind !== undefined ? { kind: input.kind } : {}),
-      })
+      }
+      let updated
+      if (input.acceptance !== undefined) {
+        // #192: the checklist and the other fields of the call are one card write; a refusal writes none of them.
+        try {
+          updated = orchestrator.setTodoAcceptance(run, { todoId: input.todo_id, acceptance: input.acceptance, actor: 'chief', patch: fields })
+        } catch (err) {
+          return { ok: false, content: err?.message || String(err), error: 'ACCEPTANCE_INVALID' }
+        }
+      } else {
+        updated = db.updateTodo(run.identity.userId, run.identity.profile, input.todo_id, fields)
+      }
       return { ok: true, content: `Updated #${updated.number} (${updated.id})`, data: { id: updated.id, revision: updated.revision } }
     },
   })
@@ -645,6 +679,21 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       properties: {
         todo_id: { type: 'string', description: 'Todo ID.' },
         commit_message: { type: 'string', description: 'Optional merge commit message.' },
+        acceptance_results: {
+          type: 'array',
+          maxItems: 8,
+          description: '#192: your item-by-item check of the card\'s acceptance checklist (see get_todo_detail). Required, covering every item once, when the Chief calls this on a card that has a checklist in an AUTO topic: missing / incomplete → ok: false, error: ACCEPTANCE_INCOMPLETE, nothing written; every item covered but one failed → ok: false, error: ACCEPTANCE_FAILED, the results and one timeline line are written; all pass → the call goes on. A card marked acceptanceMissing that still has no checklist → ACCEPTANCE_MISSING, nothing written: add one with update_todo first. Ignored for cards created before #192 (no checklist, no mark).',
+          items: {
+            type: 'object',
+            properties: {
+              item: { type: 'integer', minimum: 1, maximum: 8, description: '1-based number of the checklist item.' },
+              result: { type: 'string', enum: ['pass', 'fail'], description: 'pass = verified true; fail = not met.' },
+              evidence: { type: 'string', maxLength: 1000, description: 'What it was checked against: file:line, command and its output, report passage (at most 1,000 characters).' },
+            },
+            required: ['item', 'result', 'evidence'],
+            additionalProperties: false,
+          },
+        },
       },
       required: ['todo_id'],
       additionalProperties: false,
@@ -657,8 +706,10 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
           commitMessage: input.commit_message || '',
           caller: 'chief',
           asyncMode: false,
+          ...(input.acceptance_results !== undefined ? { acceptanceResults: input.acceptance_results } : {}),
         })
       } catch (err) {
+        if (err?.acceptanceRefused) return { ok: false, content: err.message, error: err.code }
         return { ok: false, content: err?.message || String(err), error: 'MERGE_REFUSED' }
       }
       return mergeBuildToolResult(todo)
@@ -747,7 +798,24 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     readOnly: false,
     inputSchema: {
       type: 'object',
-      properties: { todo_id: { type: 'string', description: 'Todo ID.' } },
+      properties: {
+        todo_id: { type: 'string', description: 'Todo ID.' },
+        acceptance_results: {
+          type: 'array',
+          maxItems: 8,
+          description: '#192: your item-by-item check of the card\'s acceptance checklist (see get_todo_detail). Required, covering every item once, when the Chief calls this on a card that has a checklist in an AUTO topic: missing / incomplete → ok: false, error: ACCEPTANCE_INCOMPLETE, nothing written; every item covered but one failed → ok: false, error: ACCEPTANCE_FAILED, the results and one timeline line are written; all pass → the call goes on. A card marked acceptanceMissing that still has no checklist → ACCEPTANCE_MISSING, nothing written: add one with update_todo first. Ignored for cards created before #192 (no checklist, no mark).',
+          items: {
+            type: 'object',
+            properties: {
+              item: { type: 'integer', minimum: 1, maximum: 8, description: '1-based number of the checklist item.' },
+              result: { type: 'string', enum: ['pass', 'fail'], description: 'pass = verified true; fail = not met.' },
+              evidence: { type: 'string', maxLength: 1000, description: 'What it was checked against: file:line, command and its output, report passage (at most 1,000 characters).' },
+            },
+            required: ['item', 'result', 'evidence'],
+            additionalProperties: false,
+          },
+        },
+      },
       required: ['todo_id'],
       additionalProperties: false,
     },
@@ -755,9 +823,10 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       let todo
       try {
         // #104: the completion is recorded as the Chief's, and the gate check answers as a tool result.
-        todo = await orchestrator.completeTodo(run, { todoId: input.todo_id, caller: 'chief' })
+        todo = await orchestrator.completeTodo(run, { todoId: input.todo_id, caller: 'chief', ...(input.acceptance_results !== undefined ? { acceptanceResults: input.acceptance_results } : {}) })
       } catch (err) {
         if (err?.completeRefused) return { ok: false, content: err.message, error: 'COMPLETE_REFUSED' }
+        if (err?.acceptanceRefused) return { ok: false, content: err.message, error: err.code }
         throw err
       }
       if (!todo) return { ok: true, content: '卡片已不存在，本次标记完成已丢弃', data: { id: input.todo_id, discarded: true } }

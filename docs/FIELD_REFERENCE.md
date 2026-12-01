@@ -226,6 +226,20 @@ PLUGIN_LOCALES 是 Studio 与 SDK 共用的只读语言清单，当前包含 en/
 | topicResolvedBy | string | 话题的确定方式：explicit、caller-session、caller-tool、active-run、chief-topic、unattended；必有 |
 | topicRedirectedFrom? | string | 调用方话题 ID；仅当调用方话题不属于卡片项目、卡片被转到该项目话题时出现，无默认值 |
 | topicBoundProjectId? | string | #118（0.9.74 起）：本次调用把调用方话题绑定到的项目 ID；仅在「调用方话题从未决定过项目、且由其总管经 create_todo 工具建第一张卡」那一次出现，此时 topicId 即调用方话题、topicRedirectedFrom 不出现；其余情况省略，无默认值。旧版本没有该字段，读取方按缺省处理；不是输入字段，create-todo RPC 的输出（stateSnapshot）不含它 |
+| acceptanceCount | integer | #192：本次写到卡上的验收清单条数，0–8；没传 acceptance 时为 0；必有 |
+| acceptanceMissing? | boolean | #192：只在「总管在 AUTO 话题建卡且没传 acceptance」时出现，值为 true；其余情况省略 |
+
+### 卡片 evidence 上的验收清单（#192）
+
+存在已有的 `todos.evidence_json` 里，不新增列、不迁移。旧卡没有这些键，读取方按缺省处理；回滚到旧版本时这些键被忽略。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| acceptance? | string[] | 验收清单，1–8 条，每条 4–300 字（空白压成一个空格后计，重复项去掉）。来源只有 create_todo / update_todo 的 `acceptance` 输入；update_todo 只能补或改，不能清空。缺省 = 没有清单，完成与合并不做逐条核对 |
+| acceptanceMissing? | boolean | 总管在 AUTO 话题建卡没给清单时写 true；之后 update_todo 补清单时写 false。缺省等同 false。为 true 且卡上没有清单时，AUTO 话题里总管的 complete_todo / merge_build 一律被拒（`ACCEPTANCE_MISSING`，卡上什么都不写），先用 update_todo 补清单才能继续；用户手动完成或合并不受影响；#192 之前建的卡没有这个键，不受影响 |
+| acceptanceResults? | object \| null | 最近一次总管逐条核对的结果，形状 `{ at, by, total, passed, items }`：at 为毫秒时间戳；by 固定为 `chief`；total 为清单条数；passed 为通过条数；items 为 `[{ item, text, result, evidence }]`，item 是从 1 起的序号，text 复制自清单原文，result 为 `pass` 或 `fail`，evidence 最多 1000 字。全部通过或「全部覆盖但有未通过」时写入；缺条目时不写。每轮派发构建与 update_todo 改清单时置为 null |
+
+输入 `acceptance_results`（complete_todo、merge_build 的可选入参）：`[{ item: integer 1–8, result: 'pass' \| 'fail', evidence: string 1–1000 }]`。只有「调用方是总管 + 卡上有清单或标了 acceptanceMissing + 话题开着 AUTO」三条同时成立时才检查：标了 acceptanceMissing 且没有清单 → `ACCEPTANCE_MISSING`，什么都不写；缺失、序号越界或重复、没覆盖全部条目 → `ACCEPTANCE_INCOMPLETE`，什么都不写；全部覆盖但有 fail → `ACCEPTANCE_FAILED`，写 acceptanceResults 与一行时间线，卡停在原关口；全部 pass → 写结果后继续完成或合并。用户在看板上完成或合并不检查。完整行为见 docs/CONTRACTS.md「Acceptance checklist（Todo #192）」。
 
 ### set_topic_project 工具输出 data
 

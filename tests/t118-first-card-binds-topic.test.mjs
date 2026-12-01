@@ -479,7 +479,7 @@ test('#118 contract: create_todo declares the binding and has no caller_topic_id
   const ctx = await setup()
   try {
     const schema = ctx.tools.get('create_todo').inputSchema
-    assert.deepEqual(Object.keys(schema.properties).sort(), ['agent_id', 'kind', 'project_id', 'spec', 'title', 'topic_id', 'with_plan'], 'no caller_topic_id: the caller is never taken from its own word here')
+    assert.deepEqual(Object.keys(schema.properties).sort(), ['acceptance', 'agent_id', 'kind', 'project_id', 'spec', 'title', 'topic_id', 'with_plan'], 'no caller_topic_id (#192 added acceptance): the caller is never taken from its own word here')
     assert.equal(schema.additionalProperties, false)
     assert.match(ctx.tools.get('create_todo').description, /topicBoundProjectId/)
   } finally { ctx.cleanup() }
