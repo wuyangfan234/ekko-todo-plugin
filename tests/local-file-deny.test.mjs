@@ -2,7 +2,7 @@
 // All fixtures are fake data under a throwaway home in $TMPDIR — never real credentials.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { readLocalFile, checkLocalPathAllowed } from '../src/server/local-file.mjs'
@@ -270,4 +270,89 @@ test('#62 C05 r2: an allow root that itself sits under .hermes cannot shift the 
 test('#62 C05 r2: fixture temp roots never sit inside a credential directory', () => {
   const dir = mkTmp('ekko-root-check-')
   try { assert.equal(hasDeniedSegment(dir), false) } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+
+// #184: agent evidence (screenshots, DOM asserts, reports) lands in ~/.hermes/workspace and friends.
+// Those output directories exempt the one .hermes segment for every previewable kind; every later
+// segment and the file name still go through the credential rules. Shapes mirror the real
+// ~/.hermes/workspace/<taskbook>/shots-NN/<file> layout.
+const DIR_DENY = '出于安全考虑，不允许预览密钥/凭证目录中的文件'
+const FILE_DENY = '出于安全考虑，不允许预览密钥/凭证/数据库类文件'
+const OUTPUT_ALLOWED = [
+  ['.hermes/workspace/sample-taskbook/shots-39/opp-live-c37a07a-1440.png', 'image'],
+  ['.hermes/workspace/sample-taskbook/shots-39/opp-live-c37a07a-390.png', 'image'],
+  ['.hermes/workspace/sample-taskbook/shots-39/dom-assert-c37a07a.json', 'text'],
+  ['.hermes/workspace/a/b/c.png', 'image'],
+  ['.hermes/workspace/a/b/c.json', 'text'],
+  ['.hermes/reports/x.md', 'text'],
+  ['.hermes/outputs/x.pdf', 'pdf'],
+  ['.hermes/images/x.jpg', 'image'],
+  ['.hermes/Workspace/a/b/C.PNG', 'image'],
+]
+for (const [rel, kind] of OUTPUT_ALLOWED) {
+  test(`#184: ${rel} → allowed (${kind})`, () => {
+    const home = mkTmp('ekko-out-ok-')
+    try {
+      const p = join(home, rel)
+      mkdirSync(dirname(p), { recursive: true })
+      writeFileSync(p, kind === 'image' ? PNG : 'FAKE-NOT-A-SECRET\n')
+      assert.equal(checkLocalPathAllowed(p, [home]), '')
+      assert.equal(readLocalFile({ path: p, mode: 'meta' }, { allowRoots: [home] }).kind, kind)
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+}
+
+const OUTPUT_DENIED = [
+  ['.hermes/workspace/a/b/secrets/c.png', DIR_DENY],
+  ['.hermes/workspace/a/b/.ssh/c.txt', DIR_DENY],
+  ['.hermes/workspace/a/.config/gh/hosts.yml', DIR_DENY],
+  ['.hermes/workspace/a/.hermes/config.yaml', DIR_DENY],
+  ['.hermes/workspace/a/b/.env', DIR_DENY], // kind=binary, so the .hermes segment is not exempt at all
+  ['.hermes/workspace/a/b/auth.json', FILE_DENY],
+  ['.hermes/workspace/a/b/github_token.txt', FILE_DENY],
+  ['.hermes/workspace/a/b/x.sqlite', DIR_DENY], // kind=binary, never exempt
+  ['.hermes/workspace/a/b/.env.md', FILE_DENY],
+  ['.hermes/secrets/c.png', DIR_DENY],
+  ['.hermes/credentials/c.png', DIR_DENY],
+  ['.hermes/config.yaml', DIR_DENY],
+  ['.hermes/auth.json', DIR_DENY],
+  ['.hermes/workspace/c.bin', DIR_DENY],
+  ['.hermes/workspace/a/b/c.bin', DIR_DENY],
+  ['.hermes/workspace', DIR_DENY], // the directory name alone is not inside the exempt dir
+  ['.hermes/logs/workspace/a.log', DIR_DENY], // whitelisted name deeper than rel[1]
+  ['nested/.hermes/workspace/a/b/c.png', DIR_DENY], // .hermes not directly under an allow root
+]
+for (const [rel, msg] of OUTPUT_DENIED) {
+  test(`#184: ${rel} → denied with unchanged message`, () => {
+    const home = mkTmp('ekko-out-deny-')
+    try {
+      const p = join(home, rel)
+      mkdirSync(dirname(p), { recursive: true })
+      writeFileSync(p, /\.png$/.test(rel) ? PNG : 'FAKE-NOT-A-SECRET\n')
+      assert.equal(checkLocalPathAllowed(p, [home]), msg)
+      assert.throws(() => readLocalFile({ path: p, mode: 'meta' }, { allowRoots: [home] }), err => err.message === msg)
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+}
+
+test('#184: a symlink in workspace pointing at a credential file is refused after realpath', () => {
+  const home = mkTmp('ekko-out-link-')
+  try {
+    for (const rel of ['.hermes/config.yaml', '.hermes/secrets/c.png', '.ssh/id_ed25519']) {
+      mkdirSync(dirname(join(home, rel)), { recursive: true })
+      writeFileSync(join(home, rel), 'FAKE-NOT-A-SECRET\n')
+    }
+    mkdirSync(join(home, '.hermes/workspace/a/b'), { recursive: true })
+    const cases = [
+      ['.hermes/workspace/a/b/cfg.md', '.hermes/config.yaml'],
+      ['.hermes/workspace/a/b/shot.png', '.hermes/secrets/c.png'],
+      ['.hermes/workspace/a/b/key.txt', '.ssh/id_ed25519'],
+    ]
+    for (const [link, target] of cases) {
+      symlinkSync(join(home, target), join(home, link))
+      assert.equal(checkLocalPathAllowed(join(home, link), [home]), '', `${link} looks fine before realpath`)
+      assert.throws(() => readLocalFile({ path: join(home, link), mode: 'text' }, { allowRoots: [home] }), /安全/, link)
+    }
+  } finally { rmSync(home, { recursive: true, force: true }) }
 })

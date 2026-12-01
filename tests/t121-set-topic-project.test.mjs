@@ -24,6 +24,15 @@ import { registerMcpTools } from '../src/server/mcp-tools.mjs'
 import { registerAllRpcs } from '../src/server/rpc-handlers.mjs'
 import { buildChiefInstructions } from '../src/server/prompts.mjs'
 
+// #175: the SCOPE section is a short list now; its block runs from the 'PROJECT SCOPE:' line to the end of the section.
+function scopeBlock(text) {
+  const lines = String(text).split('\n')
+  const at = lines.findIndex(line => line.startsWith('PROJECT SCOPE:'))
+  if (at < 0) return undefined
+  const end = lines.indexOf('', at)
+  return lines.slice(at, end < 0 ? undefined : end).join('\n')
+}
+
 const contract = JSON.parse(readFileSync(new URL('../contracts/plugin.json', import.meta.url), 'utf8'))
 const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
 const MISMATCH = 'TOPIC_PROJECT_MISMATCH'
@@ -473,7 +482,7 @@ test('#121 instructions: every branch names set_topic_project and none sends the
     const detached = await chiefTopic('sess-detached', { title: '摘除过的话题' })
     await orch.updateTopicMeta(run, { topicId: detached.id, projectId: '' })
     const prompt = topic => buildChiefInstructions({ topic, firstCardBinds: orch.topicBindsOnFirstCard(topic), projects: [alpha], agents: [], activeTodos: [], chiefAgent: {}, settings: {}, memories: [] })
-    const scope = text => text.split('\n').find(line => line.startsWith('PROJECT SCOPE:'))
+    const scope = text => scopeBlock(text)
     const open = scope(prompt(ctx.topicOf(fresh.id)))
     const closed = scope(prompt(ctx.topicOf(detached.id)))
     const owned = scope(prompt(ctx.topicOf(topicA.id)))

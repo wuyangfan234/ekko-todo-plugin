@@ -98,26 +98,33 @@ export function defaultAllowRoots(extra = []) {
   return [...new Set(out)]
 }
 
-// Agent screenshots live in <allowRoot>/.hermes/cache/{scratch,images,screenshots}/**, so that one
-// .hermes segment is exempt for images only. Rule, with rel = relative(root, p) for an allow root
+// Agent output lives under a few <allowRoot>/.hermes/ directories, so for those paths that one
+// .hermes segment is exempt. Rule, with rel = relative(root, p) (lower-cased) for an allow root
 // containing p:
-//   rel[0] === '.hermes' && rel[1] === 'cache' && HERMES_CACHE_IMAGE_DIRS.has(rel[2])
-//   && rel.length >= 4 && isPreviewImage(p)
+//   cache:  rel[0] === '.hermes' && rel[1] === 'cache' && HERMES_CACHE_IMAGE_DIRS.has(rel[2])
+//           && rel.length >= 4 && isPreviewImage(p)                 (screenshots; images only)
+//   output: rel[0] === '.hermes' && HERMES_OUTPUT_DIRS.has(rel[1])
+//           && rel.length >= 3 && kindForPath(p) !== 'binary'       (evidence/reports; any preview type)
 // Pure path + type; file contents are never inspected. Returns the index of that .hermes segment
-// within the full path (or -1). Every other deny rule still applies inside the exempt directories.
+// within the full path (or -1). Only that one segment is skipped: every later segment still goes
+// through DENY_SEGMENTS / DENY_SEGMENT_PAIRS and the file name through DENY_FILE.
 const HERMES_CACHE_IMAGE_DIRS = new Set(['scratch', 'images', 'screenshots'])
+const HERMES_OUTPUT_DIRS = new Set(['workspace', 'reports', 'outputs', 'images'])
 function isPreviewImage(p) {
   const mime = mimeForPath(p)
   return mime.startsWith('image/') && extname(String(p || '')).slice(1).toLowerCase() !== 'svg'
 }
-function hermesCacheSegmentIndex(p, allowRoots) {
-  if (!isPreviewImage(p)) return -1
+function hermesExemptSegmentIndex(p, allowRoots) {
+  const image = isPreviewImage(p)
+  const previewable = kindForPath(p) !== 'binary'
+  if (!image && !previewable) return -1
   for (const root of allowRoots || []) {
     if (!within(p, root) || p === root) continue
     const rel = relative(root, p).split(/[\\/]+/).filter(Boolean).map(s => s.toLowerCase())
-    if (rel.length >= 4 && rel[0] === '.hermes' && rel[1] === 'cache' && HERMES_CACHE_IMAGE_DIRS.has(rel[2])) {
-      return String(root).split(/[\\/]+/).filter(Boolean).length
-    }
+    if (rel[0] !== '.hermes') continue
+    const cache = image && rel.length >= 4 && rel[1] === 'cache' && HERMES_CACHE_IMAGE_DIRS.has(rel[2])
+    const output = previewable && rel.length >= 3 && HERMES_OUTPUT_DIRS.has(rel[1])
+    if (cache || output) return String(root).split(/[\\/]+/).filter(Boolean).length
   }
   return -1
 }
@@ -126,7 +133,7 @@ function hermesCacheSegmentIndex(p, allowRoots) {
 function credentialDenyReason(p, allowRoots = []) {
   const parts = String(p || '').split(/[\\/]+/).filter(Boolean)
   const dirs = parts.slice(0, -1).map(s => s.toLowerCase())
-  const exempt = hermesCacheSegmentIndex(String(p || ''), allowRoots)
+  const exempt = hermesExemptSegmentIndex(String(p || ''), allowRoots)
   for (let i = 0; i < dirs.length; i++) {
     if (i === exempt) continue
     if (DENY_SEGMENTS.has(dirs[i])) return '出于安全考虑，不允许预览密钥/凭证目录中的文件'

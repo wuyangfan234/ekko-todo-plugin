@@ -42,7 +42,7 @@ import { resolveLaneModes, pickInitialLane, laneIndexFromScroll, PHONE_MAX_WIDTH
 import { matchesQuery, normalizeSearchQuery, todoSearchFields } from '../../shared/search-text.mjs'
 import { groupItems, useWorkspaceSearch } from '../workspace-search.jsx'
 import { LANE_LABEL, confirmLaneCounts, doneLaneWindow, laneEmptyHint, laneEmptyView } from '../trust-view.js'
-import { CARD_MOTION, cardMotionProps, diffBoardTransitions, pickBurstOrigin, planCelebration, planLaneEntrance } from '../motion.js'
+import { CARD_MOTION, cardMotionProps, completionBurstCandidates, diffBoardTransitions, pickBurstOrigin, planCelebration, planLaneEntrance } from '../motion.js'
 import { useCardMotion } from '../use-card-motion.js'
 import { ConfettiLayer } from './ConfettiBurst.jsx'
 
@@ -87,9 +87,11 @@ const LANE_IDS = COLUMNS.map(c => c.id)
 const DECISION_MOTION = cardMotionProps()
 
 /**
- * Point (relative to the board pane) a completion burst starts from: the card when it is on screen, else the
- * done lane, else the done tab of the phone strip. The card's place is read from its offsets, not from its
- * bounding box, which still sits in the old lane while the layout animation runs.
+ * Point (relative to the board pane) a completion burst starts from, always in the done lane (Todo #174): the
+ * card where it is laid out inside the done lane, else the done lane, else the done tab of the phone strip.
+ * The card is only looked up inside the done lane. Its place is read from its offsets up to the first offset
+ * parent outside its card slot: the slot carries the layout animation's transform, so its bounding box (and the
+ * card's) still sits in the old lane while the card flies over.
  */
 function burstOrigin(pane, anchorId) {
   if (typeof pane?.getBoundingClientRect !== 'function') return null
@@ -97,18 +99,33 @@ function burstOrigin(pane, anchorId) {
     const r = el?.getBoundingClientRect?.()
     return r && r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 28) } : null
   }
-  const candidates = []
-  const card = anchorId ? pane.querySelector?.('[data-testid="card-' + anchorId + '"]') : null
-  const host = card?.offsetParent
-  if (typeof host?.getBoundingClientRect === 'function') {
-    const hr = host.getBoundingClientRect()
-    candidates.push({
-      x: hr.left + card.offsetLeft + card.offsetWidth / 2,
-      y: hr.top + card.offsetTop - (host.scrollTop || 0) + card.offsetHeight / 2,
-    })
+  const lane = pane.querySelector?.('[data-testid="lane-done"]')
+  const laneRect = lane?.getBoundingClientRect?.() || null
+  const card = anchorId ? lane?.querySelector?.('[data-testid="card-' + anchorId + '"]') : null
+  let cardPoint = null
+  if (card) {
+    const slot = card.closest?.('.ot-card-slot') || card
+    let x = card.offsetLeft
+    let y = card.offsetTop
+    let host = card.offsetParent
+    while (host && host !== lane && slot.contains?.(host)) {
+      x += host.offsetLeft
+      y += host.offsetTop
+      host = host.offsetParent
+    }
+    if (typeof host?.getBoundingClientRect === 'function') {
+      const hr = host.getBoundingClientRect()
+      cardPoint = {
+        x: hr.left + (host.clientLeft || 0) - (host.scrollLeft || 0) + x + card.offsetWidth / 2,
+        y: hr.top + (host.clientTop || 0) - (host.scrollTop || 0) + y + card.offsetHeight / 2,
+      }
+    }
   }
-  candidates.push(centerOf(pane.querySelector?.('[data-testid="lane-done"]')))
-  candidates.push(centerOf(pane.querySelector?.('[data-testid="board-lane-tab-done"]')))
+  const candidates = completionBurstCandidates({
+    card: cardPoint,
+    lane: laneRect,
+    tab: centerOf(pane.querySelector?.('[data-testid="board-lane-tab-done"]')),
+  })
   return pickBurstOrigin(candidates, pane.getBoundingClientRect())
 }
 

@@ -353,3 +353,45 @@ RPC get-retention-status（只读，输入 null）输出 retentionStatusOutput�
 裁剪后的 diff 条目保留 path / additions / deletions，hunk 为空串并带 hunkTrimmed: true 与 note；裁剪后的 build chat 保留首条与最后 5 条（正文 ≤ 1000 字）并插入一条 retentionTrimmed: true 的系统说明。
 
 search-workspace 话题结果新增可选字段 messageSource（'hot' | 'cold'）：仅当 matchedField 为 messages 时出现，表示命中的消息在热表还是冷表（两边都命中取 hot，同一话题只出一条结果）。
+
+同一工具被拒连击停轮（#173）配置（plugin.json configSchema）：refusedToolLoopStop 布尔，默认 true（false = 回滚，不因此停轮）；refusedToolStreakLimit 整数，默认 3，范围 2–20（越界取边界），单位「次」：同一会话本轮内同一工具的结果连续这么多次恰为 `{"error": "<文本>"}` 且文本相同、中间没有其它工具结果时停轮。参数不参与判断。总管会话写一条以「检测到重复输出，已中止本轮」开头的话题通知；执行会话退回待派发（lastError 记原因，工作树与分支保留），审查会话退回待合并关口（不写审查结论）。停轮后同一会话 60 秒内不因同一原因再停，下一次 run.started 清零。只用内存状态，不改任何持久化字段。
+
+总管唤醒失败重试与关口重扫（#179）配置（plugin.json configSchema）：chiefWakeRetry 布尔，默认 true（false = 回滚：唤醒驱动的总管轮失败后不释放唤醒键、不重发，与旧行为一致）；为 true 时该轮失败且没有换模型重试，就从 wake_log 删除该唤醒键并在 30 秒、120 秒后各重发一次（单位秒，次数与退避固定不可配），第 3 次失败停止并在话题与卡片时间线写「自动唤醒连续 3 次失败（<最后错误>），已停止自动重试；发一条消息或点重试可继续。」；用户发消息、message_todo、startBuild（含卡片重试）清零计数。chiefGateResweepMinutes 整数，默认 10，范围 0–1440（越界取边界），单位「分钟」，0 = 关闭：开着 AUTO、有总管会话的话题里，卡停在总管关口（phase review / confirm，gateOwner chief）且 updated_at 超过这么久未动、总管空闲（无运行标记、未在启动、队列为空、宿主未报告在跑）时，对账循环用键 `<phase>:resweep:<todoId>:<时间桶>` 重新唤醒一次，不改 phase / gate 字段。chiefGateResweepMax 整数，默认 2，范围 1–10，单位「次」：同一关口（phase、gateKind、snapshotSha）最多重扫这么多次，之后写一行「已停止自动重扫」。计数与唤醒关联只在内存中，插件重载后丢失（由重扫兜底）；不新增、不修改任何持久化字段，wake_log 只多了按键删除一种写法。
+
+总管上下文预算与会话轮换（#178）：话题新增只读字段 chiefContext（列 topics.chief_context_json，TEXT NOT NULL DEFAULT '{}'，只增不改，旧行读为全 0，无需迁移）：sessionId 字符串（数字所属总管会话，'' = 无）；contextTokens 整数，单位 token，宿主自己的单次调用上下文数（run.completed / usage.updated 的 contextTokens / context_tokens；#181 起：只认这一种，大于声明窗口视为脏数据不采信；inputTokens 等是一轮所有调用之和，永不写入此字段，见 #181 chiefRotateOnWindowOverflow），每轮结束写一次，且仅当该会话仍是话题当前会话；contextLimit 整数，单位 token，宿主对该会话模型声明的窗口（/api/studio/sessions/context-length，按 sessions.get 报的 model/provider 查），0 = 取不到，此时永不轮换；contextPct 数值 0–100（一位小数），contextLimit 为 0 时为 0；updatedAt 毫秒；rotations 整数（因上下文换新会话的次数）；lastRotatedAt 毫秒（0 = 从未）；lastRotatedFrom 字符串（最近一次被归档的旧会话 id）。配置：chiefContextRotatePct 整数 0–95，默认 65，单位「%」，0 = 关闭（回滚）；chiefContextRotateTokens 整数 ≥0，默认 0（不用），单位 token，达到即轮换（仍要求有声明窗口）；chiefContextCarryMessages 整数 1–20，默认 6，携带包摘要的最近话题消息条数（每条一行 ≤160 字）。只在下一轮启动时判定，进行中的轮次绝不切换；建会话/注入/新会话首轮启动失败一律退回旧会话，话题写一行「上下文换新会话失败（…），继续使用当前会话；10 分钟后再试。」，不清话题、不动运行标记。
+
+同工具同参连续失败（#178）配置：repeatFailedToolHintLimit 整数 0–20，默认 2，单位「次」，0 = 关：同一工具 + 同一参数哈希的结果连续失败（JSON error 字符串、is_error、失败状态；抛错/超时同样以 JSON error 返回）达到即在该话题下一轮开头注入「工具 <name> 用相同参数已连续失败 N 次，结果不会变；换参数、换工具或停下来问用户。」；repeatFailedToolStopLimit 整数 0–20，默认 3，0 = 关，非 0 时至少 2：达到即按 #173 路径停轮（共用 refusedToolLoopStop 开关与 60 秒冷却，新错误类别 repeat-failed-tool）。失败判定同时认宿主包装形状 `<untrusted_tool_result …>…</untrusted_tool_result>`（包装正文先做一次实体反转义 &quot; &#39; &lt; &gt;，最后 &amp;；再在正文内按大括号配对找第一个 error 为非空字符串的 JSON 对象；正文里只出现 error/failed 字样或 "error": null 不算失败），#179 的 lastTool 失败原因提取走同一函数。恰为 {"error": "…"} 的 #173 拒绝行不计入停轮计数，仍由 refusedToolStreakLimit 决定。只用内存状态，不改持久化字段。
+
+总管可靠性（#181）配置（plugin.json configSchema）。A–E 只在内存生效，不改表、不改契约结构、无需迁移；F 新增 pending_settles 表（只增不改旧表，字段见下文），回滚 0.9.91 时该表闲置：
+- chiefEventIngest 布尔，默认 true：总管会话的 chat.message.created 与 chat.run.completed 事件自带的消息（角色、正文、宿主消息 id）直接落进话题，按宿主消息 id 幂等；工具结果事件不落、不读转录；事件无正文、无宿主 id 或正文被宿主截断（content_truncated）时退回读转录。false = 回滚（每条消息事件都读转录）。
+- transcriptSyncNotice 布尔，默认 true：读转录失败（宿主拒绝 failed / 返回过大 too_large）每个话题每小时至多写一条系统消息「话题记录同步失败（<原因>），总管的最新回复可能未显示；可稍后重试或点刷新。」；每次失败都写日志（同会话每 60 秒至多一条）；宿主不提供接口（unsupported）只记日志；调用成功但宿主返回空（empty，如会话已删）只记一次日志、不提示、不标过大、不轮换；读成功只解除「失败中」状态，不清一小时冷却（成功失败交替也是每小时至多一条）。只有明确的体积错误（413、too large、字符串长度溢出、exceed 与 size/length/bytes/limit of N 同现）才判 too_large；判不出来一律归 failed（只记日志+提示），因为 too_large 会触发换会话。返回过大的会话后台同步 5 分钟内不再重读（手动深同步不受限）。false = 只记日志。
+- chiefCatchUpSync 布尔，默认 true：对账节奏里对未归档、有总管会话、未在运行且本轮对账未探测过的话题，用 sessions.get 的 message_count 与上次同步成功时记下的条数比较，变多（或插件重载后无记录）才读一次转录；每轮至多 3 个话题、每话题每 60 秒至多一次；宿主不给条数则跳过。false = 关。
+- chiefRotateOnOversizedTranscript 布尔，默认 true：会话转录读不动（被判过大，或宿主忽略 limit 且一页≥transcriptOversizedRows 行）时，下一轮起轮前按 #178 路径强制换新会话一次（不看百分比，也不要求声明窗口）。false = 关。
+- chiefRotateOnWindowOverflow 布尔，默认 false（需显式打开）：一轮结束时 inputTokens 大于宿主声明的上下文窗口，下一轮起轮前按 #178 路径换新会话一次。判据语义未证实，默认关闭：summary.input_tokens 是单次调用还是一轮总和尚无真实事件样本（若为总和，10 次 × 20k 就会在上下文仅 15% 时误换）；打开前需先捕获一条真实 chat.run.completed 事件确认 summary.input_tokens 的含义。与按比例轮换（只用单次调用的 contextTokens）互相独立。未声明窗口不判。
+- chiefRotateOnMessageCount 整数 0–1000000，默认 600，单位「条消息」，0 = 关：起轮前（与其他轮换判定同一位置）用 sessions.get 读话题当前总管会话的 message_count（3 秒预算），≥ 该值即按 #178 路径换新会话一次，话题写「旧会话已累积 N 条消息，已换新会话继续；旧会话已归档。」；宿主不给 message_count 则不触发（不猜）。依据：现网出事会话 733 条。
+- transcriptOversizedRows 整数 50–100000，默认 400，单位「行」：请求 80 行时宿主一页返回达到该行数即判会话过大。
+- chiefBuildingResweepMinutes 整数 0–1440，默认 15，单位分钟，0 = 关：building / reviewing 且关口不属用户的卡，在 AUTO 话题、总管空闲、卡片超过该时长未变、执行/审查会话该时长内无事件且宿主确认未在工作（无法确认则不判，交给停滞看门狗）时，对账唤醒总管（reason stall_resweep，唤醒词带阶段、最近错误与处置指引）；键沿用 #179 时间桶 `<phase>:resweep:<todoId>:<桶>`，每轮次（阶段+会话+run id）至多 chiefGateResweepMax 次，之后时间线写一次「停滞重扫已唤醒总管 n 次…已停止自动重扫」；不写任何阶段或关口字段。
+- settleResumeOnReload 布尔，默认 true（F）：插件重载不吞在飞结算，记录写在 pending_settles 表（字段见下）。门禁中止（aborted、rc=130）永不写入 testRc、不改卡片阶段，只写时间线「门禁被插件重载中止，重载后重跑」并保留记录。新实例在对账开头续结算，并在库里认领（同卡 10 秒内只认一次），超过 24 小时或已满 3 次则写一行时间线说明后停止；卡片出现新一轮运行（发消息、重试、重派）即结束该记录。false = 关（旧行为：结算被丢弃，只有停滞看门狗兜底）。
+
+待结算表 pending_settles（#181 F，新增表，CREATE TABLE IF NOT EXISTS，不改任何旧表；每卡至多一行；结算结束或卡片出现新一轮运行即删除）：
+- todo_id TEXT 主键，必填：卡片 id。
+- user_id TEXT、profile TEXT，必填：run.identity 分区。
+- session_id TEXT，默认 ''：本轮执行/审查会话 id。
+- run_id TEXT，默认 ''：本轮 run id（与 session_id、phase 一起定义「同一轮」，三者任一变化即视为新一轮、计数归零）。
+- phase TEXT，默认 'building'：本轮所处阶段，building 或 reviewing。
+- stage TEXT，默认 'gate'：gate = 门禁开跑前预写 / 门禁被中止；finalize = 已拿到真实门禁结果、正在写卡；expired = 记录超过 24 小时，不再自动续；stopped = 已自动续满 3 次。expired / stopped 的行保留，防止别的路径自己再结算这一轮。
+- tail TEXT，默认 ''，至多 500 字符：本轮工作树指纹 `<head sha>:<tree sha>`。
+- attempts INTEGER，默认 0，范围 0–3：已自动续结算次数；被不满 10 秒的下一次重载打断的那次退还。
+- note TEXT，默认 ''，至多 500 字符：reload / aborted / rc=N。
+- created_at、updated_at INTEGER，必填，单位毫秒；resumed_at INTEGER，默认 0，单位毫秒：最近一次续结算认领时间（同卡 10 秒内只能认领一次）。
+
+「这条回复还在同步」自动重试与取证（#182）：
+- plugin.json configSchema heldReplyRetrySchedule 布尔，默认 true：回复暂存期间页面在回合结束后 2.5/6/10/15/22/30/40/55/70/85 秒各同步一次（不带 deep），一次只跑一个，首个「已保存」即停；快照未应用（applied=false）或出错按未解决处理继续下一档。false = 回滚到旧的 2.5 秒、6 秒两次。页面在第一次出现暂存回复时从 get-held-reply-trace 读一次（挂载时不发），读不到按 true。8 秒显示「还在同步」、90 秒转 unmatched 的阈值不变，服务端同步链路不变。
+- 同轮次兜底：严格匹配留下尾巴时，本轮（宿主 id 大于回合边界，否则 createdAt ≥ startedAt−5 秒）任一 Chief 消息与剩余流式文本归一化（去 Markdown 标记与空白）后满足其一即视为已保存：字符二元组 Dice 相似度 ≥ 0.9；是流式文本前缀、≥ 400 字符且有截断证据（原文 ≥ 20000 字符即宿主截断长度，或 ≥ 归一化流式文本的 50%；已保存的过程说明只是开头、远不到一半，不算，未保存的答复仍显示为「还在同步」）；长度 ≥ 流式的 90% 且首尾各 60 字符一致。严格匹配漏掉的消息三条都试；严格匹配到的最后一条只认前缀那条（避免「长过程说明 + 未保存的短结论」被相似度吞掉）。本轮没有任何新 Chief 消息时仍为 missing-on-server。
+- RPC record-held-reply-trace（输入 { entry }，输出 { size }，size 0–50）与 get-held-reply-trace（只读，输入 null，输出 { entries ≤50 条、旧在前, retryScheduleEnabled }）。entry 必填 at（Unix 毫秒）、event（turn.end / held.pending / held.retry / held.retry.result / held.unmatched / held.cleared）、topicId（≤120 字符）、streamChars（字符数）、waitedMs（回合结束后毫秒数）；可选 savedHit、applied（仅 retry.result）、attempt（自动重试第几次，从 1 起）、source（auto / manual）。其他字段一律拒绝，不含任何消息正文。服务端按 run.identity 的用户+profile 各留最新 50 条、最多 16 组，只在内存，插件重载即清空，不写库。页面另在 window.__ekkoHeldReplyTrace 常驻同样的 50 条，不需要开 ekko_todo_debug_stream。
+
+消息落位与顺序自愈（#183）：
+- 新消息只追加：带数字宿主 id 的消息，若 createdAt ≥ 话题（热表+冷表）最新 created_at − 5 秒，即为新消息，seq = 最大 seq + 1，不挪动任何行；只有宿主 id 更大、且比它早不超过 30 分钟的行（同一轮内的宿主序倒置，#139）才让它插到前面。更早的大 id 行（另一套 id 空间写入的、过期的）一律跳过。createdAt 早于话题最新行 5 秒以上的是补历史，仍按宿主 id 插入。pending_bind 的配对与消耗不变，无存储字段变化。
+- plugin.json configSchema topicSeqSelfHeal 布尔，默认 true：插件加载时，对「有 chief 行、最后一条 chief 之后还有 human 行（send_error 为空，冷表也算）、且最后 chief 之后多于 20 行」的话题，若按 (created_at, rowid) 排序会让最后一条 chief 后移，就按该顺序把整个话题（含冷表行）重排为 1..N，并追加一条 system 行「已修正消息顺序…」、写插件日志。其余话题（含已按时间排好、末尾只是一条没回答的问题）一行都不写；第二次加载也不写。false = 不做加载时自愈。
+- RPC audit-topic-seq（只读，输入 null）：输出 { checkedTopics, topics, selfHeal }。topics 为调用者 run.identity 下「最后 chief 之后还有 human」的话题，按 offset 从大到小：topicId、title（缺省 ''）、maxSeq、lastChiefSeq（≥1）、offset = maxSeq − lastChiefSeq、humansAfterLastChief（≥1）、buried（offset > 20）。selfHeal：enabled、healedTopics、writes（本次加载自愈写入行数，正常库为 0）。
+- 离线脚本 scripts/repair-topic-transcript.mjs：默认写空 host_message_id，按「种类 + 去空白归一化文本 + 10 分钟内」去重，早于话题最老热行的宿主行不处理。--trust-host-ids 才写宿主行号，且每条都须严格落在时间上前后两条话题行的数字宿主 id 之间，任一条不满足整批拒绝（退出码 1）。--json 输出计划/结果；运行结束打印话题尾部 5 行。脚本不触发自愈。

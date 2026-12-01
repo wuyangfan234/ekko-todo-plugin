@@ -1012,11 +1012,16 @@ export function observeChiefHostMemory(tracker, toolName, { rawArgs = '' } = {})
 
 /** The sentence every refusal and correction carries. */
 export const CHIEF_MEMORY_USE_BRIEF = '用 update_topic_brief 记'
-const MEMORY_WHERE = `进度/状态${CHIEF_MEMORY_USE_BRIEF}（goal / progress / next / waiting_on_you / blocked）；长期团队规则用 manage_memory；宿主记忆只作只读参考`
+/**
+ * #171: what to do when a record cannot be written. The Chief prompt, the refusal and the correction carry
+ * this same text, so the model gets one chain wherever it reads it.
+ */
+export const CHIEF_MEMORY_FALLBACK = '写不进去时按顺序降级：① 先 update_topic_brief；② 属于长期规则的再 manage_memory（scope 按落点：chief / project / agent）；③ 两条都写不进去（工具报错或被拒）→ 在回复里用一行「待记：<内容>」如实告诉用户，不要反复重试同一个被拒的工具'
+const MEMORY_WHERE = `进度/状态${CHIEF_MEMORY_USE_BRIEF}（goal / progress / next / waiting_on_you / blocked）；长期团队规则用 manage_memory（本插件约定 scope=chief，项目约束 scope=project + scope_id=项目 id，Agent 约束 scope=agent + scope_id=Agent id；先 list_memories 查重，已有就带 memory_id 更新）；宿主记忆只作只读参考`
 
 /** Text the model receives as the tool result when the hook refuses the call. */
 export function formatChiefHostMemoryDeny(tool = 'memory') {
-  return `已拒绝：总管不能调用宿主 ${tool || 'memory'}，本次调用没有执行、没有写入任何内容。${MEMORY_WHERE}。不要重试这个工具。`
+  return `已拒绝：总管不能调用宿主 ${tool || 'memory'}，本次调用没有执行、没有写入任何内容。${MEMORY_WHERE}。${CHIEF_MEMORY_FALLBACK}。不要重试这个工具。`
 }
 
 /** Automatic corrections per topic in a row (a turn without a host memory call resets the count). */
@@ -1027,6 +1032,7 @@ export function formatChiefMemoryCorrection(tool = 'memory') {
   return [
     `[系统 · 纠偏] 你上一轮调用了宿主 ${tool || 'memory'}。总管不使用宿主记忆：它是用户所有会话共用的，不是这个话题的进度本。`,
     `${MEMORY_WHERE}。`,
+    `${CHIEF_MEMORY_FALLBACK}。`,
     `现在把刚才想记的内容${CHIEF_MEMORY_USE_BRIEF}（调用 ${chiefToolName('update_topic_brief')}），然后接着做原来的事。不要再调用宿主 memory，也不要去修改或删除已经写进去的条目。`,
   ].join('\n')
 }

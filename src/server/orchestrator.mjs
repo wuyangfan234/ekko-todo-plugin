@@ -51,7 +51,7 @@ import { clipChars, runDeterministicTestGate } from './gate-runner.mjs'
 import { createRunEndQueue, isRunEndEvent } from './run-end-queue.mjs'
 import { RUN_FLAG_STALE_MS, shouldEndStaleRunFlag, todoProbeDecision, topicProbeDecision } from './run-liveness.mjs'
 import { readableLaunchFailure } from './launch-failure.mjs'
-import { DESCRIBE_ONLY_LIMIT, detectChiefLoop, formatLoopStopNotice, isDescribeTool, isLoopStopNotice, isSchemaOnlyTool } from '../shared/loop-guard.mjs'
+import { DESCRIBE_ONLY_LIMIT, REFUSED_TOOL_STREAK_LIMIT, REPEAT_FAILED_TOOL_HINT_LIMIT, REPEAT_FAILED_TOOL_STOP_LIMIT, detectChiefLoop, detectRefusedToolStreak, detectRepeatFailedToolStreak, formatLoopStopNotice, formatRepeatFailedToolHint, isDescribeTool, isLoopStopNotice, isSchemaOnlyTool, toolFailureTextOf } from '../shared/loop-guard.mjs'
 import { checkModelInCatalog, normalizeModelRef } from '../shared/model-ref.mjs'
 import { DEFAULT_AGENT_TURNS, hostTurnBudget, turnRunOptions } from '../shared/turn-budget.mjs'
 import { MAX_DELIVERABLE_CHARS, hasTextDeliverable, inferTodoKind, isNoCodeKind, isSubstantiveReport } from '../shared/todo-kind.mjs'
@@ -78,6 +78,7 @@ import {
   workerFinalReport,
   buildReviewPrompt,
   buildAutomatedWakePrompt,
+  buildChiefCarryPack,
   formatTodoDigest,
 } from './prompts.mjs'
 
@@ -477,7 +478,7 @@ function guardDisposedDb(db, isDisposed) {
  */
 export const CHIEF_QUESTION_TIMEOUT_MS = 15 * 60 * 1000
 
-export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, pluginVersion = '', settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3000, instructionDedupeMs = 60000, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5000, mergeWorktreeBranchImpl = mergeWorktreeBranch, chiefQuestionTimeoutMs = CHIEF_QUESTION_TIMEOUT_MS }) {
+export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, pluginVersion = '', settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3000, instructionDedupeMs = 60000, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5000, mergeWorktreeBranchImpl = mergeWorktreeBranch, chiefQuestionTimeoutMs = CHIEF_QUESTION_TIMEOUT_MS, testGateImpl = runDeterministicTestGate }) {
   let hostStartupCheck = null
   const setStartupCheck = snapshot => { hostStartupCheck = snapshot || null }
   // #68: lifecycle of this instance. `disposeController` aborts the test gates it started; `inflightMerges`
@@ -537,6 +538,135 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // event since then resolves it as not delivered (the wake goes back to the queue, the bubble gets a reason).
   const detachedLaunches = new Map()
   const DETACHED_LAUNCH_GRACE_MS = Math.max(0, Number(config.detachedLaunchGraceMs ?? 30000))
+  // #173: one tool refused this many times in a row (no other tool in between) stops the run of a Chief, build
+  // or review session (see detectRefusedToolStreak). Plugin config `refusedToolLoopStop: false` turns it off
+  // (rollback); `refusedToolStreakLimit` sets the count (integer 2–20, default 3). After a stop the same session
+  // is not stopped again for this reason within REFUSED_TOOL_STOP_COOLDOWN_MS.
+  const REFUSED_TOOL_LOOP_STOP = config.refusedToolLoopStop !== false
+  const REFUSED_TOOL_LIMIT = Math.min(20, Math.max(2, Math.floor(Number(config.refusedToolStreakLimit) || REFUSED_TOOL_STREAK_LIMIT)))
+  const REFUSED_TOOL_STOP_COOLDOWN_MS = 60 * 1000
+  const refusedToolStoppedAt = new Map() // sessionId -> clock() of the last refused-tool stop
+  const refusedReviewUnmovedNoted = new Set() // `${todoId}:${sessionId}`: the "stopped, card not moved" line was written
+
+  // #179: a card waiting at a gate died with the Chief turn its wake started: the wake key was claimed before
+  // the run and never given back, and nothing sent the wake again. Now the wake keys a Chief run carries are
+  // known (memory only): wakePending holds the wakes that sit in topic_queue, wakeInFlight the wakes of the run
+  // under way (taken by the run end, see acceptRunEnd). A failed wake run gives its keys back and the wake is
+  // sent again after 30 s, then 120 s; the third failure stops and says so in the topic and on the card.
+  // A user message, message_todo and a new build start clear the count. Plugin config `chiefWakeRetry: false`
+  // turns this off (rollback: a failed wake run ends the wake as before).
+  const CHIEF_WAKE_RETRY = config.chiefWakeRetry !== false
+  const CHIEF_WAKE_RETRY_DELAYS_MS = [30 * 1000, 120 * 1000]
+  const CHIEF_WAKE_MAX_FAILURES = CHIEF_WAKE_RETRY_DELAYS_MS.length + 1
+  const wakePending = new Map() // topicId -> [wake] (wake: { wakeKey, todoId, topicId, userId, profile, reason, phase, gateKind })
+  const wakeInFlight = new Map() // topicId -> { sessionId, wakes: [wake] }
+  const wakeRetries = new Map() // `${topicId}|${todoId}` -> { failures, nextAt, stopped, lastError, wake }
+  // #179 (C): a card at a Chief gate of an AUTO topic whose Chief is idle, unchanged for chiefGateResweepMinutes
+  // (default 10, 0 = off), is woken again; at most chiefGateResweepMax times (default 2) per gate.
+  const configInt = (value, min, max, fallback) => {
+    const n = Math.floor(Number(value))
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
+  }
+  const GATE_RESWEEP_MS = configInt(config.chiefGateResweepMinutes ?? 10, 0, 1440, 10) * 60 * 1000
+  const GATE_RESWEEP_MAX = configInt(config.chiefGateResweepMax ?? 2, 1, 10, 2)
+  const gateResweeps = new Map() // todoId -> { gateKey, count, lastAt, stopNoted }
+  const stallResweeps = new Map() // #181 (E): todoId -> { gateKey: phase:session:runId, count, lastAt, stopNoted }
+  // #178 (B): one tool called with the same arguments and failing again and again (any failure shape, see
+  // detectRepeatFailedToolStreak). At repeatFailedToolHintLimit (default 2, 0 = off) the next Chief turn of the topic
+  // starts with a hint; at repeatFailedToolStopLimit (default 3, 0 = off, else 2–20) the run is stopped through the
+  // #173 path (same refusedToolLoopStop switch, same cooldown), as a Chief, build or review session. Either limit at
+  // 0 leaves #173's refused streak exactly as it was. Memory only.
+  const REPEAT_FAILED_HINT_LIMIT = configInt(config.repeatFailedToolHintLimit ?? REPEAT_FAILED_TOOL_HINT_LIMIT, 0, 20, REPEAT_FAILED_TOOL_HINT_LIMIT)
+  const REPEAT_FAILED_STOP_LIMIT = (() => {
+    const n = configInt(config.repeatFailedToolStopLimit ?? REPEAT_FAILED_TOOL_STOP_LIMIT, 0, 20, REPEAT_FAILED_TOOL_STOP_LIMIT)
+    return n === 0 ? 0 : Math.max(2, n)
+  })()
+  const repeatFailHints = new Map() // topicId -> { sessionId, verdict }: the hint the next Chief turn starts with
+  // #178 (A): context rotation of a topic's Chief session between turns (see maybeRotateChiefSession).
+  // chiefContextRotatePct: 0–95 (default 65, 0 = off); chiefContextRotateTokens: absolute tokens (0 = not used);
+  // chiefContextCarryMessages: how many recent topic messages the carry pack summarises (1–20, default 6).
+  const CONTEXT_ROTATE_PCT = configInt(config.chiefContextRotatePct ?? 65, 0, 95, 65)
+  const CONTEXT_ROTATE_TOKENS = configInt(config.chiefContextRotateTokens ?? 0, 0, 100000000, 0)
+  const CONTEXT_CARRY_MESSAGES = configInt(config.chiefContextCarryMessages ?? 6, 1, 20, 6)
+  const contextLimitCache = new Map() // `${sessionId}|${model}|${provider}` -> context window the host declared
+  const lastContextTokens = new Map() // sessionId -> the host's newest contextTokens of the running turn (usage.updated)
+  const rotationFailedAt = new Map() // old sessionId -> ms of a failed rotation (no retry for CONTEXT_ROTATE_RETRY_MS)
+  const CONTEXT_ROTATE_RETRY_MS = 10 * 60 * 1000
+  // #181: Chief reliability.
+  // A — chiefEventIngest (default on): a chat.message.created / run-end event of a Chief session that carries the
+  //     message itself (role, text, host message id) is written into the topic from the event; the transcript is
+  //     read only when the event carries no usable text (the host may answer a transcript read with the whole
+  //     session, see B). false = rollback (every message.created reads the transcript, as before).
+  // B — transcriptSyncNotice (default on): a failed transcript read writes one system line per topic per
+  //     TRANSCRIPT_NOTICE_MS; every failure is logged (one line per session per TRANSCRIPT_WARN_MS).
+  // C — chiefCatchUpSync (default on): the reconcile pass compares the host's message_count of every live Chief
+  //     session (idle topics included) with the count last synced and syncs only when it grew; at most
+  //     CATCH_UP_PER_TICK topics per pass, each at most once per CATCH_UP_TOPIC_MS.
+  // D — chiefRotateOnOversizedTranscript (default on): a Chief session whose transcript is too large to read is
+  //     rotated before its next turn (the #178 path), whatever its context percent.
+  // E — chiefBuildingResweepMinutes (default 15, 0 = off): a building / reviewing card of an AUTO topic whose
+  //     worker session is not working and whose Chief is idle wakes the Chief (the #179 resweep counts and keys).
+  const CHIEF_EVENT_INGEST = config.chiefEventIngest !== false
+  const TRANSCRIPT_SYNC_NOTICE = config.transcriptSyncNotice !== false
+  const CHIEF_CATCH_UP_SYNC = config.chiefCatchUpSync !== false
+  const ROTATE_ON_OVERSIZED = config.chiefRotateOnOversizedTranscript !== false
+  // #181 (D, review): a run whose input tokens exceed the declared window rotates the session before its next turn.
+  // OPT-IN (default off): whether summary.input_tokens is one call or the sum of a run is not proven by a captured
+  // run.completed event; as a sum (#178) it would rotate a session at 15 % context. Turn on only after checking.
+  const ROTATE_ON_WINDOW_OVERFLOW = config.chiefRotateOnWindowOverflow === true
+  // #181 (D, review 2): an observable trigger that needs no guess: the host's message_count of the Chief session
+  // (sessions.get, the number C already reads) at or above this rotates before the next turn. Live case: 733.
+  // 0 = off. No count from the host = no judgment.
+  const ROTATE_MESSAGE_COUNT = configInt(config.chiefRotateOnMessageCount ?? 600, 0, 1000000, 600)
+  const BUILDING_RESWEEP_MS = configInt(config.chiefBuildingResweepMinutes ?? 15, 0, 1440, 15) * 60 * 1000
+  const TRANSCRIPT_NOTICE_MS = 60 * 60 * 1000
+  const TRANSCRIPT_WARN_MS = 60 * 1000
+  // A host page holding more rows than this, although fewer were asked for, is a transcript too large to read.
+  const TRANSCRIPT_OVERSIZED_ROWS = configInt(config.transcriptOversizedRows ?? 400, 50, 100000, 400)
+  const CATCH_UP_PER_TICK = 3
+  const CATCH_UP_TOPIC_MS = 60 * 1000
+  const TOO_LARGE_BACKOFF_MS = 5 * 60 * 1000
+  const transcriptWarnedAt = new Map() // sessionId -> ms of the last transcript-failure log line
+  const transcriptNoticeAt = new Map() // topicId -> ms of the last "sync failed" topic line
+  const transcriptLimitIgnored = new Set() // sessionIds whose host page ignored `limit` (logged once)
+  const oversizedTranscripts = new Map() // sessionId -> { at, reason }: rotate before the next turn (D)
+  const windowOverflows = new Map() // sessionId -> { tokens, limit }: a run's input sum exceeded the window (D)
+  const transcriptFailing = new Set() // topicIds whose last transcript read failed (B; cleared by a good read)
+  const transcriptEmptyLogged = new Set() // sessionIds whose empty host answer was logged (B)
+  const hostCountSynced = new Map() // topicId -> { sessionId, count }: host message_count of the last good sync (C)
+  const catchUpCheckedAt = new Map() // topicId -> ms of the last catch-up look (C)
+  // #181 (F): a settle under way when the instance goes away (dispose = Studio reloaded the plugin, e.g. a file of
+  // the dev directory changed) is not lost. Before its test gate starts the card gets a pending_settles row (stage
+  // gate; finalize once the result is being written); dispose writes the aborted gate onto the card's timeline; an
+  // aborted gate never reaches testRc (no false failure); the next instance resumes the settle, claimed in the
+  // database once per RELOAD_STORM_MS (at most PENDING_SETTLE_MAX times, within PENDING_SETTLE_TTL_MS; a resume a
+  // storm reload cuts off is not counted). settleResumeOnReload: false = off.
+  const SETTLE_RESUME = config.settleResumeOnReload !== false
+  const PENDING_SETTLE_TTL_MS = 24 * 60 * 60 * 1000
+  const PENDING_SETTLE_MAX = 3
+  const RELOAD_STORM_MS = 10 * 1000
+  const instanceStartedAt = clock()
+  const resumedThisInstance = new Set() // todoIds whose pending settle this instance already resumed
+  // todoIds whose pending row this instance wrote: its own settles take them as before (run-end / reconcile);
+  // only rows left by an earlier instance are resumed (and keep the other paths off).
+  const ownPendingRows = new Set()
+  function writePending(userId, profile, round) {
+    db.upsertPendingSettle(userId, profile, round, clock())
+    ownPendingRows.add(round.todoId)
+    if (ownPendingRows.size > 500) ownPendingRows.delete(ownPendingRows.values().next().value)
+  }
+  const GATE_RELOAD_LINE = '门禁被插件重载中止，重载后重跑'
+
+  function refusedToolStopAllowed(sessionId) {
+    const at = refusedToolStoppedAt.get(sessionId)
+    return !(at !== undefined && clock() - at < REFUSED_TOOL_STOP_COOLDOWN_MS)
+  }
+
+  function noteRefusedToolStop(sessionId) {
+    refusedToolStoppedAt.delete(sessionId)
+    refusedToolStoppedAt.set(sessionId, clock())
+    if (refusedToolStoppedAt.size > 400) refusedToolStoppedAt.delete(refusedToolStoppedAt.keys().next().value)
+  }
 
   // #158: who ended a call. `client-abort`: the plugin call that carried the request ended (browser closed the
   // RPC, or the plugin instance was disposed); `host-timeout`: a timeout (the 120 s RunContext budget, or the
@@ -949,7 +1079,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (!entry || entry.userId !== userId || entry.profile !== profile) return false
     if (clock() - entry.at < DETACHED_LAUNCH_GRACE_MS) return false
     detachedLaunches.delete(topicId)
-    if (entry.wakeText) db.enqueueTopicItem(userId, profile, topicId, { kind: 'wake', text: entry.wakeText })
+    if (entry.wakeText) {
+      db.enqueueTopicItem(userId, profile, topicId, { kind: 'wake', text: entry.wakeText })
+      // #179: the wake went back to the queue; the key goes with it (the drain that sends it carries it).
+      for (const w of takeInFlightWakes(topicId, entry.sessionId)) noteQueuedWake(topicId, w)
+    }
     if (entry.bubbleId) db.setTopicMessageSendError(userId, profile, topicId, entry.bubbleId, '启动请求断开后，宿主没有确认收到这条消息，请重发')
     try { log?.warn?.(`Detached Chief launch was not confirmed by the host: topicId=${topicId} sessionId=${entry.sessionId}`, { topicId, sessionId: entry.sessionId, runId: lastRunIdBySession.get(entry.sessionId) || '', requeuedWake: Boolean(entry.wakeText) }) } catch {}
     emitUpdated(run, `chief.launch.unconfirmed:${topicId}`)
@@ -1356,6 +1490,16 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     } catch {
       return { available: false, memory: '', user: '', soul: '', entryCount: 0 }
     }
+  }
+
+  /**
+   * #171: the host memory excerpt for a Chief prompt. One gate for every prompt the Chief gets (first run and
+   * model-failover retry): the injectHostMemory switch and the Chief's own memory switch; '' otherwise.
+   */
+  async function chiefHostMemorySnippet(run, settings, chiefAgent) {
+    if (!settings?.chiefAuthority?.injectHostMemory || !chiefAgent?.memoryEnabled) return ''
+    const hm = await readHostMemory(run)
+    return hm.available && hm.memory ? hm.memory.slice(0, 1200) : ''
   }
 
   async function getSnapshot(run, opts = null) {
@@ -2743,7 +2887,216 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
-  async function launchChiefRunWithFailover(run, { userId, profile, topic, chiefAgent, promptText, attachments = [], instructions, activeProject, forceNewSession = false, digestAsOf = 0 }) {
+  // ── #178 (A): context budget and session rotation ─────────────────────────────────────────────────────────
+  // The topic keeps the host's own context number of its Chief session at the end of each turn, next to the
+  // context window the host declares for that session's model (GET /api/studio/sessions/context-length). When
+  // the next turn of the topic is started and the record of the CURRENT session is at or above
+  // chiefContextRotatePct (or chiefContextRotateTokens), the turn goes to a fresh Chief session (same agent, same
+  // model config) that starts with a carry pack; the old session is archived (not deleted) once the launch was
+  // accepted. Never during a run. Without a declared window nothing is rotated (no guessed window).
+
+  /** The context window the host declares for the session's model, or 0 when unknown. Cached per session/model. */
+  async function readChiefContextLimit(run, sessionId) {
+    if (!sessionId || typeof run?.host?.request !== 'function') return 0
+    const detail = hasHostMethod(run?.host, ['sessions', 'get'])
+      ? await valueWithin(safeHostSessionCall(run?.host, 'get', [sessionId], null), 3000, null)
+      : null
+    const rec = detail?.session && typeof detail.session === 'object' ? detail.session : detail
+    const model = typeof rec?.model === 'string' ? rec.model.slice(0, 200) : ''
+    const provider = typeof rec?.provider === 'string' ? rec.provider.slice(0, 200) : ''
+    // No model named: the host would answer for the profile's default model, which is a guess for this session.
+    if (!model) return 0
+    const key = `${sessionId}|${model}|${provider}`
+    if (contextLimitCache.has(key)) return contextLimitCache.get(key)
+    const query = { model, ...(provider ? { provider } : {}) }
+    const res = await valueWithin(run.host.request('/api/studio/sessions/context-length', { query }), 3000, null)
+    const len = Math.floor(Number(res?.context_length ?? res?.contextLength ?? 0))
+    const limit = Number.isFinite(len) && len > 0 ? len : 0
+    if (limit) {
+      contextLimitCache.set(key, limit)
+      if (contextLimitCache.size > 400) contextLimitCache.delete(contextLimitCache.keys().next().value)
+    }
+    return limit
+  }
+
+  /**
+   * The numbers a run-end or usage event carries: { context, input } (0 = none).
+   * #181 (D): `context` = `contextTokens` / `context_tokens` in any layer — the size of ONE model call, the only
+   * number the percent rule uses. `input` = `inputTokens` / `input_tokens` / `promptTokens` / `prompt_tokens` —
+   * the SUM over all model calls of a run (#178): never a percent; only the window-overflow trigger reads it.
+   */
+  function contextReadingOfEvent(data = {}, payload = {}) {
+    const layers = [data, payload, data?.usage, payload?.usage, data?.summary, data?.chat?.summary, data?.run_usage, payload?.run_usage]
+      .filter(o => o && typeof o === 'object')
+    const pick = keys => {
+      for (const src of layers) {
+        for (const k of keys) {
+          const n = Math.floor(Number(src[k] ?? 0))
+          if (Number.isFinite(n) && n > 0) return n
+        }
+      }
+      return 0
+    }
+    return {
+      context: pick(['contextTokens', 'context_tokens']),
+      input: pick(['inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens']),
+    }
+  }
+
+  /** At a Chief turn end: store the context use of the session, only while it is still the topic's session. */
+  // #181 (D): two independent triggers, neither borrows the other's number.
+  //   percent (main): `contextTokens` (per call) / declared window, stored in chiefContext (#178 rule).
+  //   overflow (net): `inputTokens` (sum of the run) above the declared window = the run outgrew the window:
+  //   rotate once before the next turn. The sum is never stored as context use (6 calls x 25k is not 75 %).
+  async function recordChiefContext(run, { userId, profile, topicId, sessionId, contextTokens = 0, inputTokens = 0 }) {
+    if ((!contextTokens && !inputTokens) || !sessionId) return null
+    const topic = db.getTopic(userId, profile, topicId)
+    if (!topic || topic.chiefSessionId !== sessionId) return null
+    const contextLimit = await readChiefContextLimit(run, sessionId).catch(() => 0)
+    // Read again after the host calls: a rotation in between moved the topic to another session.
+    if (db.getTopic(userId, profile, topicId)?.chiefSessionId !== sessionId) return null
+    if (ROTATE_ON_WINDOW_OVERFLOW && inputTokens > 0 && contextLimit > 0 && inputTokens > contextLimit) {
+      if (!windowOverflows.has(sessionId)) {
+        try { log?.warn?.('Chief run input exceeded the context window; the session is rotated before its next turn', { topicId, sessionId, inputTokens, contextLimit }) } catch {}
+      }
+      windowOverflows.delete(sessionId)
+      windowOverflows.set(sessionId, { tokens: inputTokens, limit: contextLimit })
+      if (windowOverflows.size > 200) windowOverflows.delete(windowOverflows.keys().next().value)
+    }
+    if (!contextTokens) return null
+    // A per-call number above the whole window cannot be (the call would have been refused): dirty data, not used.
+    if (contextLimit > 0 && contextTokens > contextLimit) {
+      try { log?.info?.('Chief per-call context above the window ignored (not possible for one call)', { topicId, sessionId, contextTokens, contextLimit }) } catch {}
+      return null
+    }
+    return db.setTopicChiefContext(userId, profile, topicId, { sessionId, contextTokens, contextLimit, updatedAt: Date.now() })
+  }
+
+  /** Whether the stored record says the topic's current Chief session must be rotated: { pct, tokens, limit } or null. */
+  function chiefRotationDue(topic) {
+    if (!topic?.chiefSessionId) return null
+    // #181 (D): a session whose transcript is too large to read is rotated, whatever its percent (and even when
+    // the host declares no window): the plugin can no longer copy its replies.
+    if (ROTATE_ON_OVERSIZED && oversizedTranscripts.has(topic.chiefSessionId)) {
+      const r = topic.chiefContext?.sessionId === topic.chiefSessionId ? topic.chiefContext : null
+      return { pct: r?.contextPct || 0, tokens: r?.contextTokens || 0, limit: r?.contextLimit || 0, reason: 'transcript_too_large' }
+    }
+    if (ROTATE_ON_WINDOW_OVERFLOW && windowOverflows.has(topic.chiefSessionId)) {
+      const o = windowOverflows.get(topic.chiefSessionId)
+      return { pct: Math.round((o.tokens / o.limit) * 1000) / 10, tokens: o.tokens, limit: o.limit, reason: 'input_over_window' }
+    }
+    if (!CONTEXT_ROTATE_PCT) return null
+    const rec = topic.chiefContext
+    if (!rec || rec.sessionId !== topic.chiefSessionId) return null
+    if (!(rec.contextLimit > 0) || !(rec.contextTokens > 0)) return null
+    const hit = rec.contextPct >= CONTEXT_ROTATE_PCT || (CONTEXT_ROTATE_TOKENS > 0 && rec.contextTokens >= CONTEXT_ROTATE_TOKENS)
+    return hit ? { pct: rec.contextPct, tokens: rec.contextTokens, limit: rec.contextLimit } : null
+  }
+
+  /**
+   * #181 (D): the message-count trigger. Reads sessions.get of the topic's Chief session (3 s budget); a count at or
+   * above ROTATE_MESSAGE_COUNT returns stats with reason 'message_count'. No count (or no host method) = null.
+   */
+  async function messageCountRotationDue(run, topic) {
+    if (!ROTATE_MESSAGE_COUNT || !topic?.chiefSessionId || !hasHostMethod(run?.host, ['sessions', 'get'])) return null
+    const detail = await valueWithin(safeHostSessionCall(run.host, 'get', [topic.chiefSessionId], null), 3000, null)
+    const count = hostSessionMessageCount(detail)
+    if (count === null || count < ROTATE_MESSAGE_COUNT) return null
+    const r = topic.chiefContext?.sessionId === topic.chiefSessionId ? topic.chiefContext : null
+    return { pct: r?.contextPct || 0, tokens: r?.contextTokens || 0, limit: r?.contextLimit || 0, messages: count, reason: 'message_count' }
+  }
+
+  // A failed rotation: one topic line, the old session goes on (running flag, topic and session untouched).
+  function noteRotationFailure(userId, profile, topicId, oldSessionId, stage, err) {
+    rotationFailedAt.delete(oldSessionId)
+    rotationFailedAt.set(oldSessionId, Date.now())
+    if (rotationFailedAt.size > 400) rotationFailedAt.delete(rotationFailedAt.keys().next().value)
+    const why = String(err?.message || err || '未知原因').replace(/\s+/g, ' ').slice(0, 160)
+    const line = `上下文换新会话失败（${stage}：${why}），继续使用当前会话；${Math.round(CONTEXT_ROTATE_RETRY_MS / 60000)} 分钟后再试。`
+    db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: line, progressNotice: line })
+    try { log?.warn?.(`Chief context rotation failed (${stage}): ${why}`, { topicId, sessionId: oldSessionId }) } catch {}
+  }
+
+  /**
+   * Before a turn is launched: when rotation is due, create the fresh session and build its carry pack. Returns
+   * { oldSessionId, newSessionId, pack, stats } or null (not due, recently failed, the old session still runs, or a
+   * step failed — then the old session goes on). Nothing on the topic is changed here.
+   */
+  async function prepareChiefRotation(run, { userId, profile, topic, cfg, workspace, carry = {} }) {
+    const current = db.getTopic(userId, profile, topic.id)
+    const stats = chiefRotationDue(current) || await messageCountRotationDue(run, current)
+    if (!stats) return null
+    const oldSessionId = current.chiefSessionId
+    const failedAt = rotationFailedAt.get(oldSessionId)
+    if (failedAt && Date.now() - failedAt < CONTEXT_ROTATE_RETRY_MS) return null
+    // Only between turns: a session the plugin still sees running is never switched.
+    if (sessionActivity.get(oldSessionId)?.running || activeChiefRuns.has(oldSessionId)) return null
+    let newSessionId = ''
+    try {
+      newSessionId = await ensureSessionForConfig(run, { existingSessionId: '', title: `[Ekko ToDo] ${current.title}`, cfg, workspace, forceNew: true })
+    } catch (err) {
+      noteRotationFailure(userId, profile, topic.id, oldSessionId, '建会话失败', err)
+      return null
+    }
+    let pack = ''
+    try {
+      const settings = db.getSettings(userId, profile, config)
+      const skip = String(carry.skipMessageId || '')
+      const recent = (current.messages || [])
+        .filter(m => (m.kind === 'human' || m.kind === 'chief') && m.id !== skip)
+        .slice(-CONTEXT_CARRY_MESSAGES)
+      pack = buildChiefCarryPack({
+        charter: settings.charter,
+        brief: current.brief,
+        memories: carry.memories || [],
+        memoryEnabled: carry.memoryEnabled !== false,
+        activeTodos: carry.activeTodos || [],
+        recent,
+        stats,
+      })
+      if (!pack) throw new Error('携带包为空')
+    } catch (err) {
+      await safeHostSessionCall(run?.host, 'archive', [newSessionId, true])
+      noteRotationFailure(userId, profile, topic.id, oldSessionId, '注入携带包失败', err)
+      return null
+    }
+    return { oldSessionId, newSessionId, pack, stats }
+  }
+
+  /** After the launch into the fresh session was accepted (the topic already points to it). */
+  async function finishChiefRotation(run, { userId, profile, topicId, rotation }) {
+    const { oldSessionId, newSessionId, stats } = rotation
+    const prev = db.getTopic(userId, profile, topicId)?.chiefContext
+    db.setTopicChiefContext(userId, profile, topicId, {
+      sessionId: newSessionId,
+      contextTokens: 0,
+      contextLimit: 0,
+      updatedAt: Date.now(),
+      rotations: (prev?.rotations || 0) + 1,
+      lastRotatedAt: Date.now(),
+      lastRotatedFrom: oldSessionId,
+    })
+    // In-memory state of the old session: its late events no longer find the topic (findTopicBySessionId).
+    sessionActivity.delete(oldSessionId)
+    clearChiefLoopState(oldSessionId)
+    lastContextTokens.delete(oldSessionId)
+    oversizedTranscripts.delete(oldSessionId)
+    windowOverflows.delete(oldSessionId)
+    hostCountSynced.delete(topicId)
+    const line = stats.reason === 'transcript_too_large'
+      ? '旧总管会话的记录已大到插件读不动（回复无法同步到话题），已换新会话继续；旧会话已归档。'
+      : stats.reason === 'message_count'
+      ? `旧会话已累积 ${stats.messages} 条消息，已换新会话继续；旧会话已归档。`
+      : stats.reason === 'input_over_window'
+      ? `上一轮输入合计 ${stats.tokens} tokens，已超过上下文窗口 ${stats.limit}，已换新会话继续；旧会话已归档。`
+      : `上下文已达 ${stats.pct}%（${stats.tokens}/${stats.limit}），已换新会话继续；旧会话已归档。`
+    db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: line, progressNotice: line })
+    const archived = await safeHostSessionCall(run?.host, 'archive', [oldSessionId, true], null)
+    try { log?.info?.(`Chief session rotated for context: ${oldSessionId} -> ${newSessionId}`, { topicId, pct: stats.pct, tokens: stats.tokens, limit: stats.limit, archived: archived !== null }) } catch {}
+    emitUpdated(run, `chief.rotated:${topicId}`)
+  }
+
+  async function launchChiefRunWithFailover(run, { userId, profile, topic, chiefAgent, promptText, attachments = [], instructions, activeProject, forceNewSession = false, digestAsOf = 0, carry = null }) {
     const settings = db.getSettings(userId, profile, config)
     // Layer 1 Hard Constraint (Todos architecture): physically isolate Chief in its own governance hub
     // instead of dropping Chief inside any project Git repository!
@@ -2764,6 +3117,17 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       ? { ...cfg, reasoningEffort: capReasoningEffort(cfg.reasoningEffort, settings.chiefEffortCap) }
       : cfg)
 
+    // #178 (A): context rotation, only for a turn going to the topic's existing session.
+    let rotation = null
+    let promptForRun = promptText
+    if (carry && !needFreshSession && sessionId) {
+      rotation = await prepareChiefRotation(run, { userId, profile, topic, cfg: capChiefCfg(activeCfg), workspace: chiefWorkspace, carry })
+      if (rotation) {
+        sessionId = rotation.newSessionId
+        promptForRun = `${rotation.pack}\n\n---\n\n${promptText}`
+      }
+    }
+
     for (let attempt = 0; attempt < Math.max(1, chiefAgent.modelConfigs.length); attempt += 1) {
       try {
         sessionId = await ensureSessionForConfig(run, {
@@ -2779,7 +3143,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           ...buildRunModelOptions(capChiefCfg(activeCfg), chiefAgent),
         }
         if (chiefWorkspace) runOptions.workspace = chiefWorkspace
-        const hostInput = buildHostSessionInput(promptText, attachments, activeCfg)
+        const hostInput = buildHostSessionInput(promptForRun, attachments, activeCfg)
         const launched = await launchSessionRun(run, sessionId, hostInput, runOptions, { topicId: topic.id, detachOnAbort: true })
         const runId = String(launched?.run_id || launched?.queue_id || '')
         if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, sessionId, { bubbleId: launchingMessages.get(topic.id) || '' })
@@ -2802,8 +3166,21 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           // moment that digest was read (not to the launch time: what changed in between is still unsent).
           ...(digestAsOf ? { lastDigestAt: digestAsOf } : {}),
         })
+        if (rotation) await finishChiefRotation(run, { userId, profile, topicId: topic.id, rotation })
         return { sessionId, runId, activeCfg, cfgIdx }
       } catch (err) {
+        // #178 (A): the first turn into the fresh session did not start: back to the old session (the topic still
+        // points to it), the fresh one is archived, and this turn is sent once more the normal way.
+        if (rotation) {
+          const failed = rotation
+          rotation = null
+          sessionId = failed.oldSessionId
+          promptForRun = promptText
+          await safeHostSessionCall(run?.host, 'archive', [failed.newSessionId, true])
+          noteRotationFailure(userId, profile, topic.id, failed.oldSessionId, '新会话首轮启动失败', err)
+          attempt -= 1
+          continue
+        }
         const errText = err?.message || String(err)
         const classified = classifyModelFailure(errText)
         if (err?.code === 'HOST_CAPABILITY_MISSING' || !chiefAgent.autoFallback || !classified.switchable) {
@@ -3052,6 +3429,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     // session launch), so the page shows it at once and a failed launch cannot lose it.
     // #105: a user message re-arms the automatic resumes, but never resets the idle count (only output does).
     if (!isWake) { db.setTopicChiefIdle(userId, profile, topic.id, { resumes: 0, exhaustedNoticed: false }); chiefToolsMissingNoticed.delete(topic.id) }
+    // #179: a user turn carries no wake key (its failure releases nothing), and a person taking over starts the
+    // automatic wake retry count of this topic again.
+    if (!isWake) { wakeInFlight.delete(topic.id); clearChiefWakeRetries({ topicId: topic.id }) }
     if (!isWake && recordHumanBubble) {
       const storedId = db.addTopicMessage(userId, profile, topic.id, { kind: 'human', text: cleanText, attachments, clientNonce, pendingBind })
       if (bubbleRef) bubbleRef.id = storedId
@@ -3092,6 +3472,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       // queue gets the digest once, however many wakes were merged into it.
       promptToSend = formatTodoDigest(digest.rows) + cleanText
     }
+    // #178 (B): the previous turn kept failing with one and the same call: this turn starts with the hint.
+    promptToSend = takeRepeatFailHint(topic.id) + promptToSend
 
     const activeTodos = todosManagedByTopic(topic, db.listTodosLight(userId, profile, { excludePhases: ['done', 'closed'] }))
     const memories = collectRelevantMemories(userId, profile, {
@@ -3099,11 +3481,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       agentId: chiefAgent.id,
       includeChief: true,
     })
-    let hostMemorySnippet = ''
-    if (settings.chiefAuthority?.injectHostMemory && chiefAgent.memoryEnabled) {
-      const hm = await readHostMemory(run)
-      if (hm.available && hm.memory) hostMemorySnippet = hm.memory.slice(0, 1200)
-    }
+    const hostMemorySnippet = await chiefHostMemorySnippet(run, settings, chiefAgent)
 
     const instructions = buildChiefInstructions({
       topic,
@@ -3127,6 +3505,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       instructions,
       activeProject,
       digestAsOf: digest.asOf,
+      // #178 (A): what a context rotation carries into a fresh session (the message of this turn is in the prompt).
+      carry: { memories, memoryEnabled: chiefAgent?.memoryEnabled !== false, activeTodos, skipMessageId: isWake ? '' : (launchingMessages.get(topic.id) || '') },
     })
 
     if (!isWake && !topic.isUserNamed && isFirstMessage) {
@@ -3182,8 +3562,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
       const attempts = queueAttempts.get(first.id) || 0
       const bubbleRef = { id: '' }
+      // #179: a wake turn sent from the queue carries the keys of the wakes that were queued for this topic.
+      const carriedWakes = first.kind === 'wake' ? takeQueuedWakes(topicId) : []
       try {
         if (first.kind === 'wake') {
+          if (carriedWakes.length) wakeInFlight.set(topicId, { sessionId: topic.chiefSessionId || '', wakes: carriedWakes })
           const mergedWakeText = batch.length === 1
             ? batch[0].text
             : `Automated consolidated wake notices (${batch.length} task updates arrived while you were busy):\n\n${batch.map((w, i) => `--- Update #${i + 1} ---\n${w.text}`).join('\n\n')}`
@@ -3215,6 +3598,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         for (const q of batch) { queueAttempts.delete(q.id); queueRetryAfter.delete(q.id) }
         return true
       } catch (err) {
+        // #179: not launched: the wakes stay queued, and so do their keys.
+        if (carriedWakes.length) {
+          if (wakeInFlight.get(topicId)?.wakes === carriedWakes) wakeInFlight.delete(topicId)
+          for (const w of carriedWakes) noteQueuedWake(topicId, w)
+        }
         const errText = err?.message || String(err)
         const nextAttempt = attempts + 1
         const preview = first.kind === 'wake' ? '任务进度通知' : `「${String(first.text).slice(0, 40)}」`
@@ -4456,6 +4844,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     chiefLoopStopped.delete(sessionId)
     chiefTurnTrackers.delete(sessionId)
     chiefMemoryRefused.delete(sessionId)
+    // #173: a new run of the session may be stopped again; the cooldown only covers the stopped run's tail.
+    refusedToolStoppedAt.delete(sessionId)
   }
 
   // ── Chief orchestration boundary (0.9.63: notify only) ───────────────────────────────────────────────
@@ -4624,17 +5014,49 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   }
 
 
+  // #178 (B): keep (or drop) the hint the next Chief turn of the topic starts with. It follows the trailing streak
+  // of the latest transcript read of this session: a later success or another route drops it again.
+  function noteRepeatFailHint(topicId, sessionId, list, verdict) {
+    if (!REPEAT_FAILED_HINT_LIMIT) return
+    const hit = verdict?.kind === 'repeat-failed-tool' ? verdict : detectRepeatFailedToolStreak(list, { minCount: REPEAT_FAILED_HINT_LIMIT })
+    if (hit) {
+      repeatFailHints.delete(topicId)
+      repeatFailHints.set(topicId, { sessionId, verdict: hit })
+      if (repeatFailHints.size > 400) repeatFailHints.delete(repeatFailHints.keys().next().value)
+    } else if (repeatFailHints.get(topicId)?.sessionId === sessionId) {
+      repeatFailHints.delete(topicId)
+    }
+  }
+
+  /** #178 (B): the hint for the turn being started now ('' when none); taken once. */
+  function takeRepeatFailHint(topicId) {
+    const entry = repeatFailHints.get(topicId)
+    if (!entry) return ''
+    repeatFailHints.delete(topicId)
+    return `[系统提示] ${formatRepeatFailedToolHint(entry.verdict)}\n\n`
+  }
+
   // Returns true when the turn was stopped (or had already been stopped) for looping.
   async function checkChiefLoop(run, matchedTopic, sessionId, eventDescribeStreak = 0) {
     if (chiefLoopStopped.has(sessionId)) return true
     const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 60 }], null)
     const list = extractHostList(res, ['messages', 'items', 'data'])
+    // Another check of this session may have stopped it while the transcript was read.
+    if (chiefLoopStopped.has(sessionId)) return true
     let verdict = detectChiefLoop(list)
     // Tool events alone are enough for the schema-read streak when the transcript is behind or unreadable.
     if (!verdict && eventDescribeStreak >= DESCRIBE_ONLY_LIMIT) verdict = { kind: 'describe-only', count: eventDescribeStreak }
+    // #173: the same tool refused again and again (blocked calls emit no tool event; only the transcript has them).
+    if (!verdict && REFUSED_TOOL_LOOP_STOP && refusedToolStopAllowed(sessionId)) verdict = detectRefusedToolStreak(list, REFUSED_TOOL_LIMIT)
+    // #178 (B): the same tool with the same arguments failing in a row: stopped through the same path.
+    if (!verdict && REFUSED_TOOL_LOOP_STOP && REPEAT_FAILED_STOP_LIMIT && refusedToolStopAllowed(sessionId)) {
+      verdict = detectRepeatFailedToolStreak(list, { minCount: REPEAT_FAILED_STOP_LIMIT, excludeRefusals: true })
+    }
+    noteRepeatFailHint(matchedTopic.topicId, sessionId, list, verdict)
     if (!verdict) return false
 
     const { userId, profile, topicId } = matchedTopic
+    if (verdict.kind === 'refused-tool' || verdict.kind === 'repeat-failed-tool') noteRefusedToolStop(sessionId)
     chiefLoopStopped.set(sessionId, Date.now())
     if (chiefLoopStopped.size > 200) chiefLoopStopped.delete(chiefLoopStopped.keys().next().value)
     chiefDescribeStreak.delete(sessionId)
@@ -4655,10 +5077,83 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (!alreadyNoticed) {
       const msg = formatLoopStopNotice(verdict)
       db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: msg, progressNotice: msg })
-      try { log?.warn?.('Chief loop stopped', { topicId, kind: verdict.kind, count: verdict.count }) } catch {}
+      try { log?.warn?.('Chief loop stopped', { topicId, kind: verdict.kind, count: verdict.count, ...(verdict.tool ? { tool: verdict.tool } : {}) }) } catch {}
     }
     emitUpdated(run, `chief.loop.stopped:${topicId}`)
     await drainTopicQueue(run, userId, profile, topicId).catch(() => {})
+    return true
+  }
+
+  /** #177: the card is still in the review run by this session (read fresh from the database). */
+  function stillReviewingIn(userId, profile, todoId, sessionId) {
+    const cur = db.getTodo(userId, profile, todoId)
+    return !!cur && cur.phase === 'reviewing' && cur.reviewSessionId === sessionId
+  }
+
+  /**
+   * #173: a build or review session whose model keeps sending one tool that is refused every time. The run is
+   * stopped (the host must confirm it), then the card goes where the stall watchdog sends it: a building card
+   * back to `todo` with the reason on the card (worktree and branch kept), a review back to the merge gate with
+   * no verdict. Nothing is restarted automatically: the next run would meet the same refusal. Only the refused
+   * streak stops a worker; any number of successful calls of one tool never does (workers keep full capability).
+   * Returns true when the run was stopped or a stop was tried.
+   */
+  async function checkWorkerRefusedToolLoop(run, matched, sessionId) {
+    if (!REFUSED_TOOL_LOOP_STOP || !refusedToolStopAllowed(sessionId)) return false
+    const { userId, profile, todo } = matched
+    const kind = todo.phase === 'building' && todo.buildSessionId === sessionId ? 'build'
+      : (todo.phase === 'reviewing' && todo.reviewSessionId === sessionId ? 'review' : '')
+    if (!kind) return false
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 60 }], null)
+    const list = extractHostList(res, ['messages', 'items', 'data'])
+    // #178 (B): the same tool with the same arguments failing in a row is stopped the same way.
+    const verdict = detectRefusedToolStreak(list, REFUSED_TOOL_LIMIT)
+      || (REPEAT_FAILED_STOP_LIMIT ? detectRepeatFailedToolStreak(list, { minCount: REPEAT_FAILED_STOP_LIMIT, excludeRefusals: true }) : null)
+    // Checked again after the read: a parallel check of the same session may have stopped it meanwhile.
+    if (!verdict || !refusedToolStopAllowed(sessionId)) return false
+    noteRefusedToolStop(sessionId)
+    const why = verdict.kind === 'repeat-failed-tool'
+      ? `工具 ${verdict.tool} 用相同参数连续 ${verdict.count} 次失败、模型仍在重试同一调用`
+      : `工具 ${verdict.tool} 连续 ${verdict.count} 次被拒绝执行、模型仍在重试同一调用`
+    const stopped = await stopStalledSession(run, sessionId)
+    if (!stopped.ok) {
+      db.appendTimeline(userId, profile, todo.id, `${why}，已请求停轮但宿主未确认（${stopped.error || '停止没有成功'}），卡片保持原状态`, 'system')
+      try { log?.warn?.(`Refused-tool loop: stop of #${todo.number} not confirmed`, { todoId: todo.id, sessionId, tool: verdict.tool }) } catch {}
+      emitUpdated(run, `todo.refused_loop.stop_unconfirmed:${todo.id}`)
+      return true
+    }
+    sessionActivity.delete(sessionId)
+    const owner = Object.create(run, { identity: { value: { ...run.identity, userId, profile } } })
+    try {
+      if (kind === 'build') {
+        await cancelBuild(owner, { todoId: todo.id, discard: false }, {
+          reason: `${why}，已停轮并退回待派发；工作树与分支保留，可直接重新派发续跑`,
+          stoppedSessionId: sessionId,
+        })
+      } else {
+        const healed = await healStalledReview(owner, userId, profile, todo.id, sessionId, why, {
+          note: `审查会话${why}，已停轮并回到待合并关口，没有写入任何审查结论；可重新派发审查。`,
+          line: `审查会话${why}，已停轮并回到待合并关口，审查结论清空`,
+          event: 'refused_loop_stopped',
+        })
+        // The session is stopped but the card could not be moved (write lock held, settle or launch in flight):
+        // one timeline line per card and session, so the stop is never silent. #177: the card is read again first;
+        // when it already left this review (settled normally, or another review session took over) the line would
+        // misstate the card, so nothing is written at all.
+        const unmovedKey = `${todo.id}:${sessionId}`
+        if (!healed && !refusedReviewUnmovedNoted.has(unmovedKey) && stillReviewingIn(userId, profile, todo.id, sessionId)) {
+          refusedReviewUnmovedNoted.add(unmovedKey)
+          if (refusedReviewUnmovedNoted.size > 400) refusedReviewUnmovedNoted.delete(refusedReviewUnmovedNoted.values().next().value)
+          db.appendTimeline(userId, profile, todo.id, `审查会话${why}，已停轮；卡片正在结算或派发中，状态未改，等卡住检测兜底`, 'system')
+          emitUpdated(run, `todo.refused_loop.unmoved:${todo.id}`)
+        }
+      }
+      try { log?.warn?.(`Refused-tool loop stopped #${todo.number} (${kind})`, { todoId: todo.id, sessionId, tool: verdict.tool, count: verdict.count }) } catch {}
+    } catch (err) {
+      db.appendTimeline(userId, profile, todo.id, `${why}，已停轮，但卡片状态没能改写：${String(err?.message || err).slice(0, 160)}`, 'system')
+      try { log?.warn?.(`Refused-tool loop: card #${todo.number} not moved: ${String(err?.message || err).slice(0, 200)}`, { todoId: todo.id }) } catch {}
+      emitUpdated(run, `todo.refused_loop.stopped:${todo.id}`)
+    }
     return true
   }
 
@@ -4687,19 +5182,41 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
    * is enough once it reaches a message the plugin already holds. When `deep` is true (manual sync/refresh),
    * scans up to HOST_TAIL_MAX_PAGES without early-breaking on the first known id, recovering orphaned replies
    * pushed past page 0 by dense tool rows.
+   * #181 (B): never a bare null. `{ ok: true, messages, tail, oversized }` or `{ ok: false, reason, error }` with
+   * reason `unsupported` (the host has no sessions.messages), `empty` (the call succeeded with nothing), `too_large`
+   * (the error says the answer was too big, see isTooLargeHostError) or `failed` (any other rejection). `oversized`: the host answered with far more rows than asked for
+   * (it ignores `limit`) and the page reached TRANSCRIPT_OVERSIZED_ROWS — read this time, but the session is too
+   * big to keep reading (D rotates it).
    */
   async function readHostTranscriptTail(run, sessionId, knownIds, { deep = false } = {}) {
     const pages = []
     let offset = 0
     let total = 0
+    let oversized = false
     for (let i = 0; i < HOST_TAIL_MAX_PAGES; i += 1) {
       const query = offset > 0 ? { limit: HOST_TAIL_PAGE_ROWS, offset } : { limit: HOST_TAIL_PAGE_ROWS }
-      const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, query], null)
+      const call = await invokeHostSession(run?.host, 'messages', [sessionId, query], { required: false, fallback: null })
+      const res = call.ok ? call.value : null
       if (!res) {
-        if (i === 0) return null
+        if (i === 0) {
+          if (!call.supported) return { ok: false, reason: 'unsupported', error: '' }
+          // The call went through and the host answered nothing (session gone, say): no failure of the read.
+          if (call.ok) return { ok: false, reason: 'empty', error: '' }
+          const error = String(call.error?.message || call.error || '宿主未返回话题记录').replace(/\s+/g, ' ').slice(0, 200)
+          return { ok: false, reason: isTooLargeHostError(call.error) ? 'too_large' : 'failed', error }
+        }
         break
       }
       const page = normalizeHostMessages(res)
+      if (page.length > HOST_TAIL_PAGE_ROWS * 2) {
+        // The host ignored `limit` (seen live: limit=5 and limit=80 both answered with all 733 rows, 5.2 MB).
+        if (!transcriptLimitIgnored.has(sessionId)) {
+          transcriptLimitIgnored.add(sessionId)
+          if (transcriptLimitIgnored.size > 400) transcriptLimitIgnored.delete(transcriptLimitIgnored.values().next().value)
+          try { log?.warn?.(`Host transcript page ignored limit: asked ${HOST_TAIL_PAGE_ROWS}, got ${page.length} rows (host behaviour, not a plugin bug)`, { sessionId }) } catch {}
+        }
+        if (page.length >= TRANSCRIPT_OVERSIZED_ROWS) oversized = true
+      }
       if (i === 0) total = Number(res.total || page.length) || 0
       pages.unshift(page)
       if (!page.length || res.hasMore !== true) break
@@ -4716,7 +5233,75 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       messages.push(m)
     }
     const last = messages[messages.length - 1]
-    return { messages, tail: `${total}:${last?.id || ''}:${last?.timestamp || 0}` }
+    return { ok: true, messages, tail: `${total}:${last?.id || ''}:${last?.timestamp || 0}`, oversized }
+  }
+
+  // #181 (B): an error of the plugin bridge / host that says the ANSWER WAS TOO BIG. Fail-safe by design: `too_large`
+  // marks the session for rotation (archive + new session) and stops background reads for 5 minutes, so only an
+  // unmistakable size error counts — 413 as a whole word (\b413\b: not a port 8413, an id 7f413 or a413), "too large", string-length overflow, or "exceed" next to
+  // size / length / bytes / "limit of N". A bare "exceed" (timeout, rate limit, deadline), "payload" or "buffer"
+  // does not. Whatever cannot be told is `failed` (log + topic line only), never `too_large`. The real bridge
+  // wording of an oversized answer has not been captured yet; this rule is the conservative side.
+  function isTooLargeHostError(err) {
+    const text = `${err?.code || ''} ${err?.status || ''} ${err?.message || err || ''}`
+    return /too[ _-]?large|\b413\b|ERR_STRING_TOO_LONG|invalid string length|max(?:imum)?[ _-]?(?:size|length|bytes)|(?:size|length|bytes)[^.]{0,20}exceed|exceed[^.]{0,20}(?:size|length|bytes|limit of \d+)/i.test(text)
+  }
+
+  const TRANSCRIPT_FAILURE_LABEL = {
+    too_large: '宿主返回的会话记录过大',
+    failed: '读取宿主会话记录失败',
+    unsupported: '宿主不提供会话记录接口',
+  }
+
+  /**
+   * #181 (B): a transcript read that failed is never silent. Every failure is logged (one line per session per
+   * TRANSCRIPT_WARN_MS); `failed` / `too_large` also write one system line per topic per TRANSCRIPT_NOTICE_MS — a
+   * good read in between does not shorten that hour (transcriptSyncNotice: false = log only). `too_large` marks the
+   * session for rotation (D). `empty` (host answered nothing) is logged once and is not a failure.
+   */
+  function noteTranscriptFailure(run, userId, profile, topic, read) {
+    const sessionId = topic.chiefSessionId
+    const reason = read?.reason || 'failed'
+    // An empty answer is no failure: logged once per session, no topic line, no oversized mark, no rotation.
+    if (reason === 'empty') {
+      if (!transcriptEmptyLogged.has(sessionId)) {
+        transcriptEmptyLogged.add(sessionId)
+        if (transcriptEmptyLogged.size > 400) transcriptEmptyLogged.delete(transcriptEmptyLogged.values().next().value)
+        try { log?.info?.('Chief transcript read returned nothing (empty host answer)', { topicId: topic.id, sessionId }) } catch {}
+      }
+      return false
+    }
+    if (reason === 'too_large') markTranscriptOversized(sessionId, 'too_large')
+    if (reason !== 'unsupported') transcriptFailing.add(topic.id)
+    const now = clock()
+    const warnedAt = transcriptWarnedAt.get(sessionId)
+    if (warnedAt === undefined || now - warnedAt >= TRANSCRIPT_WARN_MS) {
+      transcriptWarnedAt.delete(sessionId)
+      transcriptWarnedAt.set(sessionId, now)
+      if (transcriptWarnedAt.size > 400) transcriptWarnedAt.delete(transcriptWarnedAt.keys().next().value)
+      try { log?.warn?.(`Chief transcript sync failed (${reason})${read?.error ? `: ${read.error}` : ''}`, { topicId: topic.id, sessionId }) } catch {}
+    }
+    if (!TRANSCRIPT_SYNC_NOTICE || reason === 'unsupported') return false
+    const noticedAt = transcriptNoticeAt.get(topic.id)
+    if (noticedAt !== undefined && now - noticedAt < TRANSCRIPT_NOTICE_MS) return false
+    transcriptNoticeAt.delete(topic.id)
+    transcriptNoticeAt.set(topic.id, now)
+    if (transcriptNoticeAt.size > 400) transcriptNoticeAt.delete(transcriptNoticeAt.keys().next().value)
+    const why = TRANSCRIPT_FAILURE_LABEL[reason] || TRANSCRIPT_FAILURE_LABEL.failed
+    const line = `话题记录同步失败（${why}），总管的最新回复可能未显示；可稍后重试或点刷新。`
+    db.addTopicMessage(userId, profile, topic.id, { kind: 'system', text: line, progressNotice: line })
+    emitUpdated(run, `chief.sync.failed:${topic.id}`)
+    return true
+  }
+
+  function markTranscriptOversized(sessionId, reason) {
+    if (!sessionId) return
+    if (!oversizedTranscripts.has(sessionId)) {
+      try { log?.warn?.(`Chief transcript too large to read (${reason}); the session is rotated before its next turn`, { sessionId }) } catch {}
+    }
+    oversizedTranscripts.delete(sessionId)
+    oversizedTranscripts.set(sessionId, { at: clock(), reason })
+    if (oversizedTranscripts.size > 200) oversizedTranscripts.delete(oversizedTranscripts.keys().next().value)
   }
 
   async function syncChiefTranscript(run, userId, profile, topicId, markDone = false, opts = {}) {
@@ -4726,29 +5311,66 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   /**
    * Copy new host user/assistant messages into the topic. Safe to repeat and safe to overlap: the host message
    * id is the only idempotency key, and the store refuses a second row for the same (topic, host message id).
-   * Returns { ok: host read succeeded, added, tail: fingerprint of the host tail, cleared: running flag reset }.
+   * Returns { ok: host read succeeded, added, tail: fingerprint of the host tail, cleared: running flag reset,
+   * reason: why the read failed (#181) }.
    */
   async function syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone = false, { deep = false } = {}) {
     const topic = db.getTopic(userId, profile, topicId)
     if (!topic || !topic.chiefSessionId) return { ok: false, added: false, tail: '', cleared: false }
     const existingIds = new Set(topic.messages.map(m => m.hostMessageId).filter(Boolean))
+    // #181 (B): a session the bridge refused as too large is not read again for TOO_LARGE_BACKOFF_MS (each try
+    // moves the whole session); a manual (deep) sync always tries.
+    const tooLarge = oversizedTranscripts.get(topic.chiefSessionId)
+    if (!deep && tooLarge?.reason === 'too_large' && clock() - tooLarge.at < TOO_LARGE_BACKOFF_MS) {
+      return { ok: false, added: false, tail: '', cleared: false, reason: 'too_large' }
+    }
     const read = await readHostTranscriptTail(run, topic.chiefSessionId, existingIds, { deep })
-    if (!read) return { ok: false, added: false, tail: '', cleared: false }
-    const hostMsgs = read.messages
+    if (!read.ok) {
+      noteTranscriptFailure(run, userId, profile, topic, read)
+      return { ok: false, added: false, tail: '', cleared: false, reason: read.reason }
+    }
+    if (read.oversized) markTranscriptOversized(topic.chiefSessionId, 'limit_ignored')
+    // A good read ends the "failing" state only. The one-hour notice cooldown stays: reads that alternate between
+    // working and failing still get at most one line per hour (review of #181).
+    if (transcriptFailing.delete(topic.id)) {
+      try { log?.info?.('Chief transcript sync recovered', { topicId: topic.id }) } catch {}
+    }
+    const added = ingestHostMessages(userId, profile, topic, read.messages)
+
+    let cleared = false
+    if (markDone) {
+      sessionActivity.delete(topic.chiefSessionId)
+      if (topic.isRunning || topic.activeRunId) {
+        db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: '' })
+        cleared = true
+      }
+    }
+    return { ok: true, added, tail: read.tail, cleared }
+  }
+
+  function matchesHostUserText(prevText, hostUserText) {
+    const prev = String(prevText || '').trim()
+    const host = String(hostUserText || '').trim()
+    if (!prev || !host) return false
+    if (prev === host || host.endsWith(prev)) return true
+    if (prev.length >= 2 && host.includes(prev)) return true
+    const normPrev = prev.replace(/\s+/g, ' ')
+    const normHost = host.replace(/\s+/g, ' ')
+    return normPrev.length >= 2 && (normPrev === normHost || normHost.includes(normPrev))
+  }
+
+  /**
+   * Write host messages (normalized rows, oldest first) into a topic. Shared by the transcript sync and the
+   * #181 (A) event path, so both have the same idempotency (host message id) and the same rules: internal wake
+   * prompts are never shown, a host user row that repeats a plugin-sent human row binds its id instead of a second
+   * bubble, a failed-turn row is a system line. `refStartAt`: start of the turn, for the reply's duration (0 = from
+   * the plugin's activity record). Returns whether a row was inserted or bound.
+   */
+  function ingestHostMessages(userId, profile, topic, hostMsgs, { refStartAt = 0 } = {}) {
+    const existingIds = new Set(topic.messages.map(m => m.hostMessageId).filter(Boolean))
     const existingHumans = topic.messages.filter(m => m.kind === 'human')
     const existingChiefs = topic.messages.filter(m => m.kind === 'chief')
     let added = false
-
-    function matchesHostUserText(prevText, hostUserText) {
-      const prev = String(prevText || '').trim()
-      const host = String(hostUserText || '').trim()
-      if (!prev || !host) return false
-      if (prev === host || host.endsWith(prev)) return true
-      if (prev.length >= 2 && host.includes(prev)) return true
-      const normPrev = prev.replace(/\s+/g, ' ')
-      const normHost = host.replace(/\s+/g, ' ')
-      return normPrev.length >= 2 && (normPrev === normHost || normHost.includes(normPrev))
-    }
 
     // #139: first pass binds numeric host_message_id onto matching plugin-originated human rows that had none,
     // so both user and assistant messages share the host's true monotonic id order before new rows are inserted.
@@ -4789,7 +5411,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           existingIds.add(key)
           continue
         }
-        const actStart = sessionActivity.get(topic.chiefSessionId)?.startedAt || 0
+        const actStart = refStartAt || sessionActivity.get(topic.chiefSessionId)?.startedAt || 0
         const prevHumanTs = existingHumans.length ? (existingHumans[existingHumans.length - 1].createdAt || 0) : 0
         const refStart = actStart > 0 && msgTs >= actStart ? actStart : (prevHumanTs > 0 && msgTs >= prevHumanTs ? prevHumanTs : 0)
         const computedDurationMs = refStart > 0 && (msgTs - refStart) > 500 && (msgTs - refStart) < 30 * 60 * 1000
@@ -4837,16 +5459,66 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         if (insertedId) added = true
       }
     }
+    return added
+  }
 
-    let cleared = false
-    if (markDone) {
-      sessionActivity.delete(topic.chiefSessionId)
-      if (topic.isRunning || topic.activeRunId) {
-        db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: '' })
-        cleared = true
-      }
+  /**
+   * #181 (A): the message a chat.message.created / run-end event of a Chief session carries, as a normalized host
+   * row, or null when it carries no usable one. Read from the layers the host uses (data / data.payload / data.chat
+   * / data.message / data.subject / data.summary / event.payload): role from content_role / role / display_role,
+   * text from content / text / output, id from subject.message_id / message_id / message.id, time from
+   * timestamp / occurred_at. A text the host cut (content_truncated / truncated) is not used. A failed-turn row
+   * keeps its own role, as in the transcript.
+   */
+  function messageOfHostEvent(event, { runEnd = false } = {}) {
+    const data = event?.data && typeof event.data === 'object' ? event.data : {}
+    const layers = [data, data.message, data.chat, data.payload, data.subject, data.summary, data.chat?.subject,
+      data.chat?.summary, event?.payload, event?.message, event?.subject, event?.summary]
+      .filter(o => o && typeof o === 'object' && !Array.isArray(o))
+    const str = v => (typeof v === 'string' ? v.trim() : (typeof v === 'number' && Number.isFinite(v) ? String(v) : ''))
+    const first = (...keys) => {
+      for (const o of layers) for (const k of keys) { const v = str(o[k]); if (v) return v }
+      return ''
     }
-    return { ok: true, added, tail: read.tail, cleared }
+    if (layers.some(o => o.content_truncated === true || o.truncated === true)) return null
+    let role = first('content_role', 'display_role', 'role')
+    if (runEnd && !role) role = 'assistant'
+    if (role === 'command') role = 'user'
+    if (role !== 'assistant' && role !== 'user') return null
+    let text = ''
+    for (const o of layers) {
+      for (const k of runEnd ? ['content', 'output', 'text'] : ['content', 'text']) {
+        const v = extractTextFromContent(o[k])
+        if (typeof v === 'string' && v.trim()) { text = v; break }
+      }
+      if (text) break
+    }
+    if (!text.trim()) return null
+    const id = first('message_id', 'messageId') || str(data.message?.id)
+    // Without the host's id the row could not be matched with the transcript later: leave it to the transcript.
+    if (!id) return null
+    let timestamp = Number(first('timestamp')) || 0
+    if (!timestamp) timestamp = Date.parse(first('occurred_at')) || 0
+    const row = { id, role, content: text, timestamp, toolCalls: 0 }
+    if (role === 'assistant' && isHostFailedTurnRow({ content: text })) row.role = 'failed_turn'
+    return row
+  }
+
+  /**
+   * #181 (A): write the message of a Chief-session event into the topic without reading the transcript.
+   * { handled: true, added } — a tool result (nothing to show; no transcript read either) or a usable message;
+   * { handled: false } — the event carries nothing usable: the caller reads the transcript as before.
+   */
+  function ingestChiefMessageEvent(run, matchedTopic, event, { runEnd = false, refStartAt = 0 } = {}) {
+    if (!CHIEF_EVENT_INGEST) return { handled: false, added: false }
+    if (!runEnd && messageEventRowKind(event) === 'tool') return { handled: true, added: false }
+    const row = messageOfHostEvent(event, { runEnd })
+    if (!row) return { handled: false, added: false }
+    const topic = db.getTopic(matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId)
+    if (!topic) return { handled: true, added: false }
+    const added = ingestHostMessages(matchedTopic.userId, matchedTopic.profile, topic, [row], { refStartAt })
+    if (added) emitUpdated(run, `chief.msg.event:${topic.id}`)
+    return { handled: true, added }
   }
 
   /**
@@ -4984,6 +5656,60 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return getSnapshot(run, { extraActiveTopicIds: [topic.id] })
   }
 
+  // #179 (B): `key=value` parts of a failed Chief run event that carries no error text: code, stop_reason and
+  // reason, from data first, then payload (each value cut to 80 characters).
+  function chiefFailureFields(data = {}, payload = {}) {
+    const parts = []
+    for (const k of ['code', 'stop_reason', 'reason']) {
+      const v = hostErrorText(data?.[k]) || hostErrorText(payload?.[k])
+      if (v) parts.push(`${k}=${String(v).replace(/\s+/g, ' ').slice(0, 80)}`)
+    }
+    return parts
+  }
+
+  // #179 (B): the last tool error of the failed turn (rows after its last user row): `lastTool=<name>: <message>`.
+  // #178: which row failed and with what message is decided by the shared toolFailureTextOf (loop-guard.mjs), the
+  // same function the repeat-failed streak uses, so the host's `<untrusted_tool_result …>` wrapper is read too. Only a
+  // JSON `error` string or a failed status counts; text that merely contains the word "error" is no failure.
+  async function lastChiefToolError(run, sessionId) {
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 20 }], null).catch(() => null)
+    const rows = Array.isArray(res) ? res : (Array.isArray(res?.messages) ? res.messages : [])
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i]
+      if (row?.role === 'user') break
+      if (row?.role !== 'tool') continue
+      const message = toolFailureTextOf(row)
+      if (!message) continue
+      const name = String(row.tool_name || row.name || '').trim() || 'tool'
+      return `lastTool=${name}: ${message.replace(/\s+/g, ' ').trim().slice(0, 120)}`
+    }
+    return ''
+  }
+
+  /** #179 (B): text of a failed Chief run whose event had no error text. detailMissing: nothing was found. */
+  async function describeChiefFailure(run, job) {
+    const parts = [...(job.failureFields || [])]
+    const lastTool = await lastChiefToolError(run, job.sessionId)
+    if (lastTool) parts.push(lastTool)
+    if (!parts.length) return { text: '总管会话异常中断', detailMissing: true }
+    return { text: `失败原因未知（${parts.join(', ')}）`, detailMissing: false }
+  }
+
+  // #179 (B): one visible line for a failure that came without error text: a topic system message, and the
+  // timeline of every card whose wake this run carried.
+  function noteChiefFailureDetail(userId, profile, topicId, wakes, failure) {
+    const line = failure.detailMissing
+      ? `总管本轮失败：${failure.text}（未取到错误详情）`
+      : `总管本轮失败：${failure.text}`
+    db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: line, progressNotice: line })
+    const seen = new Set()
+    for (const w of wakes) {
+      if (seen.has(w.todoId)) continue
+      seen.add(w.todoId)
+      if (db.getTodo(userId, profile, w.todoId)) db.appendTimeline(userId, profile, w.todoId, line, 'orchestrator')
+    }
+  }
+
   async function handleChiefFailureWithFailover(run, userId, profile, topicId, errorText) {
     const topic = db.getTopic(userId, profile, topicId)
     if (!topic) return false
@@ -5016,6 +5742,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             chiefAgent,
             settings,
             memories: collectRelevantMemories(userId, profile, { projectId: activeProject?.id || '', agentId: chiefAgent.id, includeChief: true }),
+            // #171: the retry gets the same host memory excerpt as the first run (it was dropped here before).
+            hostMemorySnippet: await chiefHostMemorySnippet(run, settings, chiefAgent),
           })
           const updatedTopic = db.updateTopic(userId, profile, topic.id, { activeConfigId: next.config.id })
           await launchChiefRunWithFailover(run, {
@@ -5467,6 +6195,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const { userId, profile } = run.identity
     let todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
+    // #179: a (re)start of the card (the card's retry actions included) starts its wake retry count again.
+    clearChiefWakeRetries({ todoId: todo.id })
     // 0.9.42: a second start while one is under way is refused with a reason instead of answering with the
     // unchanged card (which callers took for "dispatched").
     if (startingTodos.has(todoId)) {
@@ -6462,10 +7192,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   // P0-1: one background test gate per card. It is started by a settle, outlives that settle's host call, and
   // its result is taken by the next settle of the same tree. A gate that throws resolves as a failed gate.
-  function startBackgroundGate(todoId, key, { cwd, command }) {
-    const gate = { key, done: false, result: null, startedAt: clock(), noted: false, promise: null }
+  function startBackgroundGate(todoId, key, { cwd, command, meta = null }) {
+    const gate = { key, done: false, result: null, startedAt: clock(), noted: false, promise: null, meta }
     gate.promise = Promise.resolve()
-      .then(() => runDeterministicTestGate({ cwd, command, timeoutMs: testGateTimeoutMs, signal: disposeController.signal }))
+      .then(() => testGateImpl({ cwd, command, timeoutMs: testGateTimeoutMs, signal: disposeController.signal }))
       .catch(err => ({ exitCode: 1, summary: `门禁运行出错：${String(err?.message || err).slice(0, 200)}`, failures: [], failureCount: 0 }))
       .then(result => {
         gate.result = result
@@ -6929,8 +7659,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         // leaves the card `building` and returns; the next settle of the same tree takes the result.
         const gateKey = `${snap.headSha || ''}:${snap.worktreeTreeSha || ''}:${todo.worktreePath}:${project.testCommand}`
         let gate = gateRuns.get(todo.id)
+        const pendingRound = { todoId: todo.id, sessionId: todo.buildSessionId, runId: todo.buildRunId, phase: 'building', tail: `${snap.headSha || ''}:${snap.worktreeTreeSha || ''}` }
         if (!gate || gate.key !== gateKey) {
-          gate = startBackgroundGate(todo.id, gateKey, { cwd: todo.worktreePath, command: project.testCommand })
+          // #181 (F1): written ahead of the gate, so a reload in the middle leaves a trace the next instance resumes.
+          if (SETTLE_RESUME) writePending(userId, profile, { ...pendingRound, stage: 'gate' })
+          gate = startBackgroundGate(todo.id, gateKey, { cwd: todo.worktreePath, command: project.testCommand, meta: { userId, profile, number: todo.number, round: pendingRound } })
         }
         const gateResult = gate.done ? gate.result : await valueWithin(gate.promise, GATE_INLINE_WAIT_MS, null)
         if (!gateResult) {
@@ -6946,7 +7679,16 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         // #68: disposed while the gate ran (it was aborted with this instance): the result is dropped, the card
         // stays `building` and the next instance settles it with a gate of its own.
         if (disposed) return noteDisposedDrop(`#${todo.number} 的构建结算（${testGate.summary}）`, { todoId: todo.id })
+        // #181 (F3): an aborted gate (rc=130) is no test result: it never reaches testRc / the merge gate (that
+        // wrote a false failure on every reload). The card stays building with its pending settle; resumed later.
+        if (testGate.aborted) {
+          db.appendTimeline(userId, profile, todo.id, GATE_RELOAD_LINE, 'orchestrator')
+          if (SETTLE_RESUME) writePending(userId, profile, { ...pendingRound, stage: 'gate', note: 'aborted' })
+          log?.warn?.('Test gate aborted; the settle is kept pending and resumed later', { todoId: todo.id })
+          return db.getTodo(userId, profile, todo.id)
+        }
         if (settleSuperseded(userId, profile, todo)) return dropSettle()
+        if (SETTLE_RESUME) writePending(userId, profile, { ...pendingRound, stage: 'finalize', note: `rc=${testGate.exitCode}` })
       }
 
       const evidencePatch = {
@@ -7101,6 +7843,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   async function settleWorkerRun(run, userId, profile, todoId, opts) {
     const before = db.getTodo(userId, profile, todoId)
     const res = await settleWorkerRunInner(run, userId, profile, todoId, opts)
+    if (!disposed) settlePendingRecord(userId, profile, todoId)
     // A failed build turn (or a card that is finished) does not get its queued instructions later: the user
     // decides again instead of the plugin replaying a stale instruction after a newer one.
     if (before && opts?.sessionId && opts.sessionId === before.buildSessionId) {
@@ -7111,6 +7854,81 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     await drainQueuedTodos(run, userId, profile).catch(() => {})
     return res
   }
+
+  /**
+   * #181 (F): after a settle returned, its pending_settles row goes when the round is over: the card left the
+   * phase / session / run the row was written for, or the settle got through writing the gate result (stage
+   * finalize). A row of a gate still running, or of an aborted gate, stays. Nothing while another settle of the
+   * card is under way.
+   */
+  function settlePendingRecord(userId, profile, todoId) {
+    if (settlingTodos.has(todoId) || gateInFlightFor(todoId)) return
+    const rec = db.getPendingSettle(todoId)
+    if (!rec) return
+    const cur = db.getTodo(userId, profile, todoId)
+    if (!pendingRoundOpen(rec, cur) || rec.stage === 'finalize') {
+      db.deletePendingSettle(todoId)
+      ownPendingRows.delete(todoId)
+    }
+  }
+
+  function pendingRoundOpen(rec, todo) {
+    if (!todo || todo.phase !== rec.phase) return false
+    const sid = rec.phase === 'reviewing' ? todo.reviewSessionId : todo.buildSessionId
+    const rid = rec.phase === 'reviewing' ? todo.reviewRunId : todo.buildRunId
+    return sid === rec.sessionId && String(rid || '') === rec.runId
+  }
+
+  /**
+   * #181 (F2/F4): reconcile pass, before the active cards are read. Once per card per instance, and a card is
+   * claimed in the database (claimPendingSettleResume: no other resume within RELOAD_STORM_MS, attempt counted), so
+   * reloads within 10 s, or two live instances, resume it once. A resume cut off by a reload while its instance is
+   * younger than RELOAD_STORM_MS gives the attempt back (dispose), so a reload storm does not use up the cap. A row whose round is over is
+   * removed; older than 24 h or past PENDING_SETTLE_MAX attempts it is removed with a timeline line saying why. A
+   * session the host says is working started a new run: left alone. Unknown counts as idle (the row exists because
+   * the run had ended and its settle had begun). Returns how many settles were resumed.
+   */
+  async function resumePendingSettles(run) {
+    if (!SETTLE_RESUME) return 0
+    const now = clock()
+    const { userId, profile } = run.identity
+    let resumed = 0
+    for (const rec of db.listPendingSettles(userId, profile)) {
+      if (run?.signal?.aborted || disposed) break
+      if (ownPendingRows.has(rec.todoId) || resumedThisInstance.has(rec.todoId) || settlingTodos.has(rec.todoId) || gateInFlightFor(rec.todoId)) continue
+      const todo = db.getTodo(userId, profile, rec.todoId)
+      if (!pendingRoundOpen(rec, todo)) { db.deletePendingSettle(rec.todoId); continue }
+      // A stopped row stays (stage expired / stopped) so no other path settles the round again by itself; a new
+      // run of the card (message, retry, re-dispatch) ends the round and the row goes.
+      if (rec.stage === 'expired' || rec.stage === 'stopped') continue
+      if (now - rec.createdAt > PENDING_SETTLE_TTL_MS) {
+        db.appendTimeline(userId, profile, todo.id, `待结算记录已超过 24 小时（${STAGE_LABEL[rec.stage] || rec.stage}阶段被插件重载打断），不再自动续结算；发一条消息、重试或重派可继续。`, 'orchestrator')
+        db.upsertPendingSettle(userId, profile, { todoId: rec.todoId, sessionId: rec.sessionId, runId: rec.runId, phase: rec.phase, tail: rec.tail, stage: 'expired', note: rec.stage }, clock())
+        resumed += 1
+        continue
+      }
+      if (rec.attempts >= PENDING_SETTLE_MAX) {
+        db.appendTimeline(userId, profile, todo.id, `插件重载后已自动续结算 ${rec.attempts} 次仍未完成，停止自动续结算；发一条消息、重试或重派可继续。`, 'orchestrator')
+        db.upsertPendingSettle(userId, profile, { todoId: rec.todoId, sessionId: rec.sessionId, runId: rec.runId, phase: rec.phase, tail: rec.tail, stage: 'stopped', note: rec.stage }, clock())
+        resumed += 1
+        continue
+      }
+      const probe = await probeSessionWorking(run, rec.sessionId, { timeoutMs: RECONCILE_PROBE_MS }).catch(() => null)
+      if (probe?.known && probe.isWorking) continue
+      const claimed = db.claimPendingSettleResume(rec.todoId, RELOAD_STORM_MS, clock())
+      if (!claimed) continue
+      resumedThisInstance.add(rec.todoId)
+      if (resumedThisInstance.size > 500) resumedThisInstance.delete(resumedThisInstance.values().next().value)
+      db.appendTimeline(userId, profile, todo.id, `插件重载后自动续结算（第 ${claimed.attempts}/${PENDING_SETTLE_MAX} 次，${STAGE_LABEL[rec.stage] || rec.stage}阶段）`, 'orchestrator')
+      try { log?.info?.('Pending settle resumed after a plugin reload', { todoId: todo.id, stage: rec.stage, attempt: claimed.attempts }) } catch {}
+      sessionActivity.delete(rec.sessionId)
+      await settleWorkerRun(run, userId, profile, todo.id, { sessionId: rec.sessionId, outcome: 'completed' })
+      emitUpdated(run, `todo.settle.resumed:${todo.id}`)
+      resumed += 1
+    }
+    return resumed
+  }
+  const STAGE_LABEL = { gate: '等门禁', finalize: '写结算', review: '等审查' }
 
   function wakeStatusLabel(phase) {
     if (phase === 'done') return '已完成'
@@ -7135,13 +7953,322 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
-  async function maybeWakeChiefInner(run, userId, profile, todo, project, reason, { skipRun = false, deferRun = false } = {}) {
+  // ── #179: wake keys of Chief runs, bounded retry of a failed wake, gate resweep ────────────────────────────
+  function wakeRecord(userId, profile, todo, topic, wakeKey, reason) {
+    return { wakeKey, todoId: todo.id, topicId: topic.id, userId, profile, reason, phase: todo.phase, gateKind: todo.gateKind || '' }
+  }
+
+  // A wake that went into topic_queue: the drain that launches it carries its key (see drainTopicQueue).
+  function noteQueuedWake(topicId, wake) {
+    const list = wakePending.get(topicId) || []
+    if (!list.some(w => w.wakeKey === wake.wakeKey)) list.push(wake)
+    wakePending.set(topicId, list)
+  }
+
+  function takeQueuedWakes(topicId) {
+    const list = wakePending.get(topicId) || []
+    wakePending.delete(topicId)
+    return list
+  }
+
+  // The wakes of the Chief run that just ended in this session; an entry of another session is left alone.
+  function takeInFlightWakes(topicId, sessionId) {
+    const entry = wakeInFlight.get(topicId)
+    if (!entry) return []
+    if (entry.sessionId && sessionId && entry.sessionId !== sessionId) return []
+    wakeInFlight.delete(topicId)
+    return entry.wakes || []
+  }
+
+  // A person (or a new build start) takes over: the retry count of the topic or card starts again.
+  function clearChiefWakeRetries({ topicId = '', todoId = '' } = {}) {
+    for (const [key, e] of [...wakeRetries]) {
+      if ((topicId && e.wake.topicId === topicId) || (todoId && e.wake.todoId === todoId)) wakeRetries.delete(key)
+    }
+  }
+
+  function forgetWakeRetries(wakes = []) {
+    for (const w of wakes) wakeRetries.delete(`${w.topicId}|${w.todoId}`)
+  }
+
+  /**
+   * The Chief run started by these wakes failed (no failover retry). Each wake gives its key back and is sent
+   * again by retryDueChiefWakes after 30 s / 120 s; the third failure in a row stops and writes a topic message
+   * and a timeline line. Off (`chiefWakeRetry: false`): nothing is released, as before.
+   */
+  function settleFailedWakes(run, wakes, errText) {
+    if (!CHIEF_WAKE_RETRY || !wakes?.length) return 0
+    const why = clampText(String(errText || '总管会话异常中断').replace(/\s+/g, ' ').trim(), 160)
+    const seen = new Set()
+    let settledCount = 0
+    for (const wake of wakes) {
+      const key = `${wake.topicId}|${wake.todoId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const todo = db.getTodo(wake.userId, wake.profile, wake.todoId)
+      if (!todo) continue
+      const e = wakeRetries.get(key) || { failures: 0, nextAt: 0, stopped: false, lastError: '', wake }
+      if (e.stopped) continue
+      e.failures += 1
+      e.lastError = why
+      e.wake = wake
+      if (e.failures < CHIEF_WAKE_MAX_FAILURES) {
+        db.releaseWakeKey(wake.wakeKey)
+        const delay = CHIEF_WAKE_RETRY_DELAYS_MS[e.failures - 1]
+        e.nextAt = clock() + delay
+        db.appendTimeline(wake.userId, wake.profile, todo.id, `总管唤醒失败（${why}），${Math.round(delay / 1000)} 秒后自动重新唤醒（第 ${e.failures}/${CHIEF_WAKE_MAX_FAILURES - 1} 次重试）`, 'orchestrator')
+      } else {
+        e.stopped = true
+        e.nextAt = 0
+        const msg = `自动唤醒连续 ${CHIEF_WAKE_MAX_FAILURES} 次失败（${why}），已停止自动重试；发一条消息或点重试可继续。`
+        db.appendTimeline(wake.userId, wake.profile, todo.id, msg, 'orchestrator')
+        db.addTopicMessage(wake.userId, wake.profile, wake.topicId, { kind: 'system', text: `#${todo.number} ${msg}`, progressNotice: msg, todoId: todo.id })
+        try { log?.warn?.('Chief wake failed 3 times in a row; automatic retry stopped', { todoId: todo.id, topicId: wake.topicId }) } catch {}
+      }
+      wakeRetries.set(key, e)
+      settledCount += 1
+    }
+    if (settledCount) emitUpdated(run, `chief.wake.retry:${wakes[0].topicId}`)
+    return settledCount
+  }
+
+  /** Reconcile pass: sends the wakes whose back-off ended. A card that left the gate it was woken for drops it. */
+  async function retryDueChiefWakes(run) {
+    if (!CHIEF_WAKE_RETRY || !wakeRetries.size) return 0
+    const { userId, profile } = run.identity
+    let sent = 0
+    for (const [key, e] of [...wakeRetries]) {
+      const w = e.wake
+      if (String(w.userId) !== String(userId) || w.profile !== profile) continue
+      // A card that left the gate it was woken for drops the entry first, a stopped one included: otherwise a
+      // card that reached its next gate without a person (no message, no startBuild) stayed skipped by the resweep.
+      const todo = db.getTodo(userId, profile, w.todoId)
+      const topic = db.getTopic(userId, profile, w.topicId)
+      if (!todo || !topic || topic.archived || todo.phase !== w.phase || (todo.gateKind || '') !== w.gateKind) {
+        wakeRetries.delete(key)
+        continue
+      }
+      if (e.stopped || !e.nextAt || e.nextAt > clock()) continue
+      e.nextAt = 0
+      const project = db.getProject(userId, profile, todo.projectId)
+      await maybeWakeChief(run, userId, profile, todo, project, w.reason, { wakeKey: w.wakeKey, quiet: true })
+      // Not claimed again: no Chief of a managing topic takes this card any more, nothing to retry.
+      if (!db.hasWakeKey(w.wakeKey)) {
+        wakeRetries.delete(key)
+        continue
+      }
+      db.appendTimeline(userId, profile, todo.id, `已重新唤醒总管（自动重试第 ${e.failures}/${CHIEF_WAKE_MAX_FAILURES - 1} 次）`, 'orchestrator')
+      sent += 1
+    }
+    return sent
+  }
+
+  // A Chief that is not doing anything right now: no running flag, no launch or drain, no queue, no compression,
+  // and the host does not say it is working.
+  async function chiefIdleForResweep(run, userId, profile, topic) {
+    if (topic.isRunning || launchingTopics.has(topic.id) || drainingTopics.has(topic.id) || isTopicCompressing(topic.id)) return false
+    if (sessionActivity.get(topic.chiefSessionId)?.running) return false
+    if (db.listTopicQueue(userId, profile, topic.id).length) return false
+    const probe = await probeSessionWorking(run, topic.chiefSessionId, { timeoutMs: RECONCILE_PROBE_MS }).catch(() => null)
+    return !(probe?.known && probe.isWorking)
+  }
+
+  /**
+   * #179 (C): reconcile pass. A card at a Chief gate (phase review / confirm, gateOwner chief) of an AUTO topic
+   * with a Chief session, unchanged for GATE_RESWEEP_MS while that Chief is idle, is woken again with a
+   * time-bucketed key `<phase>:resweep:<todoId>:<bucket>`. At most GATE_RESWEEP_MAX times per gate
+   * (phase:gateKind:snapshotSha), then one timeline line says the resweep stopped. Writes no phase or gate field.
+   */
+  async function sweepStuckChiefGates(run) {
+    if (!GATE_RESWEEP_MS) return 0
+    const { userId, profile } = run.identity
+    let swept = 0
+    const atGate = new Set()
+    for (const row of db.listChiefGateTodos()) {
+      if (row.user_id !== userId || row.profile !== profile) continue
+      atGate.add(row.id)
+      const todo = db.getTodo(userId, profile, row.id)
+      if (!todo || todo.gateOwner !== 'chief' || !['review', 'confirm'].includes(todo.phase) || !todo.topicId) continue
+      const now = clock()
+      if (now - Number(todo.updatedAt || 0) < GATE_RESWEEP_MS) continue
+      const topic = db.getTopic(userId, profile, todo.topicId)
+      if (!topic || topic.archived || !topic.autopilot || !topic.chiefSessionId) continue
+      // The bounded wake retry owns this card only while it backs off or after it stopped and said so. An entry
+      // whose retry was sent (nextAt 0) and whose run ended without a failure event the run end saw (stopped, or
+      // the running flag ended by the reconcile probe) is taken over by the resweep.
+      const retryEntry = wakeRetries.get(`${topic.id}|${todo.id}`)
+      if (retryEntry && (retryEntry.stopped || retryEntry.nextAt > 0)) continue
+      const gateKey = `${todo.phase}:${todo.gateKind || ''}:${todo.snapshotSha || ''}`
+      let state = gateResweeps.get(todo.id)
+      if (!state || state.gateKey !== gateKey) {
+        state = { gateKey, count: 0, lastAt: 0, stopNoted: false }
+        gateResweeps.set(todo.id, state)
+      }
+      if (state.count >= GATE_RESWEEP_MAX) {
+        if (!state.stopNoted) {
+          state.stopNoted = true
+          db.appendTimeline(userId, profile, todo.id, `关口重扫已唤醒总管 ${state.count} 次，卡片仍停在总管关口（${todo.phase}/${todo.gateKind}），已停止自动重扫；发一条消息或手动推进可继续。`, 'orchestrator')
+          swept += 1
+        }
+        continue
+      }
+      if (state.lastAt && now - state.lastAt < GATE_RESWEEP_MS) continue
+      if (!(await chiefIdleForResweep(run, userId, profile, topic))) continue
+      const wakeKey = `${todo.phase}:resweep:${todo.id}:${Math.floor(now / GATE_RESWEEP_MS)}`
+      if (db.hasWakeKey(wakeKey)) continue
+      const project = db.getProject(userId, profile, todo.projectId)
+      await maybeWakeChief(run, userId, profile, todo, project, 'gate_resweep', { wakeKey, quiet: true })
+      if (!db.hasWakeKey(wakeKey)) continue
+      state.count += 1
+      state.lastAt = now
+      const minutes = Math.max(1, Math.round((now - Number(todo.updatedAt || 0)) / 60000))
+      const msg = `关口重扫：#${todo.number} 在总管关口（${todo.phase}/${todo.gateKind}）停留约 ${minutes} 分钟且总管空闲，已重新唤醒总管（第 ${state.count}/${GATE_RESWEEP_MAX} 次）`
+      db.appendTimeline(userId, profile, todo.id, msg, 'orchestrator')
+      db.addTopicMessage(userId, profile, topic.id, { kind: 'system', text: msg, progressNotice: msg, todoId: todo.id })
+      swept += 1
+    }
+    for (const todoId of [...gateResweeps.keys()]) if (!atGate.has(todoId)) gateResweeps.delete(todoId)
+    return swept
+  }
+
+  /**
+   * #181 (E): reconcile pass. A building / reviewing card (gate not the user's) of an AUTO topic with an idle Chief,
+   * unchanged for BUILDING_RESWEEP_MS, whose worker session is not working — no host event within that time, no
+   * test gate in flight, and the host does not say it works — wakes the Chief (reason stall_resweep) with the #179
+   * key `<phase>:resweep:<todoId>:<bucket>` and the #179 count (GATE_RESWEEP_MAX per phase / session / run id).
+   * A session the host cannot tell about is left to the stall watchdog. Writes no phase or gate field.
+   */
+  async function sweepStalledWorkerCards(run) {
+    if (!BUILDING_RESWEEP_MS) return 0
+    const { userId, profile } = run.identity
+    let swept = 0
+    const tracked = new Set()
+    for (const row of db.listWorkerPhaseTodos()) {
+      if (row.user_id !== userId || row.profile !== profile) continue
+      const todo = db.getTodo(userId, profile, row.id)
+      if (!todo || !['building', 'reviewing'].includes(todo.phase) || todo.gateOwner === 'human' || !todo.topicId) continue
+      tracked.add(todo.id)
+      const now = clock()
+      if (now - Number(todo.updatedAt || 0) < BUILDING_RESWEEP_MS) continue
+      const sid = todo.phase === 'reviewing' ? todo.reviewSessionId : todo.buildSessionId
+      if (todo.phase === 'building' && gateInFlightFor(todo.id)) continue
+      if (mergingTodos.has(todo.id)) continue
+      const topic = db.getTopic(userId, profile, todo.topicId)
+      if (!topic || topic.archived || !topic.autopilot || !topic.chiefSessionId) continue
+      // One round = phase + worker session + run id (revision moves on every card write, so it cannot key the cap).
+      const runId = todo.phase === 'reviewing' ? todo.reviewRunId : todo.buildRunId
+      const gateKey = `${todo.phase}:${sid || ''}:${runId || ''}`
+      let state = stallResweeps.get(todo.id)
+      if (!state || state.gateKey !== gateKey) {
+        state = { gateKey, count: 0, lastAt: 0, stopNoted: false }
+        stallResweeps.set(todo.id, state)
+      }
+      if (state.count >= GATE_RESWEEP_MAX) {
+        if (!state.stopNoted) {
+          state.stopNoted = true
+          db.appendTimeline(userId, profile, todo.id, `停滞重扫已唤醒总管 ${state.count} 次，卡片仍停在 ${todo.phase}，已停止自动重扫；发一条消息或手动推进可继续。`, 'orchestrator')
+          swept += 1
+        }
+        continue
+      }
+      if (state.lastAt && now - state.lastAt < BUILDING_RESWEEP_MS) continue
+      // The worker is working by evidence: a recent host event, or the host says so. Unknown = not judged here.
+      if (sid) {
+        const lastEventAt = hostEventAt.get(sid) || 0
+        if (lastEventAt && now - lastEventAt < BUILDING_RESWEEP_MS) continue
+        const act = sessionActivity.get(sid)
+        if (act?.running && now - Number(act.updatedAt || 0) < BUILDING_RESWEEP_MS) continue
+        const probe = await probeSessionWorking(run, sid, { timeoutMs: RECONCILE_PROBE_MS }).catch(() => null)
+        if (!probe?.known || probe.isWorking) continue
+      }
+      if (!(await chiefIdleForResweep(run, userId, profile, topic))) continue
+      const wakeKey = `${todo.phase}:resweep:${todo.id}:${Math.floor(now / BUILDING_RESWEEP_MS)}`
+      if (db.hasWakeKey(wakeKey)) continue
+      const project = db.getProject(userId, profile, todo.projectId)
+      await maybeWakeChief(run, userId, profile, todo, project, 'stall_resweep', { wakeKey, quiet: true })
+      if (!db.hasWakeKey(wakeKey)) continue
+      state.count += 1
+      state.lastAt = now
+      const minutes = Math.max(1, Math.round((now - Number(todo.updatedAt || 0)) / 60000))
+      const why = todo.lastError ? `；最近错误：${clampText(String(todo.lastError).replace(/\s+/g, ' '), 120)}` : ''
+      const msg = `停滞重扫：#${todo.number} 在 ${todo.phase} 停留约 ${minutes} 分钟，${sid ? '执行会话已不在工作' : '没有执行会话'}${why}，已唤醒总管处置（第 ${state.count}/${GATE_RESWEEP_MAX} 次）`
+      db.appendTimeline(userId, profile, todo.id, msg, 'orchestrator')
+      db.addTopicMessage(userId, profile, topic.id, { kind: 'system', text: msg, progressNotice: msg, todoId: todo.id })
+      swept += 1
+    }
+    for (const todoId of [...stallResweeps.keys()]) if (!tracked.has(todoId)) stallResweeps.delete(todoId)
+    return swept
+  }
+
+  /**
+   * #181 (C): reconcile pass, the net under the events. For live Chief sessions of this identity (idle topics
+   * included) the host's message_count (sessions.get, a light record) is compared with the count of the last
+   * good sync; only a larger count (or no count yet, e.g. after a reload) reads the transcript. At most
+   * CATCH_UP_PER_TICK topics per pass (least recently looked at first), each at most once per CATCH_UP_TOPIC_MS.
+   * Topics that are running, launching or draining are left to the run path; a topic the same pass already probed
+   * and synced (`skipTopicIds`) counts as looked at.
+   */
+  async function catchUpChiefTopics(run, { skipTopicIds = null } = {}) {
+    if (!CHIEF_CATCH_UP_SYNC || !hasHostMethod(run?.host, ['sessions', 'get'])) return 0
+    const { userId, profile } = run.identity
+    const now = clock()
+    // A topic the reconcile pass probed and synced right now needs no second look this minute.
+    for (const id of skipTopicIds || []) {
+      catchUpCheckedAt.delete(id)
+      catchUpCheckedAt.set(id, now)
+    }
+    const lastLook = id => (catchUpCheckedAt.has(id) ? catchUpCheckedAt.get(id) : -Infinity)
+    const topics = db.listTopics(userId, profile, { includeArchived: false, includeMessages: false })
+      .filter(t => t.chiefSessionId && !t.archived && !t.isRunning && !launchingTopics.has(t.id) && !drainingTopics.has(t.id))
+      .filter(t => now - lastLook(t.id) >= CATCH_UP_TOPIC_MS)
+      .sort((a, b) => lastLook(a.id) - lastLook(b.id))
+      .slice(0, CATCH_UP_PER_TICK)
+    let synced = 0
+    for (const t of topics) {
+      if (run?.signal?.aborted) break
+      catchUpCheckedAt.delete(t.id)
+      catchUpCheckedAt.set(t.id, now)
+      if (catchUpCheckedAt.size > 1000) catchUpCheckedAt.delete(catchUpCheckedAt.keys().next().value)
+      const detail = await valueWithin(safeHostSessionCall(run.host, 'get', [t.chiefSessionId], null), RECONCILE_PROBE_MS, null)
+      const count = hostSessionMessageCount(detail)
+      if (count === null) continue
+      const prev = hostCountSynced.get(t.id)
+      if (prev && prev.sessionId === t.chiefSessionId && count <= prev.count) continue
+      const res = await syncChiefTranscriptDetailed(run, userId, profile, t.id, false)
+      if (!res.ok) continue
+      hostCountSynced.delete(t.id)
+      hostCountSynced.set(t.id, { sessionId: t.chiefSessionId, count })
+      if (hostCountSynced.size > 1000) hostCountSynced.delete(hostCountSynced.keys().next().value)
+      if (res.added) {
+        synced += 1
+        emitUpdated(run, `chief.catchup:${t.id}`)
+      }
+    }
+    return synced
+  }
+
+  // The message count of a host session record (sessions.get), or null when the host does not say.
+  function hostSessionMessageCount(detail) {
+    if (!detail || typeof detail !== 'object') return null
+    for (const o of [detail.session, detail]) {
+      if (!o || typeof o !== 'object') continue
+      for (const k of ['message_count', 'messageCount']) {
+        if (o[k] === undefined || o[k] === null || o[k] === '') continue
+        const n = Number(o[k])
+        if (Number.isFinite(n) && n >= 0) return Math.floor(n)
+      }
+    }
+    return null
+  }
+
+  async function maybeWakeChiefInner(run, userId, profile, todo, project, reason, { skipRun = false, deferRun = false, wakeKey: wakeKeyOverride = '', quiet = false } = {}) {
     adoptOrphanTopics(run, userId, profile)
     const watches = db.getActiveWatchesForTodo(userId, profile, todo.id)
-    // Terminal merge/done events deduplicate without revision suffix so retries never emit duplicate notices
-    const wakeKey = reason === 'merged'
+    // Terminal merge/done events deduplicate without revision suffix so retries never emit duplicate notices.
+    // #179: a retried or resweep wake brings its own key (the released one, or a time-bucketed one).
+    const wakeKey = wakeKeyOverride || (reason === 'merged'
       ? `wake:${todo.id}:merged`
-      : `wake:${todo.id}:${todo.revision}:${todo.phase}:${reason}`
+      : `wake:${todo.id}:${todo.revision}:${todo.phase}:${reason}`)
     for (const w of watches) {
       const topic = db.getTopic(userId, profile, w.topicId)
       // A watch that cannot wake a Chief is never skipped without a trace. Its wake_log key carries the
@@ -7195,16 +8322,21 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         continue
       }
       if (!db.claimWakeKey(wakeKey, todo.id, topic.id)) continue
+      // #179: the key this wake holds, carried by the run it starts (or by the queue item it becomes).
+      const wake = wakeRecord(userId, profile, todo, topic, wakeKey, reason)
 
       const statusLabel = wakeStatusLabel(todo.phase)
 
-      db.addTopicMessage(userId, profile, topic.id, {
-        kind: 'system',
-        text: `关注的任务有进展：#${todo.number} ${todo.title}`,
-        todoId: todo.id,
-        questionTodoId: todo.question?.active && todo.gateOwner === 'human' ? todo.id : '',
-        progressNotice: `关注的任务有进展：#${todo.number} → ${statusLabel}`,
-      })
+      // #179: a retried / resweep wake writes its own line (the caller); the progress notice was said once.
+      if (!quiet) {
+        db.addTopicMessage(userId, profile, topic.id, {
+          kind: 'system',
+          text: `关注的任务有进展：#${todo.number} ${todo.title}`,
+          todoId: todo.id,
+          questionTodoId: todo.question?.active && todo.gateOwner === 'human' ? todo.id : '',
+          progressNotice: `关注的任务有进展：#${todo.number} → ${statusLabel}`,
+        })
+      }
 
       if (todo.phase === 'done' || todo.phase === 'closed') {
         db.clearWatch(topic.id, todo.id)
@@ -7223,6 +8355,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           // 0.9.43: compression in progress: keep the wake for later without marking the topic as running.
           // #64 (C06): same when the calling handle is (or will be) gone: queued, delivered by the next tick.
           db.enqueueTopicItem(userId, profile, topic.id, { kind: 'wake', text: queuedWake })
+          noteQueuedWake(topic.id, wake)
           emitUpdated(run, `chief.wake.queued:${topic.id}`)
           continue
         }
@@ -7236,6 +8369,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           // NEVER drop wakes when Chief is busy: persist in topic_queue so complex multi-todo runs never stall!
           if (!topic.isRunning) db.updateTopic(userId, profile, topic.id, { isRunning: true })
           db.enqueueTopicItem(userId, profile, topic.id, { kind: 'wake', text: queuedWake })
+          noteQueuedWake(topic.id, wake)
           emitUpdated(run, `chief.wake.queued:${topic.id}`)
           continue
         }
@@ -7243,6 +8377,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         try {
           // #125: a wake turn answers no user message.
           setTurnMessage(topic.id, '')
+          // #179: set before the launch, so a run end that arrives at once still finds the wake it carries.
+          wakeInFlight.set(topic.id, { sessionId: topic.chiefSessionId, wakes: [wake] })
           const launched = await launchSessionRun(run, topic.chiefSessionId, wakePrompt, { wait: false }, { topicId: topic.id, detachOnAbort: true })
           if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, topic.chiefSessionId, { wakeText: queuedWake })
           const now = Date.now()
@@ -7263,7 +8399,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         } catch (err) {
           // Keep the wake instead of dropping it: the queue drain retries it with bounded back-off.
           // Not delivered: lastDigestAt is not moved, and the queued copy carries no digest.
+          if (wakeInFlight.get(topic.id)?.wakes?.[0] === wake) wakeInFlight.delete(topic.id)
           db.enqueueTopicItem(userId, profile, topic.id, { kind: 'wake', text: queuedWake })
+          noteQueuedWake(topic.id, wake)
           log?.warn?.(`Chief auto-wake failed, queued for retry: ${String(err?.message || err).slice(0, 200)}`, { topicId: topic.id, error: err.message })
         }
       }
@@ -7744,6 +8882,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const { userId, profile } = run.identity
     const todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
+    // #179: a message to the card starts its automatic wake retry count again.
+    clearChiefWakeRetries({ todoId: todo.id })
     const text = String(note || '').trim()
     // #107: an empty or over-long message is refused with a reason on the card; nothing is sent, nothing cut.
     if (!text) {
@@ -7851,6 +8991,22 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
    */
   function dispose() {
     if (disposed) return
+    // #181 (F1/F3): before the database is refused: every gate still running is written down (pending row kept,
+    // one timeline line), so the next instance resumes it instead of leaving the card building for good.
+    if (SETTLE_RESUME) {
+      for (const [todoId, gate] of gateRuns) {
+        if (gate.done || !gate.meta) continue
+        const { userId: uid, profile: pf, number, round } = gate.meta
+        try {
+          hostDb.upsertPendingSettle(uid, pf, { ...round, stage: 'gate', note: 'reload' }, clock())
+          if (resumedThisInstance.has(todoId) && clock() - instanceStartedAt < RELOAD_STORM_MS) hostDb.refundPendingSettleAttempt(todoId)
+          hostDb.appendTimeline(uid, pf, todoId, GATE_RELOAD_LINE, 'orchestrator')
+          log?.warn?.(`插件重载中止了 #${number} 的测试门禁，待结算已保留，重载后重跑`, { todoId })
+        } catch (err) {
+          log?.warn?.(`dispose: 写待结算记录失败：${err?.message || String(err)}`, { todoId })
+        }
+      }
+    }
     disposed = true
     pendingSettles.clear()
     disposeController.abort()
@@ -8592,6 +9748,30 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return db.getTodo(userId, profile, todo.id)
   }
 
+  /**
+   * #177: what row a `chat.message.created` event announces. `tool`: a tool result — role `tool`, or a call id
+   * (`tool_call_id` / `call_id`) or tool name (`tool_name` / `tool`) on the event; a refused call and a call that
+   * ran look the same here (a blocked call has no chat.tool.* event, only this one). `other`: the event names a
+   * role and carries no tool marker (assistant text, a human message). `unknown`: the event says neither — the
+   * caller then reads the transcript as before, so a host that sends a bare event loses no detection.
+   * Studio's summary role folds `tool` into `user`, so every tool marker is checked before any role.
+   */
+  function messageEventRowKind(event) {
+    const data = event?.data && typeof event.data === 'object' ? event.data : {}
+    const layers = [data, data.payload, data.subject, data.message, data.chat, data.chat?.subject, data.chat?.summary,
+      data.summary, event?.payload, event?.subject, event?.summary, event?.message]
+      .filter(o => o && typeof o === 'object')
+    const str = v => (typeof v === 'string' ? v.trim() : '')
+    let role = ''
+    for (const o of layers) {
+      const r = str(o.role) || str(o.content_role) || str(o.display_role)
+      if (r === 'tool') return 'tool'
+      if (str(o.tool_call_id) || str(o.toolCallId) || str(o.call_id) || str(o.tool_name) || str(o.toolName) || str(o.tool)) return 'tool'
+      if (r && !role) role = r
+    }
+    return role ? 'other' : 'unknown'
+  }
+
   function readHostEventFields(event) {
     const data = event?.data && typeof event.data === 'object' ? event.data : {}
     const payload = event?.payload && typeof event.payload === 'object' ? event.payload : {}
@@ -8841,16 +10021,34 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (type === 'chat.message.created') {
       const matchedTopic = db.findTopicBySessionId(sessionId)
       if (matchedTopic) {
-        const added = await syncChiefTranscript(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, false)
+        // #181 (A): the message comes with the event; the transcript is read only when it does not.
+        const direct = ingestChiefMessageEvent(run, matchedTopic, event)
+        const added = direct.handled
+          ? direct.added
+          : await syncChiefTranscript(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, false)
         if (added) emitActivityThrottled(run, `msg:${sessionId}`, `chief.msg:${matchedTopic.topicId}`, 300)
         if (!chiefLoopStopped.has(sessionId) && sessionActivity.get(sessionId)?.running) {
           await checkChiefLoop(run, matchedTopic, sessionId, chiefDescribeStreak.get(sessionId) || 0)
         }
+        return
       }
+      // #173: build / review sessions are checked for the refused-tool streak only. #177: and only when the new row
+      // is a tool result; an assistant text or a human message cannot extend a streak, so the 60-row read is skipped.
+      if (messageEventRowKind(event) === 'other') return
+      const matchedTodo = REFUSED_TOOL_LOOP_STOP ? db.findTodoBySessionId(sessionId) : null
+      if (matchedTodo) await checkWorkerRefusedToolLoop(run, matchedTodo, sessionId)
       return
     }
 
     if (type === 'chat.usage.updated' || type === 'chat.run.usage.updated') {
+      // #178 (A): the host's context number of the running turn; the run end takes it when its own event has none.
+      // #181 (D): only an explicit context number is kept here; a usage event's input tokens may be a session sum.
+      const ctxTokens = contextReadingOfEvent(data, payload).context
+      if (ctxTokens) {
+        lastContextTokens.delete(sessionId)
+        lastContextTokens.set(sessionId, ctxTokens)
+        if (lastContextTokens.size > 400) lastContextTokens.delete(lastContextTokens.keys().next().value)
+      }
       const u = data.usage || payload.usage || data.run_usage || data
       const inp = Number(u?.inputTokens ?? u?.input_tokens ?? 0) || 0
       const out = Number(u?.outputTokens ?? u?.output_tokens ?? 0) || 0
@@ -8892,6 +10090,18 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   /** Synchronous part of a run end. Returns the job processRunEnd settles, or null (not our session). */
   function acceptRunEnd(run, { sessionId, type, data = {}, payload = {} }) {
+    // #181 (A): the reply a completed Chief run carries (content / output with its host message id) is written
+    // now, before anything reads the transcript; the settle passes then find it stored (same host id).
+    if (type === 'chat.run.completed') {
+      const endedTopic = db.findTopicBySessionId(sessionId)
+      if (endedTopic) {
+        try {
+          ingestChiefMessageEvent(run, endedTopic, { type, data, payload }, { runEnd: true, refStartAt: sessionActivity.get(sessionId)?.startedAt || 0 })
+        } catch (err) {
+          try { log?.warn?.('Chief reply from the run-end event not stored', { sessionId, error: String(err?.message || err).slice(0, 200) }) } catch {}
+        }
+      }
+    }
     activeChiefRuns.delete(sessionId)
     chiefToolCalls.delete(sessionId)
     openToolCalls.delete(sessionId)
@@ -8952,7 +10162,17 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         requestChiefSettle(userId, profile, topicId)
       }
       emitUpdated(run, `chief.ended:${topicId}`)
-      return { kind: 'chief', sessionId, type, outcome, errorText, model, userId, profile, topicId }
+      // #179: the wakes this run carried are taken here (synchronously, once), not in processRunEnd: a job that
+      // is retried after a cut-off handle keeps them on the job. failureFields: the other fields of a failed
+      // event, used when it carries no error text (see describeChiefFailure).
+      const wakes = takeInFlightWakes(topicId, sessionId)
+      const failureFields = outcome === 'failed' ? chiefFailureFields(data, payload) : []
+      // #178 (A): the context number of this turn (run event first, else the newest usage.updated of the run).
+      // #181 (D): per-call context (run event, else the newest usage.updated) and the run's input sum, kept apart.
+      const endReading = contextReadingOfEvent(data, payload)
+      const contextTokens = endReading.context || lastContextTokens.get(sessionId) || 0
+      lastContextTokens.delete(sessionId)
+      return { kind: 'chief', sessionId, type, outcome, errorText, model, userId, profile, topicId, wakes, failureFields, contextTokens, inputTokens: endReading.input }
     }
     const matchedTodo = db.findTodoBySessionId(sessionId)
     if (matchedTodo) {
@@ -8981,9 +10201,23 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       const { userId, profile, topicId } = job
       if (!db.getTopic(userId, profile, topicId)) return
       const matchedTopic = { userId, profile, topicId }
+      // #178 (A): context use of the session as of this turn end (decides the rotation before the next turn).
+      if (job.contextTokens || job.inputTokens) await recordChiefContext(run, { userId, profile, topicId, sessionId, contextTokens: job.contextTokens || 0, inputTokens: job.inputTokens || 0 }).catch(() => null)
       if (outcome === 'failed') {
-        await handleChiefFailureWithFailover(run, userId, profile, topicId, errorText)
+        // #179 (B): a failed event without error text is described from its other fields and the last tool
+        // error of the turn, so lastError says something and failover can classify it.
+        const failure = errorText ? { text: errorText, detailMissing: false } : await describeChiefFailure(run, job)
+        if (!errorText) noteChiefFailureDetail(userId, profile, topicId, job.wakes || [], failure)
+        const retried = await handleChiefFailureWithFailover(run, userId, profile, topicId, failure.text)
+        // #179 (A): a failover retry carries the same wakes on; a turn judged dead gives their keys back.
+        if (retried) {
+          if (job.wakes?.length) wakeInFlight.set(topicId, { sessionId: '', wakes: job.wakes })
+        } else {
+          settleFailedWakes(run, job.wakes || [], failure.text)
+        }
       } else {
+        // #179: a wake turn that ended without failing (completed or stopped) ends their retry count.
+        if (outcome !== 'failed') forgetWakeRetries(job.wakes || [])
         // A turn started since the end (a queued follow-up, a user message) keeps its running flag.
         const newerRun = Boolean(sessionActivity.get(sessionId)?.running) || launchingTopics.has(topicId)
         await syncChiefTranscript(run, userId, profile, topicId, !newerRun)
@@ -9460,7 +10694,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
    * goes back to the merge gate like healUnlaunchedReview (no verdict written, reviewVerdict `none`). Takes the
    * write lock; a settle that ends meanwhile is superseded by it.
    */
-  async function healStalledReview(run, userId, profile, todoId, sid, why) {
+  // #173: `texts` ({ note, line, event }) replaces the stall wording when the review is stopped for another reason.
+  async function healStalledReview(run, userId, profile, todoId, sid, why, texts = null) {
     if (settlingTodos.has(todoId) || reviewLaunchInFlight(todoId)) return false
     const seen = db.getTodo(userId, profile, todoId)
     if (!seen || seen.phase !== 'reviewing' || seen.reviewSessionId !== sid) return false
@@ -9476,10 +10711,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       const cur = db.getTodo(userId, profile, todoId)
       if (!cur || cur.phase !== 'reviewing' || cur.reviewSessionId !== sid) return false
       writeReviewBackToGate(run, userId, profile, cur, {
-        note: `审查疑似卡住（${why}），已停止该审查并回到待合并关口，没有写入任何审查结论；可重新派发审查。`,
-        line: `审查疑似卡住（${why}），已自动回到待合并关口，审查结论清空`,
+        note: texts?.note || `审查疑似卡住（${why}），已停止该审查并回到待合并关口，没有写入任何审查结论；可重新派发审查。`,
+        line: texts?.line || `审查疑似卡住（${why}），已自动回到待合并关口，审查结论清空`,
         clearRun: true,
-        event: 'stall_healed',
+        event: texts?.event || 'stall_healed',
       })
       return true
     } finally {
@@ -9531,6 +10766,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   }
 
   async function reconcileActiveRuns(run) {
+    // #181 (F2): settles a reload cut off, before the active cards are read (they may leave building now).
+    const resumedSettles = await resumePendingSettles(run).catch(err => {
+      if (!disposed) log?.warn?.('Pending settle resume failed', { error: String(err?.message || err).slice(0, 300) })
+      return 0
+    })
     const {
       activeTodos,
       mergingTodosRows = [],
@@ -9538,8 +10778,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       recentTopics = [],
       topicsWithQueue = [],
     } = db.listActiveRuntimeItems()
-    let syncedCount = 0
+    let syncedCount = resumedSettles
     const checkedTopicIds = new Set()
+    const probedTopicIds = new Set() // #181 (C): topics this pass already read from the host
     const topicQueueIds = new Set(topicsWithQueue.map(t => t.id))
 
     // Check active topics, recent topics (catches Web-UI-started runs), and any topic holding queued follow-ups!
@@ -9580,6 +10821,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         continue
       }
 
+      probedTopicIds.add(tp.id)
       const probe = await probeSessionWorking(run, sid, { timeoutMs: RECONCILE_PROBE_MS })
       if (!probe.known) {
         topicIdleProbes.delete(tp.id)
@@ -9680,6 +10922,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       }
       const sid = todo.phase === 'reviewing' ? todo.reviewSessionId : todo.buildSessionId
       if (!sid) continue
+      // #181 (F2): a round a reload cut off belongs to resumePendingSettles (storm guard, attempt cap, 24 h).
+      if (SETTLE_RESUME) {
+        const pending = db.getPendingSettle(todo.id)
+        if (pending && !ownPendingRows.has(todo.id) && pendingRoundOpen(pending, todo)) continue
+      }
       // P0-1: the round is waiting for its background test gate; the settle that takes the result follows.
       if (todo.phase === 'building' && gateInFlightFor(todo.id)) continue
       // P0-2: a session that delivered an event within EVENT_FRESH_MS is alive by evidence; it is not probed
@@ -9756,6 +11003,25 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     // #105: cards waiting too long at a gate the Chief owns get one reminder (no wake, no repeat).
     syncedCount += escalateStaleChiefQuestions(run)
     syncedCount += remindStaleChiefGates(run)
+    // #179: failed wakes whose back-off ended are sent again; cards idle at a Chief gate are woken again.
+    syncedCount += await retryDueChiefWakes(run).catch(err => {
+      log?.warn?.('Chief wake retry failed', { error: String(err?.message || err).slice(0, 300) })
+      return 0
+    })
+    syncedCount += await sweepStuckChiefGates(run).catch(err => {
+      log?.warn?.('Chief gate resweep failed', { error: String(err?.message || err).slice(0, 300) })
+      return 0
+    })
+    // #181 (E): building / reviewing cards whose worker stopped and nothing settled them; (C): idle topics whose
+    // host session grew while the plugin heard nothing.
+    syncedCount += await sweepStalledWorkerCards(run).catch(err => {
+      log?.warn?.('Chief stall resweep failed', { error: String(err?.message || err).slice(0, 300) })
+      return 0
+    })
+    syncedCount += await catchUpChiefTopics(run, { skipTopicIds: probedTopicIds }).catch(err => {
+      log?.warn?.('Chief catch-up sync failed', { error: String(err?.message || err).slice(0, 300) })
+      return 0
+    })
 
     // Drain any queued todos if concurrency slots are available
     const drainedTodos = await drainQueuedTodos(run, run.identity.userId, run.identity.profile)
@@ -10265,6 +11531,19 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
+  /** #183 C: strictly read-only. Topics of run.identity whose last chief reply has human rows after it, plus the
+   * startup self-heal outcome of this plugin load. */
+  function auditTopicSeq(run) {
+    const { userId, profile } = run.identity
+    const audit = db.auditTopicSeq({ userId, profile })
+    const heal = typeof db.getLastTopicSeqSelfHeal === 'function' ? db.getLastTopicSeqSelfHeal() : { enabled: false, healed: [], writes: 0 }
+    return {
+      checkedTopics: audit.checkedTopics,
+      topics: audit.topics,
+      selfHeal: { enabled: Boolean(heal.enabled), healedTopics: (heal.healed || []).length, writes: Number(heal.writes || 0) },
+    }
+  }
+
   /** C3 (#157): read-only status for the settings page (运行环境 → 数据保留清理). */
   function getRetentionStatus(_run) {
     const st = db.getRetentionStatus()
@@ -10302,10 +11581,12 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     getSystemConfigView,
     getHostCapabilities,
     getRetentionStatus,
+    auditTopicSeq,
     runRetentionIfDue: disposedSafe('保留清理', runRetentionIfDue),
     setStartupCheck,
     getModelCatalog,
     readHostMemory,
+    chiefHostMemorySnippet,
     getGithubAuthStatus,
     startGithubDeviceAuth,
     saveGithubToken,
@@ -10371,6 +11652,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     promoteTopicQueueItem,
     stopTopicRun,
     syncChiefTranscript,
+    syncChiefTranscriptDetailed,
+    sweepStalledWorkerCards,
+    resumePendingSettles,
+    catchUpChiefTopics,
     saveLocalChiefReply,
     createTodo,
     // #97: topic / project ownership.
@@ -10392,6 +11677,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     settleWorkerRun: disposedSafe('构建结算', settleWorkerRun),
     askUserQuestion,
     maybeWakeChief,
+    // #179: read-only view of the automatic wake retry state of a topic + card (tests, diagnostics).
+    getChiefWakeRetryState: (topicId, todoId) => {
+      const e = wakeRetries.get(`${topicId}|${todoId}`)
+      return e ? { failures: e.failures, nextAt: e.nextAt, stopped: e.stopped, lastError: e.lastError, wakeKey: e.wake.wakeKey } : null
+    },
     answerQuestion,
     confirmPlan,
     requestChanges,

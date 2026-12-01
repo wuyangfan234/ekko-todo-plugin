@@ -46,7 +46,7 @@ import { chiefEffortToast, createTaskWithTopic } from './trust-view.js'
 import { repairScopeResult } from './topic-scope.js'
 import {
   HELD_REPLY_PENDING_AFTER_MS, HELD_REPLY_MAX_WAIT_MS, HELD_REPLY_MAX_RETRIES, HELD_SYNC_SAVED_FLASH_MS,
-  clearHeldReply, runHeldSync, createStreamDebug, holdFinalReply, hostBoundaryOf, loadHeldReply, resolveHeldReply, saveHeldReply,
+  clearHeldReply, runHeldSync, createStreamDebug, createHeldReplyTrace, heldRetrySchedule, startHeldAutoRetry, holdFinalReply, hostBoundaryOf, loadHeldReply, resolveHeldReply, saveHeldReply,
 } from './stream-settle.js'
 import {
   addPendingSend, createClientNonce, createPendingSend, isUserMessageUpdate, markPendingFailed, prunePendingSends, refreshWaitMs,
@@ -101,6 +101,12 @@ const streamDebug = createStreamDebug(
   heldReplyStorage(),
   typeof window !== 'undefined' ? (window.__ekkoStreamLog = window.__ekkoStreamLog || []) : [],
   typeof console !== 'undefined' ? console : null,
+)
+
+// #182 C: always on (no flag); newest 50 held-reply events on window.__ekkoHeldReplyTrace, also sent to the
+// server buffer read by the get-held-reply-trace RPC.
+const heldTrace = createHeldReplyTrace(
+  typeof window !== 'undefined' ? (window.__ekkoHeldReplyTrace = window.__ekkoHeldReplyTrace || []) : [],
 )
 
 function readBootCache() {
@@ -277,6 +283,26 @@ export function App({ ctx }) {
   const [heldSync, setHeldSync] = useState(null)
   const heldSyncTimerRef = useRef(null)
   const heldSyncBusyRef = useRef(false)
+  // #182 A: plugin config heldReplyRetrySchedule, read from get-held-reply-trace the first time a reply is held
+  // (no RPC at mount); unreadable = on.
+  const heldRetrySwitchRef = useRef(null)
+  const loadHeldRetrySwitch = useCallback(() => {
+    if (!heldRetrySwitchRef.current) {
+      heldRetrySwitchRef.current = Promise.resolve()
+        .then(() => ctx.rpc.call('get-held-reply-trace', null))
+        .then(out => out?.retryScheduleEnabled !== false)
+        .catch(() => true)
+    }
+    return heldRetrySwitchRef.current
+  }, [ctx])
+  // #182 C: held-reply events go to the stream debug log (flag), the always-on ring buffer and the server buffer.
+  const traceHeldRef = useRef(null)
+  traceHeldRef.current = (event, data = {}) => {
+    streamDebug.record(event, data)
+    const entry = heldTrace.record(event, data)
+    if (entry) Promise.resolve().then(() => ctx.rpc.call('record-held-reply-trace', { entry })).catch(() => {})
+  }
+  const traceHeld = useCallback((event, data) => traceHeldRef.current?.(event, data), [])
   // 0.9.42: sends drawn in the chat before the server confirmed them (see optimistic-send.js).
   const [pendingSends, setPendingSends] = useState([])
   const pendingSeqRef = useRef(0)
@@ -825,7 +851,7 @@ export function App({ ctx }) {
         // Do not drop the streamed answer here: the saved list may not have it yet. Keep the unsaved part
         // as a held reply (same render pass as the stream reset, so nothing flashes away).
         const held = holdFinalReply({ topicId: tid, streamText: buf.text, startedAt: buf.startedAt, hostBoundary: turnBoundaryRef.current, messages: topicMessagesRef.current })
-        streamDebug.record('turn.end', { type, topicId: tid, streamChars: buf.text.length, savedAlready: !held, heldChars: held ? held.text.length : 0, hostBoundary: turnBoundaryRef.current })
+        traceHeld('turn.end', { type, topicId: tid, streamChars: buf.text.length, savedAlready: !held, savedHit: !held, heldChars: held ? held.text.length : 0, hostBoundary: turnBoundaryRef.current })
         turnBoundaryRef.current = null
         if (held) {
           saveHeldReply(heldReplyStorage(), held)
@@ -866,7 +892,7 @@ export function App({ ctx }) {
     const held = buf.text
       ? holdFinalReply({ topicId: tid, streamText: buf.text, startedAt: buf.startedAt, hostBoundary: turnBoundaryRef.current, messages: topicMessagesRef.current })
       : null
-    streamDebug.record('turn.end', { type: 'stale-working', topicId: tid, streamChars: buf.text.length, heldChars: held ? held.text.length : 0 })
+    traceHeld('turn.end', { type: 'stale-working', topicId: tid, streamChars: buf.text.length, savedHit: !held, heldChars: held ? held.text.length : 0 })
     turnBoundaryRef.current = null
     if (held) {
       saveHeldReply(heldReplyStorage(), held)
@@ -912,7 +938,7 @@ export function App({ ctx }) {
   // Remove the held copy only once the saved list has the reply.
   useEffect(() => {
     if (!heldReply || heldReply.topicId !== activeTopic?.id || heldView.status !== 'saved') return
-    streamDebug.record('held.cleared', { topicId: heldReply.topicId, savedHit: true, waitedMs: Date.now() - heldReply.endedAt })
+    traceHeld('held.cleared', { topicId: heldReply.topicId, streamChars: heldReply.text.length, savedHit: true, waitedMs: Date.now() - heldReply.endedAt })
     clearHeldReply(heldReplyStorage(), heldReply.topicId)
     setHeldReply(null)
     // After a manual sync, show "已同步" for a moment so the click has a visible result.
@@ -926,7 +952,8 @@ export function App({ ctx }) {
     return () => clearTimeout(heldSyncTimerRef.current)
   }, [heldSync])
 
-  // While a reply is held: ask the server again twice, mark it as waiting (retry button) at 8s,
+  // While a reply is held: re-sync on the backoff table until it is saved (#182 A; plugin config
+  // heldReplyRetrySchedule false = the legacy 2.5 s / 6 s pair), mark it as waiting (retry button) at 8s,
   // and converge to terminal 'unmatched' at 90s (or after 3 failed manual syncs).
   useEffect(() => {
     if (!heldReply) return
@@ -936,30 +963,49 @@ export function App({ ctx }) {
       setHeldClock(Date.now())
       return undefined
     }
-    const timers = [2500, 6000].filter(ms => ms > waited).map(ms => setTimeout(() => { void syncActiveTopic(tid) }, ms - waited))
+    const base = { topicId: tid, streamChars: heldReply.text.length }
+    let cancelled = false
+    let retry = null
+    void loadHeldRetrySwitch().then(enabled => {
+      if (cancelled) return
+      retry = startHeldAutoRetry({
+        held: heldReply,
+        schedule: heldRetrySchedule(enabled),
+        sync: () => syncActiveTopic(tid),
+        getMessages: () => topicMessagesRef.current,
+        trace: traceHeld,
+        onSaved: () => setHeldClock(Date.now()),
+      })
+    })
+    const timers = []
     if (waited < HELD_REPLY_PENDING_AFTER_MS) {
       timers.push(setTimeout(() => {
-        streamDebug.record('held.pending', { topicId: tid, savedHit: false, waitedMs: Date.now() - heldReply.endedAt })
-        setHeldClock(Date.now())
+        traceHeld('held.pending', { ...base, savedHit: false, waitedMs: Date.now() - heldReply.endedAt })
+        // A timer may fire a millisecond early: never set the clock below the threshold it stands for.
+        setHeldClock(Math.max(Date.now(), heldReply.endedAt + HELD_REPLY_PENDING_AFTER_MS))
       }, Math.max(0, HELD_REPLY_PENDING_AFTER_MS - waited)))
     }
     timers.push(setTimeout(() => {
-      streamDebug.record('held.unmatched', { topicId: tid, savedHit: false, waitedMs: Date.now() - heldReply.endedAt })
-      setHeldClock(Date.now())
+      traceHeld('held.unmatched', { ...base, savedHit: false, waitedMs: Date.now() - heldReply.endedAt })
+      setHeldClock(Math.max(Date.now(), heldReply.endedAt + HELD_REPLY_MAX_WAIT_MS))
     }, Math.max(0, HELD_REPLY_MAX_WAIT_MS - waited)))
-    return () => timers.forEach(clearTimeout)
-  }, [heldReply, syncActiveTopic])
+    return () => {
+      cancelled = true
+      retry?.stop()
+      timers.forEach(clearTimeout)
+    }
+  }, [heldReply, syncActiveTopic, traceHeld, loadHeldRetrySwitch])
 
   const retryHeldSync = useCallback(async () => {
     if (!heldReply || heldSyncBusyRef.current) return
     const sync = () => syncActiveTopic(heldReply.topicId, { deep: true })
     const held = heldReply
     heldSyncBusyRef.current = true
-    streamDebug.record('held.retry', { topicId: held.topicId })
+    traceHeld('held.retry', { topicId: held.topicId, streamChars: held.text.length, source: 'manual', waitedMs: Date.now() - held.endedAt })
     const mark = s => setHeldSync({ topicId: held.topicId, endedAt: held.endedAt, state: s.state, reason: s.reason || '' })
     try {
       const outcome = await runHeldSync({ held, before: topicMessagesRef.current, sync, onState: mark })
-      streamDebug.record('held.retry.result', { topicId: held.topicId, state: outcome.state, reason: outcome.reason })
+      traceHeld('held.retry.result', { topicId: held.topicId, streamChars: held.text.length, source: 'manual', state: outcome.state, reason: outcome.reason, savedHit: outcome.state === 'saved', applied: !/快照已过期/.test(outcome.reason) && outcome.state !== 'failed', waitedMs: Date.now() - held.endedAt })
       // The snapshot was dropped (another write landed meanwhile): fetch a fresh one.
       if (/快照已过期/.test(outcome.reason)) {
         void loadState()

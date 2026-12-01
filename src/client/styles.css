@@ -638,7 +638,7 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-left-foot { height: auto; padding: 6px 8px 9px; border-top: 1px solid var(--ot-border-soft); display: flex; flex-direction: column; align-items: stretch; gap: 2px; flex: none; }
 
 /* ===== CENTER CHIEF CHAT ===== */
-.ot-chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--ot-canvas); }
+.ot-chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--ot-canvas); container: ot-chat / inline-size; }
 .ot-chat-head-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
 .ot-chief-avatar { width: 22px; height: 22px; border-radius: 6px; background: var(--ot-subtle); color: var(--ot-text); display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .ot-chat-title-btn { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; border-radius: 5px; padding: 2px 4px; }
@@ -730,6 +730,8 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 .ot-msg-act-btn {
   width: 26px;
@@ -800,6 +802,12 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
   color: var(--ot-meta);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  /* #176: in a very narrow column the status line ends in an ellipsis (full time in the title) instead of
+     running out of the bubble. */
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ot-md { font-size: var(--ot-fs-sm); line-height: 1.62; color: var(--ot-text); word-break: break-word; }
@@ -809,7 +817,9 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-md p { margin: 0 0 8px; }
 .ot-md ul, .ot-md ol { margin: 0 0 8px; padding-left: 18px; }
 .ot-md li { margin: 3px 0; }
-.ot-md code { font-family: var(--ot-mono); font-size: var(--ot-fs-xs); padding: 1px 5px; border-radius: 4px; background: var(--ot-code-bg); white-space: nowrap; }
+/* #176: inline code wraps wherever it sits (a heading, a blockquote, a deeper inline element), not only inside
+   p/li/td/th: a nowrap identifier in a `## title` pushed the whole chat stream sideways at any column width. */
+.ot-md code { font-family: var(--ot-mono); font-size: var(--ot-fs-xs); padding: 1px 5px; border-radius: 4px; background: var(--ot-code-bg); white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
 .ot-md p code, .ot-md li code, .ot-md td code, .ot-md th code { white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
 /* Fenced code blocks (Markdown ``` → <pre><code>) wrap inside the bubble: long lines with spaces and long
    strings without spaces both break. These two rules must stay after the inline-code rules above so that
@@ -833,26 +843,33 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 
 /* Live Thinking & Tool Call Stream */
 .ot-thinking-box { border: 1px solid var(--ot-border-soft); border-radius: 9px; background: var(--ot-surface-2); overflow: hidden; }
-.ot-thinking-trigger { width: 100%; padding: 7px 10px; display: flex; align-items: center; justify-content: space-between; gap: var(--ot-sp-2); font-size: var(--ot-fs-xs); color: var(--ot-text-2); transition: color 120ms ease; }
+.ot-thinking-trigger { width: 100%; padding: 7px 10px; display: flex; flex-wrap: wrap; row-gap: 2px; align-items: center; justify-content: space-between; gap: var(--ot-sp-2); font-size: var(--ot-fs-xs); color: var(--ot-text-2); transition: color 120ms ease; }
 .ot-thinking-trigger:hover { color: var(--ot-text); }
-.ot-thinking-left { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
-.ot-thinking-meta { font-family: var(--ot-mono); font-size: var(--ot-fs-xs); color: var(--ot-muted); font-weight: 400; }
+.ot-thinking-left { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; min-width: 0; }
+.ot-thinking-meta { font-family: var(--ot-mono); font-size: var(--ot-fs-xs); color: var(--ot-muted); font-weight: 400; min-width: 0; overflow-wrap: anywhere; }
 .ot-thinking-content { border-top: 1px solid var(--ot-border-soft); padding: 8px 10px; }
 .ot-thinking-pre { margin: 0; max-height: 180px; overflow-y: auto; font-family: var(--ot-mono); font-size: var(--ot-fs-xs); line-height: 1.55; color: var(--ot-text-2); white-space: pre-wrap; word-break: break-word; }
 
 .ot-tool-strip { display: flex; flex-wrap: wrap; gap: 5px; }
-.ot-tool-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border-radius: 999px; font-size: var(--ot-fs-xs); font-family: var(--ot-mono); background: var(--ot-surface-2); border: 1px solid var(--ot-border-soft); color: var(--ot-text-2); }
+.ot-tool-pill { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; height: 24px; padding: 0 8px; border-radius: 999px; font-size: var(--ot-fs-xs); font-family: var(--ot-mono); background: var(--ot-surface-2); border: 1px solid var(--ot-border-soft); color: var(--ot-text-2); }
 .ot-tool-pill.is-running { border-color: var(--ot-auto-border); background: var(--ot-auto-bg); color: var(--ot-auto-fg); }
 .ot-tool-pill.is-done { color: var(--ot-diff-add-edge); }
 .ot-tool-pill.is-failed { border-color: var(--ot-diff-del-edge); color: var(--ot-tag-bug-fg); }
-.ot-tool-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ot-tool-name { min-width: 0; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* #176: icons keep their size; only the name gives way in a narrow column. */
+.ot-tool-pill > svg { flex: none; }
 
 .ot-msg-meta { display: flex; align-items: center; justify-content: space-between; gap: var(--ot-sp-2); font-size: var(--ot-fs-xs); color: var(--ot-muted); margin-top: 2px; }
 .ot-msg-meta-left { display: inline-flex; align-items: center; gap: 6px; }
-.ot-progress-trace { display: inline-flex; align-items: center; gap: 5px; font-size: var(--ot-fs-xs); color: var(--ot-text-2); padding: 2px 0; }
+.ot-progress-trace { display: inline-flex; align-items: center; gap: 5px; font-size: var(--ot-fs-xs); color: var(--ot-text-2); padding: 2px 0; min-width: 0; max-width: 100%; text-align: left; }
+/* #176: the notice text wraps inside the bubble (long card titles / identifiers); the icon keeps its size. */
+.ot-progress-trace > span { min-width: 0; overflow-wrap: anywhere; }
+.ot-progress-trace > svg { flex: none; }
 .ot-progress-trace:hover { color: var(--ot-text); }
 
-.ot-streaming-bar { display: inline-flex; align-items: center; gap: 7px; font-size: var(--ot-fs-xs); color: var(--ot-meta); padding: var(--ot-sp-1) 0; }
+.ot-streaming-bar { display: inline-flex; flex-wrap: wrap; row-gap: 2px; align-items: center; gap: 7px; max-width: 100%; font-size: var(--ot-fs-xs); color: var(--ot-meta); padding: var(--ot-sp-1) 0; }
+/* #176: status text and stats wrap in a narrow column; the pulse dot keeps its size. */
+.ot-streaming-bar > span:not(.ot-pulse-dot) { min-width: 0; overflow-wrap: anywhere; }
 .ot-stream-stat { font-family: var(--ot-mono); font-size: var(--ot-fs-xs); color: var(--ot-meta); }
 .ot-pulse-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ot-dot-doing); animation: otPulse 1.2s ease-in-out infinite; flex: none; }
 .ot-pulse-icon { color: var(--ot-tone-deep); animation: otPulse 1.3s ease-in-out infinite; }
@@ -880,7 +897,7 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-composer textarea { width: 100%; min-height: 36px; max-height: 112px; border: 0; padding: 0; resize: none; background: transparent; color: var(--ot-text); font-family: inherit; font-size: var(--ot-fs-sm); line-height: 1.45; outline: none; }
 .ot-composer textarea::placeholder { color: var(--ot-muted); }
 .ot-composer-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--ot-sp-2); }
-.ot-composer-tools { display: inline-flex; align-items: center; gap: 5px; min-width: 0; flex: 1; }
+.ot-composer-tools { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; flex: 1; }
 .ot-auto-pill { min-height: 32px; padding: 0 11px 0 9px; border-radius: 999px; font-size: var(--ot-fs-xs); font-weight: 700; letter-spacing: 0.03em; border: 1.5px dashed var(--ot-border); background: transparent; color: var(--ot-muted); flex: none; display: inline-flex; align-items: center; gap: 6px; transition: background 140ms ease, color 140ms ease, border-color 140ms ease; }
 .ot-auto-pill::before { content: ''; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid currentColor; box-sizing: border-box; flex: none; }
 .ot-auto-pill:hover:not(:disabled) { color: var(--ot-text-2); border-color: var(--ot-text-2); }
@@ -1626,6 +1643,8 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-chief-run-banner {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
+  row-gap: 4px;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1646,7 +1665,7 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
   pointer-events: none;
 }
 .ot-chief-run-text { font-size: var(--ot-fs-xs); font-weight: 500; color: var(--ot-auto-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ot-chief-run-right { display: inline-flex; align-items: center; gap: 7px; flex: none; }
+.ot-chief-run-right { display: inline-flex; flex-wrap: wrap; row-gap: 4px; align-items: center; gap: 7px; flex: none; min-width: 0; max-width: 100%; }
 
 .ot-card-run-strip {
   position: relative;
@@ -3778,15 +3797,15 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 }
 
 /* ── v0.9.5 Chief line above the composer + chief sheet ───────────────── */
-.ot-composer-context { display: flex; align-items: center; justify-content: space-between; gap: var(--ot-sp-2); margin: 0 2px 6px; min-width: 0; }
+.ot-composer-context { display: flex; flex-wrap: wrap; row-gap: 4px; align-items: center; justify-content: space-between; gap: var(--ot-sp-2); margin: 0 2px 6px; min-width: 0; }
 .ot-chief-line {
-  display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto;
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; flex: 0 1 auto;
   min-height: 32px; padding: 0 10px 0 4px; border-radius: 999px;
   border: 1px solid var(--ot-border-soft); background: var(--ot-card); color: var(--ot-text);
   font-size: var(--ot-fs-xs); white-space: nowrap; transition: border-color 140ms ease, background 140ms ease;
 }
 .ot-chief-line:hover, .ot-chief-line.is-open { border-color: var(--ek-brand); background: var(--ot-subtle); }
-.ot-chief-line-name { color: var(--ot-text-2); font-weight: 500; flex: none; }
+.ot-chief-line-name { color: var(--ot-text-2); font-weight: 500; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ot-chief-line-sep { color: var(--ot-muted); flex: none; }
 .ot-chief-line-model { font-family: var(--ot-mono); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ot-chief-line-effort { display: inline-flex; align-items: center; gap: 3px; font-weight: 600; flex: none; }
@@ -4377,7 +4396,8 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 .ot-slash-name { flex: none; font-family: var(--ot-mono, ui-monospace, monospace); font-size: var(--ot-fs-sm); font-weight: 600; color: var(--ot-text); }
 .ot-slash-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ot-fs-xs); color: var(--ot-text-2); }
 .ot-ctx-compress-pct { display: none; font-variant-numeric: tabular-nums; }
-.ot-composer-tools .ot-ctx-capsule { margin-left: auto; margin-right: 0; flex: none; }
+/* #176: may shrink (its label ellipsizes) so a narrow column does not clip it out of the tool row. */
+.ot-composer-tools .ot-ctx-capsule { margin-left: auto; margin-right: 0; flex: 0 1 auto; }
 .ot-slash-popover { background-color: var(--ot-canvas); }
 .ot-cmd-confirm-body { padding-bottom: 14px; }
 .ot-cmd-confirm-body p { margin: 0; font-size: var(--ot-fs-sm); line-height: 1.6; color: var(--ot-text); }
@@ -4819,6 +4839,22 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
     padding: var(--ot-sp-3);
     max-width: 100%;
   }
+}
+
+/* ---------- Todo #176: very narrow chat column ----------
+   Measured at a 160px column: the Chief bubble had 58px for text (avatar 26 + gap 10 + paddings), a tool name
+   7px. Below 240px the avatar column, the attachment size and the hover-only title pencil are hidden and
+   paddings shrink; nothing is clipped, the content only gets the room back. */
+@container ot-chat (max-width: 240px) {
+  .ot-col-bar { padding: 0 8px; }
+  .ot-title-edit-ico { display: none; } /* hover-only pencil; double-click on the title still renames */
+  .ot-chat-head-left { gap: 4px; }
+  .ot-chat-title-btn { padding-left: 0; padding-right: 0; }
+  .ot-chat-stream { padding-left: 8px; padding-right: 8px; }
+  .ot-msg-chief-avatar { display: none; }
+  .ot-msg-chief { padding: var(--ot-sp-2); }
+  .ot-msg-att-size { display: none; }
+  .ot-msg-human { max-width: 100%; }
 }
 
 /* ---------- Todo #145: Done-lane 7-day window footer note ---------- */

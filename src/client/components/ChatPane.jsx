@@ -663,7 +663,7 @@ function LiveStreamBlock({ liveStream, isRunning, chiefAgent }) {
                   />
                   <span>{isActivelyThinking ? '正在思考' : '思考过程'}</span>
                 </span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '0 1 auto', minWidth: 0 }}>
                   <span className="ot-thinking-meta">
                     {liveStream.reasoning.length} 字{elapsedMs > 0 ? ` · ${formatDuration(elapsedMs)}` : ''}
                   </span>

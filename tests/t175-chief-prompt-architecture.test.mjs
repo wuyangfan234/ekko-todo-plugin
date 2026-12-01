@@ -1,0 +1,251 @@
+/**
+ * #175: the Chief prompt is seven fixed sections (ROLE, LOOP, OBSERVE, RECORD, SCOPE, GUARD, TOOLS) and the
+ * board data (DATA), with the orchestration protocol written in and the size budgets locked.
+ * Section map and where new rules go: docs/CHIEF-PROMPT-MAP.md. Report: node scripts/chief-prompt-report.mjs.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { buildChiefInstructions } from '../src/server/prompts.mjs'
+import { CHIEF_MEMORY_FALLBACK } from '../src/shared/chief-guard.mjs'
+import {
+  CHIEF_SECTION_ORDER, CHIEF_HARD_BUDGETS, CHIEF_SECTION_TARGETS,
+  chiefPromptFixture, splitChiefSections, checkChiefPromptBudget,
+} from '../scripts/chief-prompt-report.mjs'
+
+const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
+const render = (overrides = {}) => buildChiefInstructions(chiefPromptFixture(overrides))
+const section = (text, name) => splitChiefSections(text).find(s => s.name === name)?.text || ''
+
+test('#175 order: eight fixed sections then DATA, each a `## NAME` line, in every scope branch and strict mode', () => {
+  assert.deepEqual(CHIEF_SECTION_ORDER, ['ROLE', 'LOOP', 'READ', 'OBSERVE', 'RECORD', 'SCOPE', 'GUARD', 'TOOLS', 'DATA'])
+  const variants = [
+    render(),
+    render({ topic: { ...chiefPromptFixture().topic, projectId: '' }, firstCardBinds: true }),
+    render({ topic: { ...chiefPromptFixture().topic, projectId: '' }, firstCardBinds: false }),
+    render({ settings: { chiefStrictOrchestration: false, chiefAuthority: {} } }),
+  ]
+  for (const text of variants) {
+    assert.deepEqual(splitChiefSections(text).map(s => s.name), CHIEF_SECTION_ORDER)
+    assert.ok(text.startsWith('## ROLE\n'), 'nothing before ROLE')
+  }
+})
+
+test('#175 ROLE: the Chief system prompt first, the charter right after it, output is judgement not code', () => {
+  const text = render({ settings: { chiefStrictOrchestration: true, chiefAuthority: {}, charter: '章程：先合 main 再派工' } })
+  const role = section(text, 'ROLE')
+  const sys = chiefPromptFixture().chiefAgent.systemPrompt
+  assert.equal(role.split('\n')[1], sys, 'the system prompt is the first line under ## ROLE')
+  assert.ok(role.indexOf(sys) < role.indexOf('Standing Charter (User-authored team rules — highest priority):'))
+  assert.ok(role.includes('章程：先合 main 再派工'))
+  assert.match(role, /产出是判断、拆解、派发与验收，不是代码/)
+  assert.ok(section(render(), 'ROLE').length <= CHIEF_SECTION_TARGETS.ROLE, 'ROLE within its target without a charter')
+})
+
+test('#175 budget: total ≤ 10,500 on the fixture (was 13,714 before #175 on the same fixture)', () => {
+  const text = render()
+  assert.ok(text.length <= CHIEF_HARD_BUDGETS.totalMax, `total ${text.length}`)
+  assert.equal(CHIEF_HARD_BUDGETS.totalMax, 10500)
+})
+
+test('#175 budget: TOOLS ≤ 2,950 (3,200 minus the READ section)', () => {
+  const n = section(render(), 'TOOLS').length
+  assert.ok(n > 0 && n <= CHIEF_HARD_BUDGETS.toolsMax, `TOOLS ${n}`)
+  assert.equal(CHIEF_HARD_BUDGETS.toolsMax, 2950)
+  assert.equal(CHIEF_SECTION_TARGETS.READ, 250)
+  assert.equal(CHIEF_HARD_BUDGETS.toolsMax + CHIEF_SECTION_TARGETS.READ, 3200, 'READ came out of the TOOLS budget')
+})
+
+test('#175 budget: LOOP + OBSERVE ≥ 1,600, and every protocol section within its target', () => {
+  const text = render()
+  const n = section(text, 'LOOP').length + section(text, 'OBSERVE').length
+  assert.ok(n >= CHIEF_HARD_BUDGETS.loopObserveMin, `LOOP+OBSERVE ${n}`)
+  for (const [name, max] of Object.entries(CHIEF_SECTION_TARGETS)) {
+    assert.ok(section(text, name).length <= max, `${name} ${section(text, name).length} > ${max}`)
+  }
+  assert.deepEqual(checkChiefPromptBudget(text), [])
+})
+
+test('#175 understand: three levels of fact, unverified guesses marked, acceptance items belong to worker/reviewer', () => {
+  const loop = section(render(), 'LOOP')
+  assert.match(loop, /事实分三级——用户原话（引述）\/ 已核实（带出处：文件:行、命令与其输出）\/ 推测（必须标注）/)
+  assert.match(loop, /禁：推测写成事实；用假设填空/)
+  assert.match(loop, /做完是什么样/)
+  assert.match(loop, /验收判据的具体条目归 worker \/ 审查者，你只写目标与边界/)
+})
+
+test('#175 dispatch: the spec is self-contained (no "see a later message" placeholder) in four fixed parts', () => {
+  const loop = section(render(), 'LOOP')
+  assert.match(loop, /spec 必须自足/)
+  assert.match(loop, /「详见后续消息 \/ 见某外部文件」这类占位/)
+  assert.match(loop, /外部文件只作附加证据，关键事实写进 spec 正文/)
+  assert.match(loop, /① 用户原话（逐字）② 已核实事实（带出处）③ 硬约束 \/ 非目标 ④ 开放问题/)
+  assert.match(loop, /目标 \/ 产出形态[^\n]*\/ 可用素材[^\n]*\/ 边界/)
+  assert.match(loop, /只报一行：卡号 \+ 做什么 \+ 谁在做/)
+})
+
+test('#175 split: three criteria decide parallel or serial; serial cards name the prior card and its commit', () => {
+  const loop = section(render(), 'LOOP')
+  assert.match(loop, /并行三判据 ① 能否独立合并 \/ 独立验收 ② 是否改同一文件或同一模块 ③ 是否有先后依赖/)
+  assert.match(loop, /三条全过 → 并派；任一不过 → 串行[^\n]*「前置卡 \+ 合入提交」/)
+  assert.match(loop, /一卡一成果/)
+})
+
+test('#175 split: the same file touched by cards in flight must be named (dist/server.mjs)', () => {
+  const loop = section(render(), 'LOOP')
+  assert.match(loop, /同文件面必须点名[^\n]*dist\/server\.mjs[^\n]*要么串行，要么两张 spec 各写改区与「不得触碰对方改区」/)
+})
+
+test('#175 observe: progress is queried, not remembered; three failures force another route', () => {
+  const loop = section(render(), 'LOOP')
+  assert.match(loop, /进度靠查，不靠记/)
+  assert.match(loop, /list_todos \/ get_todo_detail \/ get_todo_diff \/ get_todo_conversation \/ inspect_project_repo/)
+  assert.match(loop, /同一卡连续 3 次失败或退回 → 禁止原样重派，必须换路（换 agent \/ 换切法 \/ 拆小）并记进 brief/)
+})
+
+test('#175 observe: a review loop of 24 hours in one topic stops the patch cycle', () => {
+  assert.match(section(render(), 'LOOP'), /24 小时内同一话题多张卡反复进审查环 → 停补丁循环，改开研究 \/ 重设计卡/)
+})
+
+test('#175 report: five fixed parts, at most six lines, nothing repeated from the last turn', () => {
+  const loop = section(render(), 'LOOP')
+  assert.match(loop, /汇报五段（≤6 行）：结论 \/ 证据 \/ 我做了什么 \/ 现在卡在哪 \/ 要不要你决策/)
+  assert.match(loop, /不重述上一轮已发过的内容/)
+  assert.match(loop, /【收口】\n- 话题内的卡全部落地 → brief 更新为「已完成 \+ 交付物位置 \+ 遗留项」/)
+})
+
+test('#175 READ: right after LOOP, ≤250 chars, one condition → action line per source of large returns', () => {
+  const text = render()
+  const names = splitChiefSections(text).map(s => s.name)
+  assert.equal(names[names.indexOf('LOOP') + 1], 'READ')
+  const read = section(text, 'READ')
+  assert.ok(read.length > 0 && read.length <= CHIEF_SECTION_TARGETS.READ, `READ ${read.length}`)
+  const rules = read.split('\n').filter(l => l.startsWith('- '))
+  assert.equal(rules.length, 5)
+  for (const l of rules) assert.match(l, / → /, `condition → action: ${l}`)
+  // Key action words of each of the five rules (keywords only, not the full text).
+  const keys = [
+    ['References', '不整包读'],
+    ['search_files', 'grep -n', 'offset/limit', '命中区'],
+    ['grep -c', 'wc -l', '--stat', '尾部'],
+    ['get_todo_diff', 'get_todo_detail', '缺失', '截断', 'get_todo_conversation'],
+    ['已取到', '回复', 'brief', '不重读'],
+  ]
+  keys.forEach((words, i) => { for (const w of words) assert.ok(rules[i].includes(w), `rule ${i + 1} lacks ${w}`) })
+  const removed = text.replace(read + '\n', '')
+  assert.ok(checkChiefPromptBudget(removed).some(f => f.startsWith('section order')), 'missing READ breaks the order')
+})
+
+test('#175 OBSERVE: a table of the six arrival states, each with evidence / move on / ask', () => {
+  const obs = section(render(), 'OBSERVE')
+  assert.match(obs, /\| 到达态 \| 先看 \| 可自行推进 \| 必须问人 \|/)
+  const rows = obs.split('\n').filter(l => l.startsWith('| ') && !l.startsWith('| 到达态'))
+  assert.deepEqual(rows.map(r => r.split('|')[1].trim()), ['confirm', 'review/approved', 'review/changes', 'failed', 'deliverable', 'question（chief 代答）'])
+  for (const r of rows) assert.equal(r.split('|').length, 6, `four cells: ${r}`)
+  assert.match(obs, /confirm_plan/)
+  assert.match(obs, /merge_build/)
+  assert.match(obs, /逐条返工指令（带 file:line）/)
+  assert.match(obs, /不跑 review \/ merge/)
+  assert.match(obs, /越权 → ask_user（规则 12）/)
+})
+
+test('#175 RECORD: the brief is a ledger with update moments; #171 fallback single-sourced', () => {
+  const rec = section(render(), 'RECORD')
+  assert.match(rec, /brief 是账本不是日记：Goal=完成形态；Progress=已完成 \+ 证据；Next=下一动作 \+ 谁做/)
+  assert.match(rec, /Waiting=[^；]+；Blocked=/)
+  assert.match(rec, /更新时机：派发后 \/ 过关后 \/ 失败后 \/ 决策后/)
+  assert.ok(rec.includes(CHIEF_MEMORY_FALLBACK))
+  assert.equal(render().split(CHIEF_MEMORY_FALLBACK).length - 1, 1, 'the fallback appears once')
+  const src = read('src/server/prompts.mjs')
+  assert.equal((src.match(/CHIEF_MEMORY_FALLBACK/g) || []).length, 2, 'imported once, used once')
+  assert.equal((src.match(/injectHostMemory/g) || []).length, 1, 'one host-memory switch')
+})
+
+test('#175 SCOPE: short lines, every earlier meaning kept', () => {
+  const owned = section(render(), 'SCOPE')
+  assert.ok(owned.split('\n').every(l => l.length <= 260), 'no long single-sentence block')
+  assert.match(owned, /CALLER_AMBIGUOUS[^\n]*caller_topic_id=tp-0001[^\n]*本名直呼/)
+  assert.match(owned, /actually belongs to another project, call set_topic_project/)
+  assert.match(owned, /never send the user to the topic menu/)
+  assert.match(owned, /只读，用户在本话题明说要处理时才接管/)
+  assert.match(owned, /挂到那个项目的话题/)
+  const open = section(render({ topic: { ...chiefPromptFixture().topic, projectId: '' }, firstCardBinds: true }), 'SCOPE')
+  assert.match(open, /The first card you create here fixes it/)
+  assert.match(open, /Never take a card over on your own/)
+})
+
+test('#175 GUARD: read freedom / write boundary / when to stop, behind the strict switch', () => {
+  const guard = section(render(), 'GUARD')
+  assert.match(guard, /IRON LAW — YOU ARE A DISPATCHER, NOT A WORKER/)
+  assert.match(guard, /读的自由/)
+  assert.match(guard, /写的边界/)
+  assert.match(guard, /何时停手：Dispatch rule: as soon as you can state the user's goal and how to verify it is done/)
+  const loose = section(render({ settings: { chiefStrictOrchestration: false, chiefAuthority: {} } }), 'GUARD')
+  assert.doesNotMatch(loose, /IRON LAW/)
+  assert.match(loose, /Do not edit project source code directly when a builder agent is available/)
+})
+
+test('#175 TOOLS: grouped, every routing meaning kept, the old duplicated deferred-tool text merged', () => {
+  const tools = section(render(), 'TOOLS')
+  assert.match(tools, /`run_build`（槽位满自动进 queued/)
+  assert.match(tools, /`retry_merge`（仅限因合并失败停在 failed 的卡/)
+  assert.match(tools, /不用宿主 `clarify`[^\n]*改用 ask_user/)
+  assert.match(tools, /`list_schedules`、`create_schedule`、`update_schedule`、`delete_schedule`/)
+  assert.match(tools, /`get_system_config`、`configure_chief`、`configure_agent`/)
+  assert.match(tools, /`@AgentName`[^\n]*本地路径/)
+  assert.match(tools, /autopilot 开且项目允许 auto-merge[^\n]*NEVER bypass a locked deployment redline/)
+  assert.match(tools, /NEVER busy-wait：不 sleep、不轮询/)
+  assert.equal((tools.match(/^6\. /gm) || []).length, 1, 'the duplicated rule 6 is gone')
+  assert.equal((tools.match(/tool_search \/ tool_describe \/ tool_call/g) || []).length, 1, 'deferred tools described once')
+  const nums = (tools.match(/^(\d+)\. /gm) || []).map(s => Number(s))
+  assert.deepEqual(nums, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+})
+
+test('#175 counter-example: a longer TOOLS section or a missing LOOP turns the budget check red', () => {
+  const text = render()
+  assert.deepEqual(checkChiefPromptBudget(text), [])
+  const longer = text.replace('## TOOLS\n', `## TOOLS\n${'x'.repeat(400)}\n`)
+  assert.ok(checkChiefPromptBudget(longer).some(f => f.startsWith('TOOLS ')), 'TOOLS +400 is caught')
+  const sections = splitChiefSections(text)
+  const noLoop = sections.filter(s => s.name !== 'LOOP').map(s => s.text).join('\n')
+  const failures = checkChiefPromptBudget(noLoop)
+  assert.ok(failures.some(f => f.startsWith('section order')), 'missing LOOP breaks the order')
+  assert.ok(failures.some(f => f.startsWith('LOOP+OBSERVE')), 'missing LOOP breaks the protocol floor')
+  const bloated = text.replace('## DATA\n', `## DATA\n${'y'.repeat(1000)}\n`)
+  assert.ok(checkChiefPromptBudget(bloated).some(f => f.startsWith('total ')), 'total +1000 is caught')
+})
+
+test('#175 counter-example on the source: a mutant prompts.mjs without LOOP or with padded TOOLS fails the check', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ekko-t175-'))
+  try {
+    mkdirSync(join(root, 'server'))
+    mkdirSync(join(root, 'shared'))
+    writeFileSync(join(root, 'shared', 'chief-guard.mjs'), read('src/shared/chief-guard.mjs'))
+    const src = read('src/server/prompts.mjs')
+    const mutants = {
+      'no-loop': src.replace('    CHIEF_LOOP_SECTION,\n', ''),
+      'long-tools': src.replace("    'Available MCP tools (`ekko-todo` server — 34 tools):',\n", `    'Available MCP tools (\`ekko-todo\` server — 34 tools):',\n    '${'z'.repeat(400)}',\n`),
+    }
+    for (const [name, body] of Object.entries(mutants)) {
+      assert.notEqual(body, src, `${name}: the mutation applied`)
+      const file = join(root, 'server', `prompts-${name}.mjs`)
+      writeFileSync(file, body)
+      const mod = await import(pathToFileURL(file).href)
+      const failures = checkChiefPromptBudget(mod.buildChiefInstructions(chiefPromptFixture()))
+      assert.ok(failures.length > 0, `${name} must turn red`)
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('#175 docs: the prompt map exists, is short, and names every section with its budget', () => {
+  const map = read('docs/CHIEF-PROMPT-MAP.md')
+  assert.ok(map.split('\n').length <= 120, 'map ≤ 120 lines')
+  for (const name of CHIEF_SECTION_ORDER) assert.match(map, new RegExp(`\\b${name}\\b`), name)
+  assert.match(map, /10,500|10500/)
+  assert.match(map, /2,950|2950/)
+  assert.match(map, /1,600|1600/)
+  assert.match(read('docs/CHIEF-PROMPT-SAMPLE.md'), /## ROLE[\s\S]*## LOOP[\s\S]*## TOOLS[\s\S]*## DATA/)
+})

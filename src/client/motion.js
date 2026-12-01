@@ -288,6 +288,28 @@ export function planCelebration({ completed = [], seenKeys, reduced = false, act
 }
 
 /**
+ * Candidate points (viewport, best first) for a completion burst, all of them in the done lane (Todo #174):
+ * the completed card where it is laid out inside the done lane, else the centre of the done lane, else the centre
+ * of the phone's done tab. The card point is only used when it falls inside the done lane's rect, so a card that is
+ * still measured in its old lane can never start the burst there. Feed the result to pickBurstOrigin.
+ *
+ * @param {{ card?: { x: number, y: number } | null, lane?: { left: number, top: number, right: number, bottom: number } | null, tab?: { x: number, y: number } | null }} input
+ *   card: layout centre of the card, only when its node is inside the done lane; lane: done lane viewport rect;
+ *   tab: centre of the done tab.
+ * @returns {({ x: number, y: number } | null)[]}
+ */
+export function completionBurstCandidates({ card = null, lane = null, tab = null } = {}) {
+  const laneShown = Boolean(lane) && lane.right > lane.left && lane.bottom > lane.top
+  const inLane = p => laneShown && p && Number.isFinite(p.x) && Number.isFinite(p.y)
+    && p.x >= lane.left && p.x <= lane.right && p.y >= lane.top && p.y <= lane.bottom
+  return [
+    inLane(card) ? card : null,
+    laneShown ? { x: (lane.left + lane.right) / 2, y: lane.top + Math.min((lane.bottom - lane.top) / 2, 28) } : null,
+    tab || null,
+  ]
+}
+
+/**
  * First candidate point that lies inside `bounds`, relative to its top-left corner; null when none does
  * (the card and the done lane are both off screen, so there is nothing to celebrate on).
  *

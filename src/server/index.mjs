@@ -35,6 +35,8 @@ export function apply(ctx) {
     buildStallWarnMs: ctx.config?.buildStallWarnMs,
     buildStallHealMs: ctx.config?.buildStallHealMs,
     buildStallCooldownMs: ctx.config?.buildStallCooldownMs,
+    // #183 C: startup self-heal of buried chief replies (default on).
+    topicSeqSelfHeal: ctx.config?.topicSeqSelfHeal,
     log: ctx.log,
   })
   const orchestrator = createOrchestrator({

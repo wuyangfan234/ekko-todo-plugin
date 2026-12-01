@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Ekko ToDo v0.9.89 plugin contract covering live Chief/Todo session synchronization, idempotent non-blocking merging with merging phase, Web-UI session category/hidden isolation, agent turn budgets (default 500, 0=unlimited, 1-2000), Notion-style humanized random avatars, live running status telemetry, default Chief recommendation prefill in approvals, merge retry from a failed merge (retry-merge / retry_merge), and 34 MCP tools.",
+  "description": "Ekko ToDo v0.9.92 plugin contract covering live Chief/Todo session synchronization, idempotent non-blocking merging with merging phase, Web-UI session category/hidden isolation, agent turn budgets (default 500, 0=unlimited, 1-2000), Notion-style humanized random avatars, live running status telemetry, default Chief recommendation prefill in approvals, merge retry from a failed merge (retry-merge / retry_merge), and 34 MCP tools.",
   "models": {
     "empty": {
       "type": "null",
@@ -568,7 +568,7 @@
         "projects": { "type": "array", "description": "Registered local and GitHub Git projects.", "items": { "type": "object", "description": "Project record.", "properties": {}, "required": [], "additionalProperties": true } },
         "agents": { "type": "array", "description": "Configured Agents with primary/fallback model chains.", "items": { "type": "object", "description": "Agent record.", "properties": {}, "required": [], "additionalProperties": true } },
         "memories": { "type": "array", "description": "Structured Chief, Project, and Agent memories.", "items": { "type": "object", "description": "Memory entry.", "properties": {}, "required": [], "additionalProperties": true } },
-        "topics": { "type": "array", "description": "Chief conversation topics with auto-title, pin/archive, and Topic Brief. #139: each message in topics[].messages carries a per-topic monotonic integer seq (topic_messages.seq, paired with internal topic_messages.pending_bind for promoted/interrupted follow-ups) ordered by conversation sequence (numeric host_message_id order primary, insertion order for non-host rows) rather than wall-clock createdAt. C6A (#154): only active topics (topics with at least one non-terminal todo or isRunning/launching) carry at most the newest 20 messages in topics[].messages; inactive topics carry messages: [] with their full count in topics[].messageCount and topics[].messagesOmitted. Older messages and full history are fetched on demand via list-topic-messages.", "items": { "type": "object", "description": "Topic record. #97: projectId of a topic stored without a project that holds cards is set once, on the first snapshot or Chief use after the upgrade, to the project most of its cards belong to (see CONTRACTS.md, Topic / project ownership). topicScopeReason, read-only and derived on every read (never stored, not an input), is present only when the topic has no project or holds cards of other projects: { code: 'no-project' | 'foreign-todos', message: string (Chinese sentence the page can show as it is), projectId: string (the topic's project, '' for no-project), todoCount: integer (cards in the topic), foreignTodoCount: integer (cards in it that are not of its project; equals todoCount for no-project), suggestedProjectId?: string (only for foreign-todos when every card in the topic is of one and the same other existing project: the project the topic should probably be moved to with update-topic; nothing is changed automatically) }. Absent on every other topic.", "properties": {}, "required": [], "additionalProperties": true } },
+        "topics": { "type": "array", "description": "Chief conversation topics with auto-title, pin/archive, and Topic Brief. #139: each message in topics[].messages carries a per-topic monotonic integer seq (topic_messages.seq, paired with internal topic_messages.pending_bind for promoted/interrupted follow-ups) ordered by conversation sequence (numeric host_message_id order primary, insertion order for non-host rows) rather than wall-clock createdAt. C6A (#154): only active topics (topics with at least one non-terminal todo or isRunning/launching) carry at most the newest 20 messages in topics[].messages; inactive topics carry messages: [] with their full count in topics[].messageCount and topics[].messagesOmitted. Older messages and full history are fetched on demand via list-topic-messages.", "items": { "type": "object", "description": "Topic record. #97: projectId of a topic stored without a project that holds cards is set once, on the first snapshot or Chief use after the upgrade, to the project most of its cards belong to (see CONTRACTS.md, Topic / project ownership). topicScopeReason, read-only and derived on every read (never stored, not an input), is present only when the topic has no project or holds cards of other projects: { code: 'no-project' | 'foreign-todos', message: string (Chinese sentence the page can show as it is), projectId: string (the topic's project, '' for no-project), todoCount: integer (cards in the topic), foreignTodoCount: integer (cards in it that are not of its project; equals todoCount for no-project), suggestedProjectId?: string (only for foreign-todos when every card in the topic is of one and the same other existing project: the project the topic should probably be moved to with update-topic; nothing is changed automatically) }. Absent on every other topic. #178: chiefContext, read-only (column topics.chief_context_json, written only by db.setTopicChiefContext; '{}' reads as all zero): { sessionId: string (the Chief session the numbers belong to, '' = none), contextTokens: integer (the host's own context number of that session at its last turn end, tokens), contextLimit: integer (context window the host declares for the session's model, tokens; 0 = unknown, then no rotation), contextPct: number (contextTokens / contextLimit × 100, one decimal; 0 when contextLimit is 0), updatedAt: integer (ms), rotations: integer (fresh Chief sessions this topic got for context), lastRotatedAt: integer (ms, 0 = never), lastRotatedFrom: string (archived old session id of the newest rotation) }.", "properties": {}, "required": [], "additionalProperties": true } },
         "todos": { "type": "array", "description": "C6A (#154): Workbench shell todo slice — all non-terminal (active) todos in full plus at most the newest 50 terminal (done/closed) todos ordered by (updatedAt DESC, id DESC) in summary state (stubbed: true, full details loaded via get-todo-detail). Older terminal cards beyond the newest 50 are fetched via Keyset RPC list-archived-todos; archivedTodosTotal reports the real total number of terminal cards in storage.", "items": { "type": "object", "description": "Todo record. Since 0.9.68 a card reduced to a summary/stub (including the newest 50 terminal cards in C6A snapshots and cards returned by list-archived-todos) carries stubbed: true and stubbedFields (names of the detail fields that had content: spec, plan, diffs, buildChat, timeline, evidence, question, fallbackHistory); it keeps id, number, title, kind, createdBy, phase, gateOwner, gateKind, projectId, topicId, agentId, reviewerId, engine, withPlan, tags, lastError, revision, createdAt, updatedAt, branch, worktreePath, snapshotSha, reviewedSha, buildSessionId, reviewSessionId, an evidence object reduced to its numbers, booleans and strings of at most 120 characters, an active question, diffCount and hasPlan; spec and plan are empty strings and diffs, buildChat, timeline, fallbackHistory empty arrays. get-todo-detail loads the full details (and works for cards not present in the snapshot). Absent on a card that was not reduced. #97: topicProjectMismatch, read-only and derived on every read (never stored, not accepted as input), is present only on a card whose topic is not a topic of its project: { todoProjectId: string (the card's project), topicProjectId: string (the project of its topic, '' when the topic has no project or no longer exists), topicId: string (todos.topic_id as stored, may be ''), topicExists: boolean, repairable: boolean (false while phase is building, reviewing or merging), reason: string ('' when repairable, else 任务正在执行（构建 / 审查 / 合并中），先等当前轮结束或停止后再修) }. Absent on every other card; a stub keeps it and get-todo-detail returns it too. Such a card wakes no Chief and no Chief tool acts on it from the wrong topic; repair-todo-topic moves it. Since #103 every todo (stub included) carries reviewedSha (string, column todos.reviewed_sha TEXT NOT NULL DEFAULT ''): the full 40-character sha of the worktree HEAD the current independent review was dispatched on, '' when the card has no review snapshot (never reviewed, reviewed before #103, or a build was dispatched since); the merge gate warns before merging when reviewedSha is empty and settings.confirmUnreviewedMerge is true.", "properties": {}, "required": [], "additionalProperties": true } },
         "archivedTodosTotal": { "type": "integer", "minimum": 0, "description": "C6A (#154): Real total number of terminal (done/closed) todos in storage for this user/profile, allowing clients to know how many older terminal cards remain unloadable via list-archived-todos." },
         "archivedTodosNextCursor": {
@@ -1228,6 +1228,110 @@
       "required": ["ok", "content"],
       "additionalProperties": true
     },
+    "recordHeldReplyTraceInput": {
+      "type": "object",
+      "description": "#182 C: append one held-reply event to the in-memory trace buffer of the caller's run.identity (newest 50 kept).",
+      "properties": {
+        "entry": {
+          "type": "object",
+          "description": "#182 C: one held-reply event reported by the page. Counts, flags and ids only; never any message text.",
+          "properties": {
+            "at": { "type": "integer", "description": "Unix ms when the page recorded the event.", "minimum": 0 },
+            "event": { "type": "string", "description": "turn.end = a Chief turn ended (savedHit true = nothing held); held.pending = the held reply reached 8 s and shows 这条回复还在同步; held.retry / held.retry.result = one sync attempt and its judgement; held.unmatched = 90 s reached without a saved copy; held.cleared = the saved list had it and the held copy was removed.", "enum": ["turn.end", "held.pending", "held.retry", "held.retry.result", "held.unmatched", "held.cleared"] },
+            "topicId": { "type": "string", "description": "Topic of the held reply.", "maxLength": 120 },
+            "streamChars": { "type": "integer", "description": "Length in characters of the streamed / held text.", "minimum": 0 },
+            "waitedMs": { "type": "integer", "description": "Milliseconds since the turn ended (0 for turn.end).", "minimum": 0 },
+            "savedHit": { "type": "boolean", "description": "Optional. The saved message list had the reply at this point." },
+            "applied": { "type": "boolean", "description": "Optional, held.retry.result only. false = the sync snapshot was not applied (a write landed meanwhile, or the call failed); the attempt counts as unresolved." },
+            "attempt": { "type": "integer", "description": "Optional, held.retry / held.retry.result only. 1-based attempt number of the automatic retry run (manual syncs omit it).", "minimum": 0 },
+            "source": { "type": "string", "description": "Optional, held.retry / held.retry.result only. auto = backoff table; manual = the 立即同步 / 刷新 button.", "enum": ["auto", "manual"] }
+          },
+          "required": ["at", "event", "topicId", "streamChars", "waitedMs"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["entry"],
+      "additionalProperties": false
+    },
+    "recordHeldReplyTraceOutput": {
+      "type": "object",
+      "description": "#182 C: result of appending a held-reply trace entry.",
+      "properties": {
+        "size": { "type": "integer", "description": "Entries now in the caller's buffer (at most 50).", "minimum": 0, "maximum": 50 }
+      },
+      "required": ["size"],
+      "additionalProperties": false
+    },
+    "auditTopicSeqOutput": {
+      "type": "object",
+      "description": "#183 C: read-only audit of message order in the caller's topics (run.identity), plus the startup self-heal outcome of this plugin load.",
+      "properties": {
+        "checkedTopics": { "type": "integer", "description": "Topics of the caller that hold at least one message with seq > 0.", "minimum": 0 },
+        "topics": {
+          "type": "array",
+          "description": "Topics that have a chief row and at least one human row (send_error empty) after the last chief row, largest offset first. Empty = every last chief reply is followed by system rows only.",
+          "items": {
+            "type": "object",
+            "description": "#183 C: one topic whose last chief reply has user messages after it.",
+            "properties": {
+              "topicId": { "type": "string", "description": "Topic id." },
+              "title": { "type": "string", "description": "Topic title ('' when missing)." },
+              "maxSeq": { "type": "integer", "description": "Highest seq of the topic (hot and cold rows).", "minimum": 0 },
+              "lastChiefSeq": { "type": "integer", "description": "seq of the last chief row.", "minimum": 1 },
+              "offset": { "type": "integer", "description": "maxSeq - lastChiefSeq: rows after the last chief row.", "minimum": 0 },
+              "humansAfterLastChief": { "type": "integer", "description": "Human rows (send_error empty) after the last chief row.", "minimum": 1 },
+              "buried": { "type": "boolean", "description": "true when offset > 20: the self-heal case (a chief reply buried before newer rows)." }
+            },
+            "required": ["topicId", "title", "maxSeq", "lastChiefSeq", "offset", "humansAfterLastChief", "buried"],
+            "additionalProperties": false
+          }
+        },
+        "selfHeal": {
+          "type": "object",
+          "description": "Outcome of the startup self-heal of this plugin load (plugin config topicSeqSelfHeal).",
+          "properties": {
+            "enabled": { "type": "boolean", "description": "topicSeqSelfHeal in force at load (default true)." },
+            "healedTopics": { "type": "integer", "description": "Topics re-sequenced at load.", "minimum": 0 },
+            "writes": { "type": "integer", "description": "Rows written by the self-heal at load (seq updates + notices). 0 on a normal database.", "minimum": 0 }
+          },
+          "required": ["enabled", "healedTopics", "writes"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["checkedTopics", "topics", "selfHeal"],
+      "additionalProperties": false
+    },
+    "heldReplyTraceOutput": {
+      "type": "object",
+      "description": "#182 C: read-only copy of the held-reply trace buffer of the caller's run.identity, plus the retry switch the page should use.",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "description": "Newest held-reply events, oldest first, at most 50. Memory only: empty after a plugin reload.",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "description": "#182 C: one held-reply event reported by the page. Counts, flags and ids only; never any message text.",
+            "properties": {
+              "at": { "type": "integer", "description": "Unix ms when the page recorded the event.", "minimum": 0 },
+              "event": { "type": "string", "description": "turn.end = a Chief turn ended (savedHit true = nothing held); held.pending = the held reply reached 8 s and shows 这条回复还在同步; held.retry / held.retry.result = one sync attempt and its judgement; held.unmatched = 90 s reached without a saved copy; held.cleared = the saved list had it and the held copy was removed.", "enum": ["turn.end", "held.pending", "held.retry", "held.retry.result", "held.unmatched", "held.cleared"] },
+              "topicId": { "type": "string", "description": "Topic of the held reply.", "maxLength": 120 },
+              "streamChars": { "type": "integer", "description": "Length in characters of the streamed / held text.", "minimum": 0 },
+              "waitedMs": { "type": "integer", "description": "Milliseconds since the turn ended (0 for turn.end).", "minimum": 0 },
+              "savedHit": { "type": "boolean", "description": "Optional. The saved message list had the reply at this point." },
+              "applied": { "type": "boolean", "description": "Optional, held.retry.result only. false = the sync snapshot was not applied (a write landed meanwhile, or the call failed); the attempt counts as unresolved." },
+              "attempt": { "type": "integer", "description": "Optional, held.retry / held.retry.result only. 1-based attempt number of the automatic retry run (manual syncs omit it).", "minimum": 0 },
+              "source": { "type": "string", "description": "Optional, held.retry / held.retry.result only. auto = backoff table; manual = the 立即同步 / 刷新 button.", "enum": ["auto", "manual"] }
+            },
+            "required": ["at", "event", "topicId", "streamChars", "waitedMs"],
+            "additionalProperties": false
+          }
+        },
+        "retryScheduleEnabled": { "type": "boolean", "description": "Plugin config heldReplyRetrySchedule (default true): true = backoff retry table up to 85 s; false = legacy 2.5 s / 6 s only." }
+      },
+      "required": ["entries", "retryScheduleEnabled"],
+      "additionalProperties": false
+    },
     "hostCapabilitiesOutput": {
       "type": "object",
       "description": "#141: Strictly read-only self-check of Studio host capabilities and active engine differences for the Settings panel. Produces no DB writes or network mutations.",
@@ -1504,6 +1608,9 @@
     "upload-chat-file": { "description": "Upload any mainstream file (up to 50MB) for multimodal Chief chat.", "input": "uploadChatFileInput", "output": "uploadChatFileOutput" },
     "complete-onboarding": { "description": "Apply first-run Onboarding Wizard configuration (any primary Chief engine & team preset).", "input": "completeOnboardingInput", "output": "stateSnapshot" },
     "sync-topic-session": { "description": "Probe live host isWorking status and bidirectionally sync Chief session messages into Ekko ToDo. Optional deep=true scans up to the full tail page budget without stopping at the first known host message id.", "input": "syncTopicSessionInput", "output": "stateSnapshot" },
+    "record-held-reply-trace": { "description": "#182 C: the page appends one held-reply event (heldReplyTraceEntry fields only, no message text) to an in-memory buffer keyed by run.identity user + profile; newest 50 kept, lost on reload. No DB writes.", "input": "recordHeldReplyTraceInput", "output": "recordHeldReplyTraceOutput" },
+    "audit-topic-seq": { "description": "#183 C: strictly read-only. Topics of the caller whose last chief reply has human rows after it (seq offset, buried flag) and the startup self-heal outcome. No DB writes.", "input": "empty", "output": "auditTopicSeqOutput" },
+    "get-held-reply-trace": { "description": "#182 C: strictly read-only. Copy of the caller's held-reply trace buffer (at most 50 entries) and the heldReplyRetrySchedule switch. No DB writes.", "input": "empty", "output": "heldReplyTraceOutput" },
     "save-local-chief-reply": { "description": "#139: Save an unmatched held Chief reply into topic_messages (kind='chief') as a local record of the topic, anchored before newer messages sent after createdAt when provided.", "input": "saveLocalChiefReplyInput", "output": "stateSnapshot" },
     "get-topic-context": { "description": "0.9.43: read the Chief session's context window, model and whether the host dispatches slash commands for it. Read-only, answers within about 6 s.", "input": "topicContextInput", "output": "topicContextOutput" },
     "begin-topic-compress": { "description": "0.9.43: take the manual compression lock before the page sends the host's /compress. Refused with a Chinese reason while the Chief runs, is being started or already compresses (the host only compresses an idle session).", "input": "topicContextInput", "output": "beginTopicCompressOutput" },

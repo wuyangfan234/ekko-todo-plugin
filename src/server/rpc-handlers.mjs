@@ -16,7 +16,34 @@ export function withAbortRecord(orchestrator, name, handler) {
   }
 }
 
-export function registerAllRpcs(ctx, contract, orchestrator) {
+export const HELD_TRACE_MAX_ENTRIES = 50
+const HELD_TRACE_MAX_SCOPES = 16
+
+// #182 C: in-memory buffer of the held-reply events the page reports (record-held-reply-trace), newest
+// HELD_TRACE_MAX_ENTRIES per run.identity user + profile, at most HELD_TRACE_MAX_SCOPES scopes. Entries are the
+// contract model heldReplyTraceEntry only (counts, flags, ids; no message text). Lost on plugin reload.
+export function createHeldReplyTraceStore() {
+  const scopes = new Map()
+  const keyOf = run => `${Number(run?.identity?.userId ?? 0)}:${String(run?.identity?.profile || 'default')}`
+  return {
+    record(run, entry) {
+      const key = keyOf(run)
+      const list = scopes.get(key) || []
+      scopes.delete(key)
+      list.push({ ...entry })
+      if (list.length > HELD_TRACE_MAX_ENTRIES) list.splice(0, list.length - HELD_TRACE_MAX_ENTRIES)
+      scopes.set(key, list)
+      while (scopes.size > HELD_TRACE_MAX_SCOPES) scopes.delete(scopes.keys().next().value)
+      return list.length
+    },
+    read(run) {
+      return (scopes.get(keyOf(run)) || []).slice(-HELD_TRACE_MAX_ENTRIES).map(e => ({ ...e }))
+    },
+    clear() { scopes.clear() },
+  }
+}
+
+export function registerAllRpcs(ctx, contract, orchestrator, heldTrace = createHeldReplyTraceStore()) {
   const registerRpc = (c, k, name, handler) => registerContractRpc(c, k, name, withAbortRecord(orchestrator, name, handler))
   return [
     ctx.extensions.rpc.register('get-state', withAbortRecord(orchestrator, 'get-state', async (input, run) => {
@@ -32,6 +59,7 @@ export function registerAllRpcs(ctx, contract, orchestrator) {
     })),
     registerRpc(ctx, contract, 'get-host-capabilities', async (_input, run) => orchestrator.getHostCapabilities(run)),
     registerRpc(ctx, contract, 'get-retention-status', async (_input, run) => orchestrator.getRetentionStatus(run)),
+    registerRpc(ctx, contract, 'audit-topic-seq', async (_input, run) => orchestrator.auditTopicSeq(run)),
     registerRpc(ctx, contract, 'get-model-catalog', async (input, run) => orchestrator.getModelCatalog(run, input || {})),
     registerRpc(ctx, contract, 'get-host-memory', async (_input, run) => orchestrator.readHostMemory(run)),
     registerRpc(ctx, contract, 'github-auth-status', async (input, run) => orchestrator.getGithubAuthStatus(run, input || {})),
@@ -42,6 +70,11 @@ export function registerAllRpcs(ctx, contract, orchestrator) {
     registerRpc(ctx, contract, 'upload-chat-file', async (input, run) => orchestrator.uploadChatFile(run, input)),
     registerRpc(ctx, contract, 'complete-onboarding', async (input, run) => orchestrator.completeOnboarding(run, input || {})),
     registerRpc(ctx, contract, 'sync-topic-session', async (input, run) => orchestrator.syncTopicSession(run, input || {})),
+    registerRpc(ctx, contract, 'record-held-reply-trace', async (input, run) => ({ size: heldTrace.record(run, input.entry) })),
+    registerRpc(ctx, contract, 'get-held-reply-trace', async (_input, run) => ({
+      entries: heldTrace.read(run),
+      retryScheduleEnabled: ctx.config?.heldReplyRetrySchedule !== false,
+    })),
     registerRpc(ctx, contract, 'save-local-chief-reply', async (input, run) => orchestrator.saveLocalChiefReply(run, input)),
     registerRpc(ctx, contract, 'get-topic-context', async (input, run) => orchestrator.getTopicContext(run, input)),
     registerRpc(ctx, contract, 'begin-topic-compress', async (input, run) => orchestrator.beginTopicCompress(run, input)),

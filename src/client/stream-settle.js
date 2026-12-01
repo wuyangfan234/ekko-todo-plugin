@@ -216,12 +216,83 @@ export function unsavedStreamTail(streamText, messages, sinceTs = 0, hostBoundar
   if (!text.trim()) return ''
   const normIndex = buildNormalizedIndex(text)
   let cursor = 0
+  // #182 B: [saved text, stream offset it was compared from] for the fallback below.
+  const fallback = []
+  let lastHit = null
   for (const msg of turnChiefMessages(messages, sinceTs, hostBoundary)) {
     const saved = String(msg.text || '').trim()
+    const from = cursor
     const hit = findSaved(text, saved, cursor, normIndex)
-    if (hit) cursor = hit.end
+    if (hit) {
+      cursor = hit.end
+      lastHit = [saved, from]
+    } else fallback.push([saved, from])
   }
-  return text.slice(cursor).trim()
+  const tail = text.slice(cursor).trim()
+  if (!tail) return ''
+  // #182 B: same-turn fallback. A Chief message of this turn counts as the saved copy of the rest of the stream
+  // (from where it was looked for) when it is near-identical to it (sameTurnSavedMatch): any rule for a message
+  // the strict match missed; only the 'prefix' rule (host clamp) for the last one it matched, since an interim
+  // note followed by a short unsaved final reply is also "similar" to the whole rest (#139 A6).
+  if (fallback.some(([saved, from]) => sameTurnSavedMatch(text.slice(from), saved))) return ''
+  if (lastHit && sameTurnSavedMatch(text.slice(lastHit[1]), lastHit[0]) === 'prefix') return ''
+  return tail
+}
+
+export const SAME_TURN_SIMILARITY_MIN = 0.9
+export const SAME_TURN_PREFIX_MIN_CHARS = 400
+// Rule 'prefix' needs evidence of truncation: the saved text reached the host clamp (MAX_TOPIC_MESSAGE_CHARS in
+// src/server/diff-budget.mjs, raw characters), or it covers at least half of the stream.
+export const SAME_TURN_CLAMP_CHARS = 20000
+export const SAME_TURN_PREFIX_COVER_MIN = 0.5
+export const SAME_TURN_LENGTH_RATIO_MIN = 0.9
+export const SAME_TURN_EDGE_CHARS = 60
+
+function bigramDice(a, b) {
+  if (a === b) return 1
+  if (a.length < 2 || b.length < 2) return 0
+  const counts = new Map()
+  for (let i = 0; i < a.length - 1; i += 1) {
+    const g = a.slice(i, i + 2)
+    counts.set(g, (counts.get(g) || 0) + 1)
+  }
+  let common = 0
+  for (let i = 0; i < b.length - 1; i += 1) {
+    const g = b.slice(i, i + 2)
+    const n = counts.get(g) || 0
+    if (n > 0) {
+      common += 1
+      counts.set(g, n - 1)
+    }
+  }
+  return (2 * common) / (a.length - 1 + b.length - 1)
+}
+
+/**
+ * #182 B: does one saved Chief message of this turn stand for the streamed (unsaved) text although the strict
+ * match missed it? Both are normalized first (normalizeForMatch: Markdown marks and all whitespace removed).
+ * Returns the rule that matched, or '' for none:
+ * - 'similar': character-bigram Dice similarity >= SAME_TURN_SIMILARITY_MIN (0.9);
+ * - 'prefix': the saved text is a prefix of the streamed text, has >= SAME_TURN_PREFIX_MIN_CHARS (400) chars, and
+ *   shows it was truncated: >= SAME_TURN_CLAMP_CHARS (20000) raw chars, or >= SAME_TURN_PREFIX_COVER_MIN (50%) of
+ *   the normalized stream. A saved interim note followed by a long unsaved answer is a prefix too, but covers
+ *   far less than half, so it does not match and the answer stays visible;
+ * - 'head-tail': saved length >= 90% of the streamed length and the first and last SAME_TURN_EDGE_CHARS (60)
+ *   chars are equal.
+ * Only messages of the same turn are passed in, so a turn with no new Chief message never matches.
+ */
+export function sameTurnSavedMatch(streamText, savedText) {
+  const stream = normalizeForMatch(streamText)
+  const saved = normalizeForMatch(savedText)
+  if (!stream || !saved) return ''
+  if (bigramDice(stream, saved) >= SAME_TURN_SIMILARITY_MIN) return 'similar'
+  const truncated = String(savedText || '').trim().length >= SAME_TURN_CLAMP_CHARS || saved.length >= stream.length * SAME_TURN_PREFIX_COVER_MIN
+  if (saved.length >= SAME_TURN_PREFIX_MIN_CHARS && truncated && stream.startsWith(saved)) return 'prefix'
+  if (saved.length >= stream.length * SAME_TURN_LENGTH_RATIO_MIN) {
+    const n = Math.min(SAME_TURN_EDGE_CHARS, stream.length, saved.length)
+    if (n >= SAME_TURN_EDGE_CHARS && stream.slice(0, n) === saved.slice(0, n) && stream.slice(-n) === saved.slice(-n)) return 'head-tail'
+  }
+  return ''
 }
 
 /**
@@ -334,6 +405,121 @@ export async function runHeldSync({ held, before = [], sync, onState = () => {} 
   const outcome = heldSyncOutcome({ held, before, after, error: res?.error ?? null, applied: res?.applied !== false })
   onState(outcome)
   return outcome
+}
+
+// #182 A: automatic re-sync times (ms after the turn ended) while a reply is held. The last one lands just
+// before HELD_REPLY_MAX_WAIT_MS (90 s). The legacy table (plugin config heldReplyRetrySchedule: false) only
+// asked twice, so a reply saved after 6 s stayed on "还在同步" until the user pressed 立即同步.
+export const HELD_REPLY_RETRY_SCHEDULE_MS = Object.freeze([2500, 6000, 10000, 15000, 22000, 30000, 40000, 55000, 70000, 85000])
+export const HELD_REPLY_LEGACY_RETRY_SCHEDULE_MS = Object.freeze([2500, 6000])
+
+/** The retry table in force: the backoff table unless the switch is explicitly false. */
+export function heldRetrySchedule(enabled = true) {
+  return enabled === false ? HELD_REPLY_LEGACY_RETRY_SCHEDULE_MS : HELD_REPLY_RETRY_SCHEDULE_MS
+}
+
+/**
+ * #182 A: re-sync a held reply on `schedule` (ms after held.endedAt; slots already passed are skipped) until the
+ * saved list has it. One attempt at a time: `sync()` resolves to { applied, next, error } and must not throw.
+ * An attempt counts as saved only when the snapshot was applied (applied !== false, no error) and the held text
+ * has no unsaved tail against `getMessages()` merged with the snapshot's messages; anything else is unresolved
+ * and the next slot runs. `trace(event, data)` gets 'held.retry' before and 'held.retry.result' after each
+ * attempt. Returns { stop(), attempts() }; stop() cancels the pending timer and ignores an in-flight result.
+ */
+export function startHeldAutoRetry({
+  held,
+  schedule = HELD_REPLY_RETRY_SCHEDULE_MS,
+  sync,
+  getMessages = () => [],
+  trace = () => {},
+  onSaved = () => {},
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = id => clearTimeout(id),
+  now = () => Date.now(),
+}) {
+  let stopped = false
+  let timer = null
+  let attempts = 0
+  const endedAt = Number(held?.endedAt || 0)
+  const slots = (Array.isArray(schedule) ? schedule : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  let next = 0
+  const base = { topicId: held?.topicId || '', streamChars: String(held?.text || '').length }
+  const arm = () => {
+    if (stopped) return
+    const waited = now() - endedAt
+    while (next < slots.length && slots[next] <= waited) next += 1
+    if (next >= slots.length) return
+    const at = slots[next]
+    next += 1
+    timer = setTimer(fire, Math.max(0, at - waited))
+  }
+  const fire = async () => {
+    timer = null
+    if (stopped) return
+    attempts += 1
+    trace('held.retry', { ...base, attempt: attempts, source: 'auto', waitedMs: now() - endedAt })
+    let res
+    try {
+      res = await sync()
+    } catch (error) {
+      res = { applied: false, next: null, error }
+    }
+    if (stopped) return
+    const applied = res?.applied !== false && res?.error == null
+    const after = mergeTopicMessagesWithSnapshot(getMessages() || [], topicMessagesOf(res?.next, held?.topicId))
+    const savedHit = applied && !unsavedStreamTail(held?.text || '', after, held?.startedAt || 0, normalizeBoundary(held?.hostBoundary))
+    trace('held.retry.result', { ...base, attempt: attempts, source: 'auto', applied, savedHit, waitedMs: now() - endedAt })
+    if (savedHit) {
+      stopped = true
+      onSaved()
+      return
+    }
+    arm()
+  }
+  arm()
+  return {
+    stop() {
+      stopped = true
+      if (timer != null) clearTimer(timer)
+      timer = null
+    },
+    attempts: () => attempts,
+  }
+}
+
+export const HELD_TRACE_MAX_ENTRIES = 50
+export const HELD_TRACE_EVENTS = Object.freeze(['turn.end', 'held.pending', 'held.retry', 'held.retry.result', 'held.unmatched', 'held.cleared'])
+
+/**
+ * #182 C: one held-reply trace entry (the fields of the heldReplyTraceEntry contract model, nothing else; never
+ * any message text). Returns null for an event outside HELD_TRACE_EVENTS.
+ */
+export function heldTraceEntry(event, data = {}, at = Date.now()) {
+  const name = String(event || '')
+  if (!HELD_TRACE_EVENTS.includes(name)) return null
+  const int = v => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0)
+  const entry = { at: int(at), event: name, topicId: String(data.topicId || '').slice(0, 120), streamChars: int(data.streamChars), waitedMs: int(data.waitedMs) }
+  if (typeof data.savedHit === 'boolean') entry.savedHit = data.savedHit
+  if (typeof data.applied === 'boolean') entry.applied = data.applied
+  if (data.attempt != null) entry.attempt = int(data.attempt)
+  if (data.source === 'auto' || data.source === 'manual') entry.source = data.source
+  return entry
+}
+
+/**
+ * #182 C: always-on in-memory ring buffer (newest HELD_TRACE_MAX_ENTRIES) of held-reply events, independent of
+ * the STREAM_DEBUG_FLAG switch. `record` returns the stored entry (or null); `snapshot()` returns a copy.
+ */
+export function createHeldReplyTrace(sink = null, max = HELD_TRACE_MAX_ENTRIES) {
+  const log = Array.isArray(sink) ? sink : []
+  const record = (event, data = {}) => {
+    const entry = heldTraceEntry(event, data)
+    if (!entry) return null
+    log.push(entry)
+    if (log.length > max) log.splice(0, log.length - max)
+    return entry
+  }
+  return { record, snapshot: () => log.map(e => ({ ...e })), log }
 }
 
 function readAll(storage) {

@@ -18,8 +18,12 @@ DATA_ROOT = Path.home() / ".hermes-web-ui" / "plugins" / "global" / "plugin-data
 DB_PATH = DATA_ROOT / "ekko-todo.sqlite"
 CACHE_TTL = 2.0
 
-BLOCK_MSG = ("memory 写入已禁用：Ekko ToDo 的会话不写宿主记忆（记忆照常注入，只能读）。"
-             "记进度用 update_topic_brief，记团队规则用 manage_memory。不要再调用 memory。")
+# #173: Hermes 把拦截结果原样作为 {"error": BLOCK_MSG} 交给模型，模型容易当成可重试的失败。
+# 文案明确「不要重试这个工具」；插件侧在同一工具连续被拒（默认 3 次）时停轮，
+# 但该行为可由插件配置 refusedToolLoopStop 关闭，所以这里只写「可能被停轮」，不承诺一定停。
+BLOCK_MSG = ("memory 已拒绝：Ekko ToDo 的会话不写宿主记忆（记忆照常注入，只能读），本次调用没有执行。"
+             "记进度用 update_topic_brief，记团队规则用 manage_memory。"
+             "不要重试这个工具：重试只会再次被拒，并可能被停轮。")
 
 _QUERY = ("SELECT 1 FROM topics WHERE chief_session_id = ? "
           "UNION SELECT 1 FROM todos WHERE build_session_id = ? "

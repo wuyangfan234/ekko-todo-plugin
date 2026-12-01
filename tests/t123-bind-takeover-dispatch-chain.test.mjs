@@ -15,6 +15,15 @@ import { createOrchestrator } from '../src/server/orchestrator.mjs'
 import { registerMcpTools } from '../src/server/mcp-tools.mjs'
 import { buildChiefInstructions } from '../src/server/prompts.mjs'
 
+// #175: the SCOPE section is a short list now; its block runs from the 'PROJECT SCOPE:' line to the end of the section.
+function scopeBlock(text) {
+  const lines = String(text).split('\n')
+  const at = lines.findIndex(line => line.startsWith('PROJECT SCOPE:'))
+  if (at < 0) return undefined
+  const end = lines.indexOf('', at)
+  return lines.slice(at, end < 0 ? undefined : end).join('\n')
+}
+
 const contract = JSON.parse(readFileSync(new URL('../contracts/plugin.json', import.meta.url), 'utf8'))
 const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
 const MISMATCH = 'TOPIC_PROJECT_MISMATCH'
@@ -97,8 +106,7 @@ test('#123 instructions: a topic without a project is told the three steps in or
     const { orch, run, alpha, t1, topicOf, chiefTopic } = ctx
     const detached = await chiefTopic('sess-detached', { title: '摘除过的话题' })
     await orch.updateTopicMeta(run, { topicId: detached.id, projectId: '' })
-    const scope = topic => buildChiefInstructions({ topic, firstCardBinds: orch.topicBindsOnFirstCard(topic), projects: [alpha], agents: [], activeTodos: [], chiefAgent: {}, settings: {}, memories: [] })
-      .split('\n').find(line => line.startsWith('PROJECT SCOPE:'))
+    const scope = topic => scopeBlock(buildChiefInstructions({ topic, firstCardBinds: orch.topicBindsOnFirstCard(topic), projects: [alpha], agents: [], activeTodos: [], chiefAgent: {}, settings: {}, memories: [] }))
     assert.equal(orch.topicBindsOnFirstCard(topicOf(t1.id)), true, 'fixture: the undecided branch')
     assert.equal(orch.topicBindsOnFirstCard(topicOf(detached.id)), false, 'fixture: the detached branch')
     for (const [name, topic] of [['undecided', topicOf(t1.id)], ['detached', topicOf(detached.id)]]) {
@@ -119,7 +127,7 @@ test('#123 instructions: taking over is never the Chief\'s own idea, in every br
     const detached = await chiefTopic('sess-detached', { title: '摘除过的话题' })
     await orch.updateTopicMeta(run, { topicId: detached.id, projectId: '' })
     const prompt = topic => buildChiefInstructions({ topic, firstCardBinds: orch.topicBindsOnFirstCard(topic), projects: [alpha], agents: [], activeTodos: [], chiefAgent: {}, settings: {}, memories: [] })
-    const scope = text => text.split('\n').find(line => line.startsWith('PROJECT SCOPE:'))
+    const scope = text => scopeBlock(text)
     for (const [name, topic] of [['undecided', topicOf(t1.id)], ['detached', topicOf(detached.id)]]) {
       const text = scope(prompt(topic))
       assert.match(text, /Never take a card over on your own/, name)

@@ -112,6 +112,31 @@ export function normalizeChiefIdle(v) {
   const int = x => Math.max(0, Math.min(1000, Math.floor(Number(x) || 0)))
   return { count: int(o.count), resumes: int(o.resumes), exhaustedNoticed: Boolean(o.exhaustedNoticed), updatedAt: Math.max(0, Number(o.updatedAt) || 0) }
 }
+// #178: the Chief session's context use as of the last turn end, and its last rotation. Read-only view on the
+// topic record (`chiefContext`); written only by db.setTopicChiefContext. '{}' and unreadable JSON read as zero.
+// sessionId: the Chief session the numbers belong to ('' = none yet); contextTokens: the host's own context number
+// of that session at the end of its last turn (run.completed / usage.updated `contextTokens`); contextLimit: the
+// context window the host declares for the session's model/provider (0 = unknown, rotation off); contextPct:
+// contextTokens / contextLimit × 100 with one decimal (0 when contextLimit is 0); updatedAt: ms of that record;
+// rotations: how many times the topic got a fresh Chief session for context; lastRotatedAt / lastRotatedFrom: ms and
+// old session id of the newest rotation.
+export function normalizeChiefContext(v) {
+  const o = v && typeof v === 'object' && !Array.isArray(v) ? v : {}
+  const int = x => Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(Number(x) || 0)))
+  const contextTokens = int(o.contextTokens)
+  const contextLimit = int(o.contextLimit)
+  const contextPct = contextLimit > 0 ? Math.round((contextTokens / contextLimit) * 1000) / 10 : 0
+  return {
+    sessionId: typeof o.sessionId === 'string' ? o.sessionId.slice(0, 256) : '',
+    contextTokens,
+    contextLimit,
+    contextPct,
+    updatedAt: int(o.updatedAt),
+    rotations: Math.min(100000, int(o.rotations)),
+    lastRotatedAt: int(o.lastRotatedAt),
+    lastRotatedFrom: typeof o.lastRotatedFrom === 'string' ? o.lastRotatedFrom.slice(0, 256) : '',
+  }
+}
 export function clampChiefGateStaleMs(v) {
   const n = Math.floor(Number(v))
   if (n === 0) return 0
@@ -187,6 +212,14 @@ export function ensureSingleManagingTopic(raw) {
     BEGIN UPDATE todo_watches SET active = 0 WHERE todo_id = NEW.id AND topic_id != NEW.topic_id AND active = 1; END;
   `)
 }
+
+// #183 A: slack when deciding whether a message is at least as new as the newest row of its topic.
+export const TOPIC_SEQ_APPEND_JITTER_MS = 5000
+// #183 A: a larger-host-id row places a NEW message ahead of it only when it is at most this much older than the
+// message (one Chief turn: the turn-duration cap used for reply timing). Older rows never pull new messages back.
+export const TOPIC_SEQ_HOST_ORDER_WINDOW_MS = 30 * 60 * 1000
+// #183 C: self-heal threshold: rows after the topic's last chief row (with a human row among them).
+export const TOPIC_SEQ_BURIED_GAP = 20
 
 export function createDatabase(dataDir, options = {}) {
   mkdirSync(dataDir, { recursive: true })
@@ -393,6 +426,24 @@ export function createDatabase(dataDir, options = {}) {
       fired_at INTEGER NOT NULL
     );
 
+    -- #181 (F): a worker-run settle that was under way (test gate running, or the gate result being written) when
+    -- the plugin instance went away. One row per card; written ahead of the gate, removed when the settle ends.
+    CREATE TABLE IF NOT EXISTS pending_settles (
+      todo_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      profile TEXT NOT NULL,
+      session_id TEXT NOT NULL DEFAULT '',
+      run_id TEXT NOT NULL DEFAULT '',
+      phase TEXT NOT NULL DEFAULT 'building',
+      stage TEXT NOT NULL DEFAULT 'gate',
+      tail TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      resumed_at INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_agents_scope ON agents(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(user_id, profile, pinned DESC, updated_at DESC);
@@ -498,6 +549,8 @@ export function createDatabase(dataDir, options = {}) {
   ensureColumn(db, 'settings', 'chief_gate_stale_ms', 'INTEGER NOT NULL DEFAULT 1200000')
   // #105: idle Chief rounds of a topic, persisted so a plugin reload does not reset them (additive; '{}' = 0).
   ensureColumn(db, 'topics', 'chief_idle_json', "TEXT NOT NULL DEFAULT '{}'")
+  // #178: context use of the topic's Chief session at its last turn end + rotation record (additive; '{}' = none).
+  ensureColumn(db, 'topics', 'chief_context_json', "TEXT NOT NULL DEFAULT '{}'")
   // #103: a merge of a card without a review snapshot (todos.reviewed_sha empty) asks the user first
   // (additive; existing rows get 1 = ask).
   ensureColumn(db, 'settings', 'confirm_unreviewed_merge', 'INTEGER NOT NULL DEFAULT 1')
@@ -937,7 +990,7 @@ export function createDatabase(dataDir, options = {}) {
   const TOPIC_COLUMNS = [
     'id', 'project_id', 'title', 'is_user_named', 'pinned', 'archived', 'brief_json',
     'last_error', 'active_config_id', 'autopilot', 'chief_session_id', 'active_run_id',
-    'is_running', 'last_digest_at', 'chief_idle_json', 'created_at', 'updated_at',
+    'is_running', 'last_digest_at', 'chief_idle_json', 'chief_context_json', 'created_at', 'updated_at',
   ].join(', ')
 
   const TOPIC_MESSAGE_COLUMNS = [
@@ -1875,6 +1928,8 @@ export function createDatabase(dataDir, options = {}) {
       lastDigestAt: r.last_digest_at,
       // #105: read-only view of the persisted idle-round state (see setTopicChiefIdle).
       chiefIdle: normalizeChiefIdle(safeJsonParse(r.chief_idle_json, {})),
+      // #178: read-only view of the Chief context record (see setTopicChiefContext).
+      chiefContext: normalizeChiefContext(safeJsonParse(r.chief_context_json, {})),
       watchedTodoIds,
       messages,
       createdAt: r.created_at,
@@ -2296,6 +2351,97 @@ export function createDatabase(dataDir, options = {}) {
     return { topicsUpdated: topicRows.length, rowsUpdated }
   }
 
+  // #183 C: per topic (hot ∪ cold) the highest seq, the last chief seq and the human rows after it. A topic is
+  // listed when it has a chief row and at least one human row (send_error = '') after the last one; `buried`
+  // marks the self-heal case (more than TOPIC_SEQ_BURIED_GAP rows after that chief). Strictly read-only.
+  function auditTopicSeq({ userId = null, profile = null } = {}) {
+    const scoped = userId !== null && userId !== undefined
+    const where = scoped ? 'WHERE user_id = ? AND profile = ?' : ''
+    const params = scoped ? [userId, String(profile || 'default'), userId, String(profile || 'default')] : []
+    const rows = db.prepare(`SELECT topic_id,
+        MAX(seq) AS max_seq,
+        MAX(CASE WHEN kind = 'chief' THEN seq ELSE 0 END) AS last_chief_seq
+      FROM (
+        SELECT topic_id, kind, seq FROM topic_messages ${where}
+        UNION ALL
+        SELECT topic_id, kind, seq FROM topic_messages_cold ${where}
+      ) WHERE seq > 0 GROUP BY topic_id`).all(...params)
+    const humansAfterStmt = db.prepare(`SELECT
+        (SELECT COUNT(*) FROM topic_messages WHERE topic_id = ? AND kind = 'human' AND send_error = '' AND seq > ?)
+        + (SELECT COUNT(*) FROM topic_messages_cold WHERE topic_id = ? AND kind = 'human' AND seq > ?) AS n`)
+    const titleStmt = db.prepare('SELECT title FROM topics WHERE id = ?')
+    const topics = []
+    for (const r of rows) {
+      const lastChiefSeq = Number(r.last_chief_seq || 0)
+      if (lastChiefSeq <= 0) continue
+      const maxSeq = Number(r.max_seq || 0)
+      const humans = Number(humansAfterStmt.get(r.topic_id, lastChiefSeq, r.topic_id, lastChiefSeq)?.n || 0)
+      if (humans <= 0) continue
+      const offset = maxSeq - lastChiefSeq
+      topics.push({
+        topicId: String(r.topic_id),
+        title: String(titleStmt.get(r.topic_id)?.title || ''),
+        maxSeq,
+        lastChiefSeq,
+        offset,
+        humansAfterLastChief: humans,
+        buried: offset > TOPIC_SEQ_BURIED_GAP,
+      })
+    }
+    topics.sort((a, b) => (b.offset - a.offset) || a.topicId.localeCompare(b.topicId))
+    return { checkedTopics: rows.length, topics }
+  }
+
+  // #183 C: re-sequence a topic whose last chief reply sits buried (auditTopicSeq `buried`) by (created_at, rowid),
+  // cold rows included (same seq space, written back to their table), when that order really moves the last
+  // chief row later. A topic that is not buried, or that is already in time order, gets no write at all.
+  // `writes` counts UPDATE/INSERT statements, so a normal database reports 0.
+  function selfHealTopicSeq({ log = null } = {}) {
+    const audit = auditTopicSeq()
+    const healed = []
+    let writes = 0
+    for (const t of audit.topics) {
+      if (!t.buried) continue
+      const rows = db.prepare(`SELECT rowid, id, kind, created_at, seq, cold FROM (
+          SELECT rowid AS rowid, id, kind, created_at, seq, 0 AS cold FROM topic_messages WHERE topic_id = ? AND seq > 0
+          UNION ALL
+          SELECT rowid + 1099511627776 AS rowid, id, kind, created_at, seq, 1 AS cold FROM topic_messages_cold WHERE topic_id = ? AND seq > 0
+        )`).all(t.topicId, t.topicId)
+      const bySeq = rows.slice().sort((a, b) => (Number(a.seq) - Number(b.seq)) || (Number(a.rowid) - Number(b.rowid)))
+      const byTime = rows.slice().sort((a, b) => (Number(a.created_at) - Number(b.created_at)) || (Number(a.rowid) - Number(b.rowid)))
+      const lastChiefOld = bySeq.map(r => r.kind).lastIndexOf('chief')
+      const lastChiefNew = byTime.map(r => r.kind).lastIndexOf('chief')
+      if (lastChiefNew <= lastChiefOld) continue
+      const topicRow = db.prepare('SELECT user_id, profile FROM topics WHERE id = ?').get(t.topicId)
+      if (!topicRow) continue
+      const sp = `sp_seq_heal_${randomUUID().slice(0, 8)}`
+      db.exec(`SAVEPOINT ${sp}`)
+      try {
+        const upd = db.prepare('UPDATE topic_messages SET seq = ? WHERE id = ?')
+        const updCold = db.prepare('UPDATE topic_messages_cold SET seq = ? WHERE id = ?')
+        // Two passes through negative seqs: no row ever holds a seq another row still holds.
+        let moved = 0
+        for (let i = 0; i < byTime.length; i += 1) {
+          if (Number(byTime[i].seq) !== i + 1) { (byTime[i].cold ? updCold : upd).run(-(i + 1), byTime[i].id); moved += 1 }
+        }
+        db.prepare('UPDATE topic_messages SET seq = -seq WHERE topic_id = ? AND seq < 0').run(t.topicId)
+        db.prepare('UPDATE topic_messages_cold SET seq = -seq WHERE topic_id = ? AND seq < 0').run(t.topicId)
+        const text = `已修正消息顺序：大总管最近的回复曾被排在第 ${t.lastChiefSeq} 条（落后最新消息 ${t.offset} 条），已按时间重排 ${moved} 条消息，最新回复现已显示在末尾。`
+        db.prepare(`INSERT INTO topic_messages (id, topic_id, user_id, profile, kind, text, attachments_json, duration_ms, todo_id, question_todo_id, progress_notice, tools_json, host_message_id, client_nonce, created_at, seq, pending_bind)
+          VALUES (?, ?, ?, ?, 'system', ?, '[]', 0, '', '', ?, '[]', '', '', ?, ?, 0)`)
+          .run(`msg-${randomUUID().slice(0, 10)}`, t.topicId, topicRow.user_id, topicRow.profile, text, text, nowMs(), byTime.length + 1)
+        db.exec(`RELEASE SAVEPOINT ${sp}`)
+        writes += moved + 1
+        healed.push({ topicId: t.topicId, lastChiefSeqBefore: t.lastChiefSeq, offsetBefore: t.offset, rowsMoved: moved })
+        try { log?.warn?.('[topic-seq] self-heal re-sequenced a topic whose last chief reply was buried', { topicId: t.topicId, lastChiefSeq: t.lastChiefSeq, offset: t.offset, rowsMoved: moved }) } catch {}
+      } catch (err) {
+        try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); db.exec(`RELEASE SAVEPOINT ${sp}`) } catch {}
+        try { log?.warn?.('[topic-seq] self-heal failed', { topicId: t.topicId, error: err?.message }) } catch {}
+      }
+    }
+    return { checkedTopics: audit.checkedTopics, healed, writes }
+  }
+
   // C3 (#157): one topic's seq space is topic_messages ∪ topic_messages_cold. Every read that decides a seq
   // (max, last human / chief, host order, anchor) and every write that moves seqs covers both tables, so a
   // message never gets a seq a cold message already holds and the merged page keeps one strict order.
@@ -2326,20 +2472,36 @@ export function createDatabase(dataDir, options = {}) {
     return lastHuman > 0 && lastHuman > lastChief
   }
 
-  function allocateTopicMessageSeq(topicId, { kind = 'chief', hostMessageId = '', anchorBeforeTs = 0 } = {}) {
+  // #183 A: the newest created_at of a topic (hot ∪ cold), 0 for an empty topic.
+  function maxCreatedAtForTopic(topicId) {
+    const hot = db.prepare('SELECT COALESCE(MAX(created_at), 0) AS m FROM topic_messages WHERE topic_id = ? AND seq > 0').get(topicId)
+    const cold = db.prepare('SELECT COALESCE(MAX(created_at), 0) AS m FROM topic_messages_cold WHERE topic_id = ? AND seq > 0').get(topicId)
+    return Math.max(Number(hot?.m || 0), Number(cold?.m || 0))
+  }
+
+  function allocateTopicMessageSeq(topicId, { kind = 'chief', hostMessageId = '', anchorBeforeTs = 0, createdAt = 0 } = {}) {
     const hidNum = parseNumericHostId(hostMessageId)
     let targetSeq = 0
     let consumedPendingId = ''
     if (hidNum > 0) {
-      const hostRows = db.prepare(`SELECT seq, host_message_id FROM (
-          SELECT seq, host_message_id, 0 AS c, rowid AS r FROM topic_messages WHERE topic_id = ? AND host_message_id != '' AND seq > 0
+      const hostRows = db.prepare(`SELECT seq, host_message_id, created_at FROM (
+          SELECT seq, host_message_id, created_at, 0 AS c, rowid AS r FROM topic_messages WHERE topic_id = ? AND host_message_id != '' AND seq > 0
           UNION ALL
-          SELECT seq, host_message_id, 1 AS c, rowid AS r FROM topic_messages_cold WHERE topic_id = ? AND host_message_id != '' AND seq > 0
+          SELECT seq, host_message_id, created_at, 1 AS c, rowid AS r FROM topic_messages_cold WHERE topic_id = ? AND host_message_id != '' AND seq > 0
         ) ORDER BY seq ASC, c ASC, r ASC`).all(topicId, topicId)
+      // #183 A: a message at least as new as every row of the topic (TOPIC_SEQ_APPEND_JITTER_MS slack) is a new
+      // message, not history. A row with a larger host id only places it ahead when that row is itself recent
+      // (within TOPIC_SEQ_HOST_ORDER_WINDOW_MS of this message): the #139 inversion of one turn (Q2 stored before
+      // the late A1). An older larger-id row is from another id space (an offline repair) or stale, and is skipped,
+      // so a new reply lands at the tail instead of in front of it. Backfilled history (older than the newest
+      // row) keeps the plain host-id insert-before below.
+      const msgTs = Number(createdAt || 0)
+      const isNewest = msgTs > 0 && msgTs >= maxCreatedAtForTopic(topicId) - TOPIC_SEQ_APPEND_JITTER_MS
       let floorSeq = 0
       for (const r of hostRows) {
         const existingHid = parseNumericHostId(r.host_message_id)
         if (existingHid > hidNum) {
+          if (isNewest && Number(r.created_at || 0) < msgTs - TOPIC_SEQ_HOST_ORDER_WINDOW_MS) continue
           targetSeq = Number(r.seq || 0)
           break
         }
@@ -2484,7 +2646,7 @@ export function createDatabase(dataDir, options = {}) {
       // pending_bind = 1, and ONLY when the prior turn has not received a chief reply yet.
       // Normal sends never auto-enable pending_bind (so an orphaned Turn-1 reply cannot push Turn-2's answer ahead of Q2).
       const pendingBind = (kind === 'human' && !hostMessageId && Boolean(msg.pendingBind) && hasUnansweredPriorTurn(topicId)) ? 1 : 0
-      const { seq, consumedPendingId } = allocateTopicMessageSeq(topicId, { kind, hostMessageId, anchorBeforeTs })
+      const { seq, consumedPendingId } = allocateTopicMessageSeq(topicId, { kind, hostMessageId, anchorBeforeTs, createdAt: ts })
       const result = db.prepare(`
         INSERT INTO topic_messages (id, topic_id, user_id, profile, kind, text, attachments_json, duration_ms, todo_id, question_todo_id, progress_notice, tools_json, host_message_id, client_nonce, created_at, seq, pending_bind)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2825,11 +2987,31 @@ export function createDatabase(dataDir, options = {}) {
     return next
   }
 
+  // #178: the Chief context record of one topic. `patch` is merged into the stored record (normalized); `null`
+  // clears it. Written only through this function. Returns the stored record, or null when the topic is gone.
+  function setTopicChiefContext(userId, profile, topicId, patch) {
+    const row = db.prepare('SELECT chief_context_json FROM topics WHERE id = ? AND user_id = ? AND profile = ?').get(topicId, userId, profile)
+    if (!row) return null
+    const base = patch === null ? {} : normalizeChiefContext(safeJsonParse(row.chief_context_json, {}))
+    const next = normalizeChiefContext({ ...base, ...(patch || {}) })
+    db.prepare('UPDATE topics SET chief_context_json = ? WHERE id = ? AND user_id = ? AND profile = ?')
+      .run(JSON.stringify(next), topicId, userId, profile)
+    return next
+  }
+
   // #105: cards waiting at a gate the Chief owns (light rows for the reconcile tick).
   function listChiefGateTodos() {
     return db.prepare(`
       SELECT user_id, profile, id, updated_at FROM todos
       WHERE gate_owner = 'chief' AND phase IN ('review', 'confirm')
+    `).all()
+  }
+
+  // #181 (E): cards in a worker phase (building / reviewing) whose gate is not the user's (light rows).
+  function listWorkerPhaseTodos() {
+    return db.prepare(`
+      SELECT user_id, profile, id, updated_at FROM todos
+      WHERE phase IN ('building', 'reviewing') AND gate_owner != 'human'
     `).all()
   }
 
@@ -3120,6 +3302,66 @@ export function createDatabase(dataDir, options = {}) {
     const res = db.prepare('INSERT OR IGNORE INTO wake_log (wake_key, todo_id, topic_id, fired_at) VALUES (?, ?, ?, ?)')
       .run(wakeKey, todoId, topicId, nowMs())
     return Number(res.changes || 0) > 0
+  }
+
+  // #179: give a claimed wake key back (its row leaves wake_log), so the same wake can be claimed and sent
+  // again. Called only for the wake of a Chief run that failed. A `topic-adopt:*` key is never released (it
+  // records a decided project, not a delivery). Returns whether a row was deleted.
+  function releaseWakeKey(wakeKey) {
+    const key = String(wakeKey || '')
+    if (!key || isTopicAdoptKey(key)) return false
+    const res = db.prepare('DELETE FROM wake_log WHERE wake_key = ?').run(key)
+    return Number(res.changes || 0) > 0
+  }
+
+  // ── #181 (F): pending worker-run settles that must survive a plugin reload ───────────────────────────────
+  function mapPendingSettle(r) {
+    return r ? {
+      todoId: r.todo_id, userId: r.user_id, profile: r.profile, sessionId: r.session_id, runId: r.run_id,
+      phase: r.phase, stage: r.stage, tail: r.tail, attempts: Number(r.attempts || 0), note: r.note,
+      createdAt: Number(r.created_at || 0), updatedAt: Number(r.updated_at || 0), resumedAt: Number(r.resumed_at || 0),
+    } : null
+  }
+
+  // Write (or move on) the pending settle of a card. A row of another session / run / phase is a new round: it
+  // starts again (attempts 0, created now). The same round keeps created_at and attempts; stage / tail / note move.
+  function upsertPendingSettle(userId, profile, { todoId, sessionId = '', runId = '', phase = 'building', stage = 'gate', tail = '', note = '' }, at = nowMs()) {
+    const cur = mapPendingSettle(db.prepare('SELECT * FROM pending_settles WHERE todo_id = ?').get(todoId))
+    const sameRound = cur && cur.sessionId === String(sessionId) && cur.runId === String(runId) && cur.phase === phase
+    if (sameRound) {
+      db.prepare('UPDATE pending_settles SET stage = ?, tail = ?, note = ?, updated_at = ? WHERE todo_id = ?')
+        .run(stage, String(tail).slice(0, 500), String(note).slice(0, 500), at, todoId)
+    } else {
+      db.prepare(`INSERT OR REPLACE INTO pending_settles (todo_id, user_id, profile, session_id, run_id, phase, stage, tail, attempts, note, created_at, updated_at, resumed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0)`)
+        .run(todoId, String(userId), profile, String(sessionId), String(runId), phase, stage, String(tail).slice(0, 500), String(note).slice(0, 500), at, at)
+    }
+    return getPendingSettle(todoId)
+  }
+
+  function getPendingSettle(todoId) {
+    return mapPendingSettle(db.prepare('SELECT * FROM pending_settles WHERE todo_id = ?').get(todoId))
+  }
+
+  function listPendingSettles(userId, profile) {
+    return db.prepare('SELECT * FROM pending_settles WHERE user_id = ? AND profile = ? ORDER BY created_at ASC').all(String(userId), profile).map(mapPendingSettle)
+  }
+
+  // Claim one resume of a pending settle: only when no resume of it started within `windowMs` (a reload storm
+  // re-applies the plugin several times in a few seconds; only one instance resumes). Counts the attempt.
+  function claimPendingSettleResume(todoId, windowMs, at = nowMs()) {
+    const res = db.prepare('UPDATE pending_settles SET attempts = attempts + 1, resumed_at = ?, updated_at = ? WHERE todo_id = ? AND resumed_at <= ?')
+      .run(at, at, todoId, at - windowMs)
+    return Number(res.changes || 0) > 0 ? getPendingSettle(todoId) : null
+  }
+
+  // A resume cut off by a reload storm (its instance lived less than the storm window) gives its attempt back.
+  function refundPendingSettleAttempt(todoId) {
+    return Number(db.prepare('UPDATE pending_settles SET attempts = MAX(0, attempts - 1) WHERE todo_id = ?').run(todoId).changes || 0) > 0
+  }
+
+  function deletePendingSettle(todoId) {
+    return Number(db.prepare('DELETE FROM pending_settles WHERE todo_id = ?').run(todoId).changes || 0) > 0
   }
 
   function countActiveBuilds(userId, profile) {
@@ -3453,7 +3695,7 @@ export function createDatabase(dataDir, options = {}) {
          id || '|' || project_id || '|' || title || '|' || is_user_named || '|' || pinned || '|' || archived || '|' ||
          autopilot || '|' || active_config_id || '|' || chief_session_id || '|' || active_run_id || '|' ||
          is_running || '|' || last_digest_at || '|' || brief_json || '|' || last_error || '|' ||
-         chief_idle_json || '|' || updated_at, ';'
+         chief_idle_json || '|' || chief_context_json || '|' || updated_at, ';'
        ), '')
        FROM topics WHERE user_id = :u AND profile = :p) AS topics_sig,
       (SELECT COUNT(*) || ':' || COALESCE(MAX(seq), 0) || ':' || COALESCE(SUM(seq), 0) || ':' || COALESCE(MAX(rowid), 0) || ':' ||
@@ -3538,6 +3780,14 @@ export function createDatabase(dataDir, options = {}) {
 
   // #139: one-time idempotent backfill of topic_messages.seq for legacy rows (seq <= 0).
   backfillTopicMessageSeq()
+  // #183 C: startup self-heal of buried chief replies (plugin config topicSeqSelfHeal, default on). A normal
+  // database is a strict no-op (no write).
+  let lastTopicSeqSelfHeal = { enabled: options.topicSeqSelfHeal !== false, checkedTopics: 0, healed: [], writes: 0 }
+  if (options.topicSeqSelfHeal !== false) {
+    try { lastTopicSeqSelfHeal = { enabled: true, ...selfHealTopicSeq({ log: options.log }) } } catch (err) {
+      try { options.log?.warn?.('[topic-seq] self-heal skipped', { error: err?.message }) } catch {}
+    }
+  }
 
   // C3 (#157): one retention run over this database (see retention.mjs); backups go next to the file.
   function runRetention(opts = {}) {
@@ -3591,6 +3841,9 @@ export function createDatabase(dataDir, options = {}) {
     addTopicMessage,
     bindTopicMessageHostId,
     backfillTopicMessageSeq,
+    auditTopicSeq,
+    selfHealTopicSeq,
+    getLastTopicSeqSelfHeal: () => lastTopicSeqSelfHeal,
     hasTopicSendNonce,
     setTopicMessageSendError,
     removeTopicMessage,
@@ -3618,7 +3871,9 @@ export function createDatabase(dataDir, options = {}) {
     findTopicBySessionId,
     listActiveRuntimeItems,
     setTopicChiefIdle,
+    setTopicChiefContext,
     listChiefGateTodos,
+    listWorkerPhaseTodos,
     createTodo,
     updateTodo,
     setTodoTopic,
@@ -3631,6 +3886,13 @@ export function createDatabase(dataDir, options = {}) {
     clearWatchesForTodo,
     watchConvergence,
     claimWakeKey,
+    releaseWakeKey,
+    upsertPendingSettle,
+    getPendingSettle,
+    listPendingSettles,
+    claimPendingSettleResume,
+    refundPendingSettleAttempt,
+    deletePendingSettle,
     hasWakeKey,
     transaction,
     countActiveBuilds,

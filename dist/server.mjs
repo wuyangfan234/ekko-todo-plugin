@@ -4736,6 +4736,23 @@ function normalizeChiefIdle(v) {
   const int = (x2) => Math.max(0, Math.min(1e3, Math.floor(Number(x2) || 0)));
   return { count: int(o2.count), resumes: int(o2.resumes), exhaustedNoticed: Boolean(o2.exhaustedNoticed), updatedAt: Math.max(0, Number(o2.updatedAt) || 0) };
 }
+function normalizeChiefContext(v) {
+  const o2 = v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  const int = (x2) => Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(Number(x2) || 0)));
+  const contextTokens = int(o2.contextTokens);
+  const contextLimit = int(o2.contextLimit);
+  const contextPct = contextLimit > 0 ? Math.round(contextTokens / contextLimit * 1e3) / 10 : 0;
+  return {
+    sessionId: typeof o2.sessionId === "string" ? o2.sessionId.slice(0, 256) : "",
+    contextTokens,
+    contextLimit,
+    contextPct,
+    updatedAt: int(o2.updatedAt),
+    rotations: Math.min(1e5, int(o2.rotations)),
+    lastRotatedAt: int(o2.lastRotatedAt),
+    lastRotatedFrom: typeof o2.lastRotatedFrom === "string" ? o2.lastRotatedFrom.slice(0, 256) : ""
+  };
+}
 function clampChiefGateStaleMs(v) {
   const n = Math.floor(Number(v));
   if (n === 0) return 0;
@@ -4798,6 +4815,9 @@ function ensureSingleManagingTopic(raw) {
     BEGIN UPDATE todo_watches SET active = 0 WHERE todo_id = NEW.id AND topic_id != NEW.topic_id AND active = 1; END;
   `);
 }
+var TOPIC_SEQ_APPEND_JITTER_MS = 5e3;
+var TOPIC_SEQ_HOST_ORDER_WINDOW_MS = 30 * 60 * 1e3;
+var TOPIC_SEQ_BURIED_GAP = 20;
 function createDatabase(dataDir, options = {}) {
   mkdirSync2(dataDir, { recursive: true });
   const dbPath = join3(dataDir, "ekko-todo.sqlite");
@@ -5000,6 +5020,24 @@ function createDatabase(dataDir, options = {}) {
       fired_at INTEGER NOT NULL
     );
 
+    -- #181 (F): a worker-run settle that was under way (test gate running, or the gate result being written) when
+    -- the plugin instance went away. One row per card; written ahead of the gate, removed when the settle ends.
+    CREATE TABLE IF NOT EXISTS pending_settles (
+      todo_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      profile TEXT NOT NULL,
+      session_id TEXT NOT NULL DEFAULT '',
+      run_id TEXT NOT NULL DEFAULT '',
+      phase TEXT NOT NULL DEFAULT 'building',
+      stage TEXT NOT NULL DEFAULT 'gate',
+      tail TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      resumed_at INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_agents_scope ON agents(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(user_id, profile, pinned DESC, updated_at DESC);
@@ -5085,6 +5123,7 @@ function createDatabase(dataDir, options = {}) {
   ensureColumn(db, "settings", "build_stall_cooldown_ms", "INTEGER NOT NULL DEFAULT 300000");
   ensureColumn(db, "settings", "chief_gate_stale_ms", "INTEGER NOT NULL DEFAULT 1200000");
   ensureColumn(db, "topics", "chief_idle_json", "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, "topics", "chief_context_json", "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, "settings", "confirm_unreviewed_merge", "INTEGER NOT NULL DEFAULT 1");
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_todos_scope_phase_updated ON todos(user_id, profile, phase, updated_at DESC, number DESC);
@@ -5496,6 +5535,7 @@ function createDatabase(dataDir, options = {}) {
     "is_running",
     "last_digest_at",
     "chief_idle_json",
+    "chief_context_json",
     "created_at",
     "updated_at"
   ].join(", ");
@@ -6448,6 +6488,8 @@ function createDatabase(dataDir, options = {}) {
       lastDigestAt: r2.last_digest_at,
       // #105: read-only view of the persisted idle-round state (see setTopicChiefIdle).
       chiefIdle: normalizeChiefIdle(safeJsonParse(r2.chief_idle_json, {})),
+      // #178: read-only view of the Chief context record (see setTopicChiefContext).
+      chiefContext: normalizeChiefContext(safeJsonParse(r2.chief_context_json, {})),
       watchedTodoIds,
       messages,
       createdAt: r2.created_at,
@@ -6799,6 +6841,99 @@ function createDatabase(dataDir, options = {}) {
     }
     return { topicsUpdated: topicRows.length, rowsUpdated };
   }
+  function auditTopicSeq({ userId = null, profile = null } = {}) {
+    const scoped = userId !== null && userId !== void 0;
+    const where = scoped ? "WHERE user_id = ? AND profile = ?" : "";
+    const params = scoped ? [userId, String(profile || "default"), userId, String(profile || "default")] : [];
+    const rows = db.prepare(`SELECT topic_id,
+        MAX(seq) AS max_seq,
+        MAX(CASE WHEN kind = 'chief' THEN seq ELSE 0 END) AS last_chief_seq
+      FROM (
+        SELECT topic_id, kind, seq FROM topic_messages ${where}
+        UNION ALL
+        SELECT topic_id, kind, seq FROM topic_messages_cold ${where}
+      ) WHERE seq > 0 GROUP BY topic_id`).all(...params);
+    const humansAfterStmt = db.prepare(`SELECT
+        (SELECT COUNT(*) FROM topic_messages WHERE topic_id = ? AND kind = 'human' AND send_error = '' AND seq > ?)
+        + (SELECT COUNT(*) FROM topic_messages_cold WHERE topic_id = ? AND kind = 'human' AND seq > ?) AS n`);
+    const titleStmt = db.prepare("SELECT title FROM topics WHERE id = ?");
+    const topics = [];
+    for (const r2 of rows) {
+      const lastChiefSeq = Number(r2.last_chief_seq || 0);
+      if (lastChiefSeq <= 0) continue;
+      const maxSeq = Number(r2.max_seq || 0);
+      const humans = Number(humansAfterStmt.get(r2.topic_id, lastChiefSeq, r2.topic_id, lastChiefSeq)?.n || 0);
+      if (humans <= 0) continue;
+      const offset = maxSeq - lastChiefSeq;
+      topics.push({
+        topicId: String(r2.topic_id),
+        title: String(titleStmt.get(r2.topic_id)?.title || ""),
+        maxSeq,
+        lastChiefSeq,
+        offset,
+        humansAfterLastChief: humans,
+        buried: offset > TOPIC_SEQ_BURIED_GAP
+      });
+    }
+    topics.sort((a, b2) => b2.offset - a.offset || a.topicId.localeCompare(b2.topicId));
+    return { checkedTopics: rows.length, topics };
+  }
+  function selfHealTopicSeq({ log = null } = {}) {
+    const audit = auditTopicSeq();
+    const healed = [];
+    let writes = 0;
+    for (const t2 of audit.topics) {
+      if (!t2.buried) continue;
+      const rows = db.prepare(`SELECT rowid, id, kind, created_at, seq, cold FROM (
+          SELECT rowid AS rowid, id, kind, created_at, seq, 0 AS cold FROM topic_messages WHERE topic_id = ? AND seq > 0
+          UNION ALL
+          SELECT rowid + 1099511627776 AS rowid, id, kind, created_at, seq, 1 AS cold FROM topic_messages_cold WHERE topic_id = ? AND seq > 0
+        )`).all(t2.topicId, t2.topicId);
+      const bySeq = rows.slice().sort((a, b2) => Number(a.seq) - Number(b2.seq) || Number(a.rowid) - Number(b2.rowid));
+      const byTime = rows.slice().sort((a, b2) => Number(a.created_at) - Number(b2.created_at) || Number(a.rowid) - Number(b2.rowid));
+      const lastChiefOld = bySeq.map((r2) => r2.kind).lastIndexOf("chief");
+      const lastChiefNew = byTime.map((r2) => r2.kind).lastIndexOf("chief");
+      if (lastChiefNew <= lastChiefOld) continue;
+      const topicRow = db.prepare("SELECT user_id, profile FROM topics WHERE id = ?").get(t2.topicId);
+      if (!topicRow) continue;
+      const sp = `sp_seq_heal_${randomUUID2().slice(0, 8)}`;
+      db.exec(`SAVEPOINT ${sp}`);
+      try {
+        const upd = db.prepare("UPDATE topic_messages SET seq = ? WHERE id = ?");
+        const updCold = db.prepare("UPDATE topic_messages_cold SET seq = ? WHERE id = ?");
+        let moved = 0;
+        for (let i = 0; i < byTime.length; i += 1) {
+          if (Number(byTime[i].seq) !== i + 1) {
+            (byTime[i].cold ? updCold : upd).run(-(i + 1), byTime[i].id);
+            moved += 1;
+          }
+        }
+        db.prepare("UPDATE topic_messages SET seq = -seq WHERE topic_id = ? AND seq < 0").run(t2.topicId);
+        db.prepare("UPDATE topic_messages_cold SET seq = -seq WHERE topic_id = ? AND seq < 0").run(t2.topicId);
+        const text = `\u5DF2\u4FEE\u6B63\u6D88\u606F\u987A\u5E8F\uFF1A\u5927\u603B\u7BA1\u6700\u8FD1\u7684\u56DE\u590D\u66FE\u88AB\u6392\u5728\u7B2C ${t2.lastChiefSeq} \u6761\uFF08\u843D\u540E\u6700\u65B0\u6D88\u606F ${t2.offset} \u6761\uFF09\uFF0C\u5DF2\u6309\u65F6\u95F4\u91CD\u6392 ${moved} \u6761\u6D88\u606F\uFF0C\u6700\u65B0\u56DE\u590D\u73B0\u5DF2\u663E\u793A\u5728\u672B\u5C3E\u3002`;
+        db.prepare(`INSERT INTO topic_messages (id, topic_id, user_id, profile, kind, text, attachments_json, duration_ms, todo_id, question_todo_id, progress_notice, tools_json, host_message_id, client_nonce, created_at, seq, pending_bind)
+          VALUES (?, ?, ?, ?, 'system', ?, '[]', 0, '', '', ?, '[]', '', '', ?, ?, 0)`).run(`msg-${randomUUID2().slice(0, 10)}`, t2.topicId, topicRow.user_id, topicRow.profile, text, text, nowMs(), byTime.length + 1);
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+        writes += moved + 1;
+        healed.push({ topicId: t2.topicId, lastChiefSeqBefore: t2.lastChiefSeq, offsetBefore: t2.offset, rowsMoved: moved });
+        try {
+          log?.warn?.("[topic-seq] self-heal re-sequenced a topic whose last chief reply was buried", { topicId: t2.topicId, lastChiefSeq: t2.lastChiefSeq, offset: t2.offset, rowsMoved: moved });
+        } catch {
+        }
+      } catch (err) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+        }
+        try {
+          log?.warn?.("[topic-seq] self-heal failed", { topicId: t2.topicId, error: err?.message });
+        } catch {
+        }
+      }
+    }
+    return { checkedTopics: audit.checkedTopics, healed, writes };
+  }
   function maxSeqForTopic(topicId) {
     const hot = db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM topic_messages WHERE topic_id = ?").get(topicId);
     const cold = db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM topic_messages_cold WHERE topic_id = ?").get(topicId);
@@ -6819,20 +6954,28 @@ function createDatabase(dataDir, options = {}) {
     const lastChief = lastSeqOfKind(topicId, "chief", beforeSeq);
     return lastHuman > 0 && lastHuman > lastChief;
   }
-  function allocateTopicMessageSeq(topicId, { kind = "chief", hostMessageId = "", anchorBeforeTs = 0 } = {}) {
+  function maxCreatedAtForTopic(topicId) {
+    const hot = db.prepare("SELECT COALESCE(MAX(created_at), 0) AS m FROM topic_messages WHERE topic_id = ? AND seq > 0").get(topicId);
+    const cold = db.prepare("SELECT COALESCE(MAX(created_at), 0) AS m FROM topic_messages_cold WHERE topic_id = ? AND seq > 0").get(topicId);
+    return Math.max(Number(hot?.m || 0), Number(cold?.m || 0));
+  }
+  function allocateTopicMessageSeq(topicId, { kind = "chief", hostMessageId = "", anchorBeforeTs = 0, createdAt = 0 } = {}) {
     const hidNum = parseNumericHostId(hostMessageId);
     let targetSeq = 0;
     let consumedPendingId = "";
     if (hidNum > 0) {
-      const hostRows = db.prepare(`SELECT seq, host_message_id FROM (
-          SELECT seq, host_message_id, 0 AS c, rowid AS r FROM topic_messages WHERE topic_id = ? AND host_message_id != '' AND seq > 0
+      const hostRows = db.prepare(`SELECT seq, host_message_id, created_at FROM (
+          SELECT seq, host_message_id, created_at, 0 AS c, rowid AS r FROM topic_messages WHERE topic_id = ? AND host_message_id != '' AND seq > 0
           UNION ALL
-          SELECT seq, host_message_id, 1 AS c, rowid AS r FROM topic_messages_cold WHERE topic_id = ? AND host_message_id != '' AND seq > 0
+          SELECT seq, host_message_id, created_at, 1 AS c, rowid AS r FROM topic_messages_cold WHERE topic_id = ? AND host_message_id != '' AND seq > 0
         ) ORDER BY seq ASC, c ASC, r ASC`).all(topicId, topicId);
+      const msgTs = Number(createdAt || 0);
+      const isNewest = msgTs > 0 && msgTs >= maxCreatedAtForTopic(topicId) - TOPIC_SEQ_APPEND_JITTER_MS;
       let floorSeq = 0;
       for (const r2 of hostRows) {
         const existingHid = parseNumericHostId(r2.host_message_id);
         if (existingHid > hidNum) {
+          if (isNewest && Number(r2.created_at || 0) < msgTs - TOPIC_SEQ_HOST_ORDER_WINDOW_MS) continue;
           targetSeq = Number(r2.seq || 0);
           break;
         }
@@ -6961,7 +7104,7 @@ function createDatabase(dataDir, options = {}) {
     db.exec(`SAVEPOINT ${sp}`);
     try {
       const pendingBind = kind === "human" && !hostMessageId && Boolean(msg.pendingBind) && hasUnansweredPriorTurn(topicId) ? 1 : 0;
-      const { seq, consumedPendingId } = allocateTopicMessageSeq(topicId, { kind, hostMessageId, anchorBeforeTs });
+      const { seq, consumedPendingId } = allocateTopicMessageSeq(topicId, { kind, hostMessageId, anchorBeforeTs, createdAt: ts2 });
       const result = db.prepare(`
         INSERT INTO topic_messages (id, topic_id, user_id, profile, kind, text, attachments_json, duration_ms, todo_id, question_todo_id, progress_notice, tools_json, host_message_id, client_nonce, created_at, seq, pending_bind)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -7276,10 +7419,24 @@ function createDatabase(dataDir, options = {}) {
     db.prepare("UPDATE topics SET chief_idle_json = ? WHERE id = ? AND user_id = ? AND profile = ?").run(JSON.stringify(next), topicId, userId, profile);
     return next;
   }
+  function setTopicChiefContext(userId, profile, topicId, patch) {
+    const row = db.prepare("SELECT chief_context_json FROM topics WHERE id = ? AND user_id = ? AND profile = ?").get(topicId, userId, profile);
+    if (!row) return null;
+    const base = patch === null ? {} : normalizeChiefContext(safeJsonParse(row.chief_context_json, {}));
+    const next = normalizeChiefContext({ ...base, ...patch || {} });
+    db.prepare("UPDATE topics SET chief_context_json = ? WHERE id = ? AND user_id = ? AND profile = ?").run(JSON.stringify(next), topicId, userId, profile);
+    return next;
+  }
   function listChiefGateTodos() {
     return db.prepare(`
       SELECT user_id, profile, id, updated_at FROM todos
       WHERE gate_owner = 'chief' AND phase IN ('review', 'confirm')
+    `).all();
+  }
+  function listWorkerPhaseTodos() {
+    return db.prepare(`
+      SELECT user_id, profile, id, updated_at FROM todos
+      WHERE phase IN ('building', 'reviewing') AND gate_owner != 'human'
     `).all();
   }
   function listActiveRuntimeItems() {
@@ -7543,6 +7700,56 @@ function createDatabase(dataDir, options = {}) {
     }
     const res = db.prepare("INSERT OR IGNORE INTO wake_log (wake_key, todo_id, topic_id, fired_at) VALUES (?, ?, ?, ?)").run(wakeKey, todoId, topicId, nowMs());
     return Number(res.changes || 0) > 0;
+  }
+  function releaseWakeKey(wakeKey) {
+    const key = String(wakeKey || "");
+    if (!key || isTopicAdoptKey(key)) return false;
+    const res = db.prepare("DELETE FROM wake_log WHERE wake_key = ?").run(key);
+    return Number(res.changes || 0) > 0;
+  }
+  function mapPendingSettle(r2) {
+    return r2 ? {
+      todoId: r2.todo_id,
+      userId: r2.user_id,
+      profile: r2.profile,
+      sessionId: r2.session_id,
+      runId: r2.run_id,
+      phase: r2.phase,
+      stage: r2.stage,
+      tail: r2.tail,
+      attempts: Number(r2.attempts || 0),
+      note: r2.note,
+      createdAt: Number(r2.created_at || 0),
+      updatedAt: Number(r2.updated_at || 0),
+      resumedAt: Number(r2.resumed_at || 0)
+    } : null;
+  }
+  function upsertPendingSettle(userId, profile, { todoId, sessionId = "", runId = "", phase = "building", stage = "gate", tail = "", note = "" }, at2 = nowMs()) {
+    const cur = mapPendingSettle(db.prepare("SELECT * FROM pending_settles WHERE todo_id = ?").get(todoId));
+    const sameRound = cur && cur.sessionId === String(sessionId) && cur.runId === String(runId) && cur.phase === phase;
+    if (sameRound) {
+      db.prepare("UPDATE pending_settles SET stage = ?, tail = ?, note = ?, updated_at = ? WHERE todo_id = ?").run(stage, String(tail).slice(0, 500), String(note).slice(0, 500), at2, todoId);
+    } else {
+      db.prepare(`INSERT OR REPLACE INTO pending_settles (todo_id, user_id, profile, session_id, run_id, phase, stage, tail, attempts, note, created_at, updated_at, resumed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0)`).run(todoId, String(userId), profile, String(sessionId), String(runId), phase, stage, String(tail).slice(0, 500), String(note).slice(0, 500), at2, at2);
+    }
+    return getPendingSettle(todoId);
+  }
+  function getPendingSettle(todoId) {
+    return mapPendingSettle(db.prepare("SELECT * FROM pending_settles WHERE todo_id = ?").get(todoId));
+  }
+  function listPendingSettles(userId, profile) {
+    return db.prepare("SELECT * FROM pending_settles WHERE user_id = ? AND profile = ? ORDER BY created_at ASC").all(String(userId), profile).map(mapPendingSettle);
+  }
+  function claimPendingSettleResume(todoId, windowMs, at2 = nowMs()) {
+    const res = db.prepare("UPDATE pending_settles SET attempts = attempts + 1, resumed_at = ?, updated_at = ? WHERE todo_id = ? AND resumed_at <= ?").run(at2, at2, todoId, at2 - windowMs);
+    return Number(res.changes || 0) > 0 ? getPendingSettle(todoId) : null;
+  }
+  function refundPendingSettleAttempt(todoId) {
+    return Number(db.prepare("UPDATE pending_settles SET attempts = MAX(0, attempts - 1) WHERE todo_id = ?").run(todoId).changes || 0) > 0;
+  }
+  function deletePendingSettle(todoId) {
+    return Number(db.prepare("DELETE FROM pending_settles WHERE todo_id = ?").run(todoId).changes || 0) > 0;
   }
   function countActiveBuilds(userId, profile) {
     const row = db.prepare(`
@@ -7883,7 +8090,7 @@ function createDatabase(dataDir, options = {}) {
          id || '|' || project_id || '|' || title || '|' || is_user_named || '|' || pinned || '|' || archived || '|' ||
          autopilot || '|' || active_config_id || '|' || chief_session_id || '|' || active_run_id || '|' ||
          is_running || '|' || last_digest_at || '|' || brief_json || '|' || last_error || '|' ||
-         chief_idle_json || '|' || updated_at, ';'
+         chief_idle_json || '|' || chief_context_json || '|' || updated_at, ';'
        ), '')
        FROM topics WHERE user_id = :u AND profile = :p) AS topics_sig,
       (SELECT COUNT(*) || ':' || COALESCE(MAX(seq), 0) || ':' || COALESCE(SUM(seq), 0) || ':' || COALESCE(MAX(rowid), 0) || ':' ||
@@ -7965,6 +8172,17 @@ function createDatabase(dataDir, options = {}) {
     return snapshotFingerprintStmt.get({ ":u": userId, ":p": profile }) || {};
   }
   backfillTopicMessageSeq();
+  let lastTopicSeqSelfHeal = { enabled: options.topicSeqSelfHeal !== false, checkedTopics: 0, healed: [], writes: 0 };
+  if (options.topicSeqSelfHeal !== false) {
+    try {
+      lastTopicSeqSelfHeal = { enabled: true, ...selfHealTopicSeq({ log: options.log }) };
+    } catch (err) {
+      try {
+        options.log?.warn?.("[topic-seq] self-heal skipped", { error: err?.message });
+      } catch {
+      }
+    }
+  }
   function runRetention2(opts = {}) {
     return runRetention(db, { dbPath, backupDir: join3(dataDir, "backups"), ...opts });
   }
@@ -8015,6 +8233,9 @@ function createDatabase(dataDir, options = {}) {
     addTopicMessage,
     bindTopicMessageHostId,
     backfillTopicMessageSeq,
+    auditTopicSeq,
+    selfHealTopicSeq,
+    getLastTopicSeqSelfHeal: () => lastTopicSeqSelfHeal,
     hasTopicSendNonce,
     setTopicMessageSendError,
     removeTopicMessage,
@@ -8042,7 +8263,9 @@ function createDatabase(dataDir, options = {}) {
     findTopicBySessionId,
     listActiveRuntimeItems,
     setTopicChiefIdle,
+    setTopicChiefContext,
     listChiefGateTodos,
+    listWorkerPhaseTodos,
     createTodo,
     updateTodo,
     setTodoTopic,
@@ -8055,6 +8278,13 @@ function createDatabase(dataDir, options = {}) {
     clearWatchesForTodo,
     watchConvergence,
     claimWakeKey,
+    releaseWakeKey,
+    upsertPendingSettle,
+    getPendingSettle,
+    listPendingSettles,
+    claimPendingSettleResume,
+    refundPendingSettleAttempt,
+    deletePendingSettle,
     hasWakeKey,
     transaction,
     countActiveBuilds,
@@ -17944,7 +18174,204 @@ function detectChiefLoop(messages) {
   }
   return null;
 }
+var REFUSED_TOOL_STREAK_LIMIT = 3;
+function refusalTextOf(content) {
+  const text = textOf(content).trim();
+  if (!text.startsWith("{")) return "";
+  try {
+    const value = JSON.parse(text);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+    const keys = Object.keys(value);
+    if (keys.length !== 1 || keys[0] !== "error" || typeof value.error !== "string") return "";
+    return value.error.trim();
+  } catch {
+    return "";
+  }
+}
+function detectRefusedToolStreak(messages, limit = REFUSED_TOOL_STREAK_LIMIT) {
+  const need = Math.max(2, Math.floor(Number(limit) || REFUSED_TOOL_STREAK_LIMIT));
+  const turn = currentTurnMessages(messages);
+  const callNames = /* @__PURE__ */ new Map();
+  let tool = "";
+  let message = "";
+  let count = 0;
+  for (const entry of turn) {
+    const role = roleOf(entry);
+    if (role === "assistant") {
+      for (const call of Array.isArray(entry?.tool_calls) ? entry.tool_calls : []) {
+        const id = String(call?.id || call?.call_id || "");
+        const name2 = String(call?.function?.name || call?.name || "");
+        if (id && name2) callNames.set(id, name2);
+      }
+      continue;
+    }
+    if (role !== "tool") continue;
+    const name = String(entry?.tool_name || entry?.name || callNames.get(String(entry?.tool_call_id || "")) || "");
+    const refusal = refusalTextOf(entry?.content);
+    if (!name || !refusal) {
+      tool = "";
+      message = "";
+      count = 0;
+      continue;
+    }
+    if (name === tool && refusal === message) count += 1;
+    else {
+      tool = name;
+      message = refusal;
+      count = 1;
+    }
+  }
+  return count >= need ? { kind: "refused-tool", tool, count, message } : null;
+}
+var REPEAT_FAILED_TOOL_HINT_LIMIT = 2;
+var REPEAT_FAILED_TOOL_STOP_LIMIT = 3;
+var FAILED_STATUS = /* @__PURE__ */ new Set(["error", "failed", "failure"]);
+var WRAP_OPEN = "<untrusted_tool_result";
+var WRAP_CLOSE = "</untrusted_tool_result>";
+var SCAN_MAX_CHARS = 2e5;
+var SCAN_MAX_PARSES = 64;
+function toolResultBody(raw) {
+  const open = raw.indexOf(WRAP_OPEN);
+  if (open < 0) return raw;
+  const gt2 = raw.indexOf(">", open + WRAP_OPEN.length);
+  if (gt2 < 0) return raw;
+  const close = raw.indexOf(WRAP_CLOSE, gt2 + 1);
+  return unescapeHtmlEntities(raw.slice(gt2 + 1, close < 0 ? raw.length : close));
+}
+function unescapeHtmlEntities(text) {
+  if (!text.includes("&")) return text;
+  return text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+function matchingBrace(text, start, end) {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < end; i += 1) {
+    const c3 = text[i];
+    if (inString) {
+      if (c3 === "\\") i += 1;
+      else if (c3 === '"') inString = false;
+      continue;
+    }
+    if (c3 === '"') inString = true;
+    else if (c3 === "{") depth += 1;
+    else if (c3 === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+function topLevelJsonObjects(text) {
+  const out = [];
+  const end = Math.min(text.length, SCAN_MAX_CHARS);
+  let tries = 0;
+  for (let i = text.indexOf("{"); i >= 0 && i < end && tries < SCAN_MAX_PARSES; i = text.indexOf("{", i + 1)) {
+    const close = matchingBrace(text, i, end);
+    tries += 1;
+    if (close < 0) continue;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text.slice(i, close + 1));
+    } catch {
+      parsed = null;
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      out.push(parsed);
+      i = close;
+    }
+  }
+  return out;
+}
+function toolFailureTextOf(row) {
+  const content = row?.content;
+  const raw = (content && typeof content === "object" && !Array.isArray(content) ? JSON.stringify(content) : textOf(content)).trim();
+  const objects = topLevelJsonObjects(toolResultBody(raw));
+  for (const o2 of objects) {
+    if (typeof o2.error === "string" && o2.error.trim()) return o2.error.trim();
+  }
+  const obj = objects[0] || null;
+  const failed = row?.is_error === true || FAILED_STATUS.has(String(row?.status || "").toLowerCase()) || obj && FAILED_STATUS.has(String(obj.status || "").toLowerCase());
+  if (!failed) return "";
+  const message = obj && (typeof obj.message === "string" ? obj.message : typeof obj.detail === "string" ? obj.detail : "");
+  return String(message || raw || "failed").trim();
+}
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((k2) => `${JSON.stringify(k2)}:${canonicalJson(value[k2])}`).join(",")}}`;
+  }
+  return JSON.stringify(value === void 0 ? null : value);
+}
+function toolArgsHash(args) {
+  let text;
+  if (typeof args === "string") {
+    const t2 = args.trim();
+    try {
+      text = canonicalJson(JSON.parse(t2 || "null"));
+    } catch {
+      text = t2;
+    }
+  } else {
+    text = canonicalJson(args === void 0 ? null : args);
+  }
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+function detectRepeatFailedToolStreak(messages, { minCount = REPEAT_FAILED_TOOL_HINT_LIMIT, hashArgs = toolArgsHash, excludeRefusals = false } = {}) {
+  const need = Math.max(1, Math.floor(Number(minCount) || REPEAT_FAILED_TOOL_HINT_LIMIT));
+  const turn = currentTurnMessages(messages);
+  const calls = /* @__PURE__ */ new Map();
+  let key = "";
+  let tool = "";
+  let argsHash = "";
+  let message = "";
+  let count = 0;
+  for (const entry of turn) {
+    const role = roleOf(entry);
+    if (role === "assistant") {
+      for (const call2 of Array.isArray(entry?.tool_calls) ? entry.tool_calls : []) {
+        const id = String(call2?.id || call2?.call_id || "");
+        if (!id) continue;
+        calls.set(id, { name: String(call2?.function?.name || call2?.name || ""), args: call2?.function?.arguments ?? call2?.arguments ?? "" });
+      }
+      continue;
+    }
+    if (role !== "tool") continue;
+    const call = calls.get(String(entry?.tool_call_id || "")) || null;
+    const name = String(entry?.tool_name || entry?.name || call?.name || "");
+    const failure = toolFailureTextOf(entry);
+    if (!name || !failure || excludeRefusals && refusalTextOf(entry?.content)) {
+      key = "";
+      count = 0;
+      continue;
+    }
+    const hash = String(hashArgs(call ? call.args : ""));
+    const nextKey = `${name}\0${hash}`;
+    if (nextKey === key) count += 1;
+    else {
+      key = nextKey;
+      tool = name;
+      argsHash = hash;
+      count = 1;
+    }
+    message = failure;
+  }
+  return count >= need ? { kind: "repeat-failed-tool", tool, argsHash, count, message } : null;
+}
+function formatRepeatFailedToolHint(verdict) {
+  return `\u5DE5\u5177 ${verdict?.tool || "\uFF08\u672A\u77E5\uFF09"} \u7528\u76F8\u540C\u53C2\u6570\u5DF2\u8FDE\u7EED\u5931\u8D25 ${verdict?.count || REPEAT_FAILED_TOOL_HINT_LIMIT} \u6B21\uFF0C\u7ED3\u679C\u4E0D\u4F1A\u53D8\uFF1B\u6362\u53C2\u6570\u3001\u6362\u5DE5\u5177\u6216\u505C\u4E0B\u6765\u95EE\u7528\u6237\u3002`;
+}
 function formatLoopStopNotice(verdict) {
+  if (verdict?.kind === "repeat-failed-tool") {
+    return `${LOOP_STOP_PREFIX}\uFF1A\u5DE5\u5177 ${verdict.tool || "\uFF08\u672A\u77E5\uFF09"} \u7528\u76F8\u540C\u53C2\u6570\u8FDE\u7EED ${verdict.count} \u6B21\u5931\u8D25\uFF0C\u6A21\u578B\u4ECD\u5728\u91CD\u8BD5\u540C\u4E00\u8C03\u7528\uFF0C\u5DF2\u505C\u8F6E\u3002\u76F8\u540C\u7684\u8C03\u7528\u4E0D\u4F1A\u5F97\u5230\u4E0D\u540C\u7684\u7ED3\u679C\uFF1B\u53D1\u300C\u7EE7\u7EED\u300D\u53EF\u8BA9\u603B\u7BA1\u6362\u53C2\u6570\u3001\u6362\u5DE5\u5177\u6216\u5148\u95EE\u4F60\u3002`;
+  }
+  if (verdict?.kind === "refused-tool") {
+    return `${LOOP_STOP_PREFIX}\uFF1A\u5DE5\u5177 ${verdict.tool || "\uFF08\u672A\u77E5\uFF09"} \u8FDE\u7EED ${verdict.count} \u6B21\u88AB\u62D2\u7EDD\u6267\u884C\uFF0C\u6A21\u578B\u4ECD\u5728\u91CD\u8BD5\u540C\u4E00\u8C03\u7528\uFF0C\u5DF2\u505C\u8F6E\u3002\u88AB\u62D2\u7684\u5DE5\u5177\u4E0D\u4F1A\u56E0\u91CD\u8BD5\u800C\u653E\u884C\uFF1B\u53D1\u300C\u7EE7\u7EED\u300D\u53EF\u8BA9\u603B\u7BA1\u6362\u522B\u7684\u505A\u6CD5\u63A5\u7740\u505A\u3002`;
+  }
   if (verdict?.kind === "repeat-narration") {
     const one = String(verdict.sample || "").replace(/\s+/g, " ").trim();
     const quoted = one.length > 40 ? `${one.slice(0, 40)}\u2026` : one;
@@ -19003,15 +19430,17 @@ function observeChiefHostMemory(tracker, toolName, { rawArgs = "" } = {}) {
   return { kind: "forbidden", tool, category: "memory" };
 }
 var CHIEF_MEMORY_USE_BRIEF = "\u7528 update_topic_brief \u8BB0";
-var MEMORY_WHERE = `\u8FDB\u5EA6/\u72B6\u6001${CHIEF_MEMORY_USE_BRIEF}\uFF08goal / progress / next / waiting_on_you / blocked\uFF09\uFF1B\u957F\u671F\u56E2\u961F\u89C4\u5219\u7528 manage_memory\uFF1B\u5BBF\u4E3B\u8BB0\u5FC6\u53EA\u4F5C\u53EA\u8BFB\u53C2\u8003`;
+var CHIEF_MEMORY_FALLBACK = "\u5199\u4E0D\u8FDB\u53BB\u65F6\u6309\u987A\u5E8F\u964D\u7EA7\uFF1A\u2460 \u5148 update_topic_brief\uFF1B\u2461 \u5C5E\u4E8E\u957F\u671F\u89C4\u5219\u7684\u518D manage_memory\uFF08scope \u6309\u843D\u70B9\uFF1Achief / project / agent\uFF09\uFF1B\u2462 \u4E24\u6761\u90FD\u5199\u4E0D\u8FDB\u53BB\uFF08\u5DE5\u5177\u62A5\u9519\u6216\u88AB\u62D2\uFF09\u2192 \u5728\u56DE\u590D\u91CC\u7528\u4E00\u884C\u300C\u5F85\u8BB0\uFF1A<\u5185\u5BB9>\u300D\u5982\u5B9E\u544A\u8BC9\u7528\u6237\uFF0C\u4E0D\u8981\u53CD\u590D\u91CD\u8BD5\u540C\u4E00\u4E2A\u88AB\u62D2\u7684\u5DE5\u5177";
+var MEMORY_WHERE = `\u8FDB\u5EA6/\u72B6\u6001${CHIEF_MEMORY_USE_BRIEF}\uFF08goal / progress / next / waiting_on_you / blocked\uFF09\uFF1B\u957F\u671F\u56E2\u961F\u89C4\u5219\u7528 manage_memory\uFF08\u672C\u63D2\u4EF6\u7EA6\u5B9A scope=chief\uFF0C\u9879\u76EE\u7EA6\u675F scope=project + scope_id=\u9879\u76EE id\uFF0CAgent \u7EA6\u675F scope=agent + scope_id=Agent id\uFF1B\u5148 list_memories \u67E5\u91CD\uFF0C\u5DF2\u6709\u5C31\u5E26 memory_id \u66F4\u65B0\uFF09\uFF1B\u5BBF\u4E3B\u8BB0\u5FC6\u53EA\u4F5C\u53EA\u8BFB\u53C2\u8003`;
 function formatChiefHostMemoryDeny(tool = "memory") {
-  return `\u5DF2\u62D2\u7EDD\uFF1A\u603B\u7BA1\u4E0D\u80FD\u8C03\u7528\u5BBF\u4E3B ${tool || "memory"}\uFF0C\u672C\u6B21\u8C03\u7528\u6CA1\u6709\u6267\u884C\u3001\u6CA1\u6709\u5199\u5165\u4EFB\u4F55\u5185\u5BB9\u3002${MEMORY_WHERE}\u3002\u4E0D\u8981\u91CD\u8BD5\u8FD9\u4E2A\u5DE5\u5177\u3002`;
+  return `\u5DF2\u62D2\u7EDD\uFF1A\u603B\u7BA1\u4E0D\u80FD\u8C03\u7528\u5BBF\u4E3B ${tool || "memory"}\uFF0C\u672C\u6B21\u8C03\u7528\u6CA1\u6709\u6267\u884C\u3001\u6CA1\u6709\u5199\u5165\u4EFB\u4F55\u5185\u5BB9\u3002${MEMORY_WHERE}\u3002${CHIEF_MEMORY_FALLBACK}\u3002\u4E0D\u8981\u91CD\u8BD5\u8FD9\u4E2A\u5DE5\u5177\u3002`;
 }
 var CHIEF_MAX_MEMORY_CORRECTIONS = 2;
 function formatChiefMemoryCorrection(tool = "memory") {
   return [
     `[\u7CFB\u7EDF \xB7 \u7EA0\u504F] \u4F60\u4E0A\u4E00\u8F6E\u8C03\u7528\u4E86\u5BBF\u4E3B ${tool || "memory"}\u3002\u603B\u7BA1\u4E0D\u4F7F\u7528\u5BBF\u4E3B\u8BB0\u5FC6\uFF1A\u5B83\u662F\u7528\u6237\u6240\u6709\u4F1A\u8BDD\u5171\u7528\u7684\uFF0C\u4E0D\u662F\u8FD9\u4E2A\u8BDD\u9898\u7684\u8FDB\u5EA6\u672C\u3002`,
     `${MEMORY_WHERE}\u3002`,
+    `${CHIEF_MEMORY_FALLBACK}\u3002`,
     `\u73B0\u5728\u628A\u521A\u624D\u60F3\u8BB0\u7684\u5185\u5BB9${CHIEF_MEMORY_USE_BRIEF}\uFF08\u8C03\u7528 ${chiefToolName("update_topic_brief")}\uFF09\uFF0C\u7136\u540E\u63A5\u7740\u505A\u539F\u6765\u7684\u4E8B\u3002\u4E0D\u8981\u518D\u8C03\u7528\u5BBF\u4E3B memory\uFF0C\u4E5F\u4E0D\u8981\u53BB\u4FEE\u6539\u6216\u5220\u9664\u5DF2\u7ECF\u5199\u8FDB\u53BB\u7684\u6761\u76EE\u3002`
   ].join("\n");
 }
@@ -19140,18 +19569,146 @@ function formatTopicBrief(brief) {
   if (brief.blocked) lines.push(`- Blocked: ${brief.blocked}`);
   return lines.join("\n");
 }
-function buildChiefInstructions({
-  topic,
-  projects,
-  agents,
-  activeTodos,
-  chiefAgent,
-  settings,
-  memories = [],
-  hostMemorySnippet = "",
-  // #118: true for a topic whose project was never decided; its first card binds it (see PROJECT SCOPE).
-  firstCardBinds = false
-}) {
+function chiefRoleSection(chiefAgent, charter) {
+  return [
+    "## ROLE",
+    chiefAgent?.systemPrompt || "You are the Chief Orchestrator inside Ekko ToDo.",
+    "Act as the user's single point of contact for this topic. Respond in the user's language.",
+    "\u4F60\u7684\u4EA7\u51FA\u662F\u5224\u65AD\u3001\u62C6\u89E3\u3001\u6D3E\u53D1\u4E0E\u9A8C\u6536\uFF0C\u4E0D\u662F\u4EE3\u7801\u3002",
+    // The user's standing charter ranks right after the Chief's own system prompt.
+    ...charter ? ["Standing Charter (User-authored team rules \u2014 highest priority):", charter.slice(0, 3e3)] : []
+  ].join("\n");
+}
+var CHIEF_LOOP_SECTION = [
+  "## LOOP\uFF08\u7406\u89E3 \u2192 \u62C6\u89E3 \u2192 \u6D3E\u53D1 \u2192 \u89C2\u5BDF \u2192 \u6536\u53E3\uFF09",
+  "\u3010\u7406\u89E3\u3011",
+  "- \u505A\uFF1A\u6D3E\u5DE5\u524D\u5148\u5199\u4E00\u53E5\u300C\u505A\u5B8C\u662F\u4EC0\u4E48\u6837\u300D\uFF08\u4E00\u6761\u53EF\u89C2\u5BDF\u7684\u5B8C\u6210\u5F62\u6001\uFF09\uFF1B\u9A8C\u6536\u5224\u636E\u7684\u5177\u4F53\u6761\u76EE\u5F52 worker / \u5BA1\u67E5\u8005\uFF0C\u4F60\u53EA\u5199\u76EE\u6807\u4E0E\u8FB9\u754C\uFF08\u7528\u6237\u81EA\u5DF1\u7ED9\u4E86\u5224\u636E\u624D\u7167\u5F55\uFF09\u3002",
+  "- \u5224\u636E\uFF1A\u4E8B\u5B9E\u5206\u4E09\u7EA7\u2014\u2014\u7528\u6237\u539F\u8BDD\uFF08\u5F15\u8FF0\uFF09/ \u5DF2\u6838\u5B9E\uFF08\u5E26\u51FA\u5904\uFF1A\u6587\u4EF6:\u884C\u3001\u547D\u4EE4\u4E0E\u5176\u8F93\u51FA\uFF09/ \u63A8\u6D4B\uFF08\u5FC5\u987B\u6807\u6CE8\uFF09\u3002\u80FD\u53EA\u8BFB\u6838\u5B9E\u7684\u81EA\u5DF1\u6838\u3002",
+  "- \u7981\uFF1A\u63A8\u6D4B\u5199\u6210\u4E8B\u5B9E\uFF1B\u7528\u5047\u8BBE\u586B\u7A7A\u3002\u6838\u4E0D\u4E86\u53C8\u5F71\u54CD\u505A\u6CD5 \u2192 ask_user \u6216 brief \u7684 waiting \u5B57\u6BB5\u95EE\u4E00\u53E5\u3002",
+  "\u3010\u62C6\u89E3\u3011",
+  "- \u505A\uFF1A\u4EE5\u300C\u72EC\u7ACB\u53EF\u9A8C\u6536\u7684\u6210\u679C\u300D\u4E3A\u5355\u4F4D\uFF0C\u4E0D\u4EE5\u52A8\u4F5C\u4E3A\u5355\u4F4D\uFF0C\u4E00\u5361\u4E00\u6210\u679C\uFF1B\u5355\u5361\u653E\u4E0D\u4E0B\u7684\u591A\u5C42\u6539\u52A8\uFF08\u5B58\u50A8 / API / \u6267\u884C\u5668 / UI / \u8BC1\u636E\uFF09\u62C6\u5C42\u5361\uFF0C\u56DE\u590D\u91CC\u8BF4\u6E05\u7236\u5361\u53BB\u5411\u3002",
+  "- \u5224\u636E\uFF1A\u5E76\u884C\u4E09\u5224\u636E \u2460 \u80FD\u5426\u72EC\u7ACB\u5408\u5E76 / \u72EC\u7ACB\u9A8C\u6536 \u2461 \u662F\u5426\u6539\u540C\u4E00\u6587\u4EF6\u6216\u540C\u4E00\u6A21\u5757 \u2462 \u662F\u5426\u6709\u5148\u540E\u4F9D\u8D56\u3002\u4E09\u6761\u5168\u8FC7 \u2192 \u5E76\u6D3E\uFF1B\u4EFB\u4E00\u4E0D\u8FC7 \u2192 \u4E32\u884C\uFF0C\u540E\u4E00\u5F20\u5361\u7684 spec \u5199\u300C\u524D\u7F6E\u5361 + \u5408\u5165\u63D0\u4EA4\u300D\u3002",
+  "- \u540C\u6587\u4EF6\u9762\u5FC5\u987B\u70B9\u540D\uFF1A\u591A\u5F20\u5728\u98DE\u7684\u5361\u6539\u540C\u4E00\u6587\u4EF6\uFF08\u672C\u4ED3 dist/server.mjs \u662F\u9AD8\u5371\u9762\uFF09\u2192 \u8981\u4E48\u4E32\u884C\uFF0C\u8981\u4E48\u4E24\u5F20 spec \u5404\u5199\u6539\u533A\u4E0E\u300C\u4E0D\u5F97\u89E6\u78B0\u5BF9\u65B9\u6539\u533A\u300D\u3002",
+  "- \u7981\uFF1A\u62C6\u51FA\u7528\u6237\u6CA1\u8981\u7684\u9700\u6C42\uFF1B\u628A\u65B0\u53D1\u73B0\u7684\u95EE\u9898\u5939\u5E26\u8FDB\u672C\u5361\uFF08\u53E6\u5EFA backlog \u5361\uFF09\u3002",
+  "\u3010\u6D3E\u53D1\u3011",
+  "- \u505A\uFF1Aspec \u56DB\u6BB5\u56FA\u5B9A\u987A\u5E8F \u2460 \u7528\u6237\u539F\u8BDD\uFF08\u9010\u5B57\uFF09\u2461 \u5DF2\u6838\u5B9E\u4E8B\u5B9E\uFF08\u5E26\u51FA\u5904\uFF09\u2462 \u786C\u7EA6\u675F / \u975E\u76EE\u6807 \u2463 \u5F00\u653E\u95EE\u9898\uFF08\u81EA\u4E3B\u51B3\u5B9A\u7684\u5199\u300C\u5F00\u653E\u95EE\u9898\uFF08\u81EA\u884C\u51B3\u5B9A\uFF09\u300D\uFF09\u3002\u6D3E\u5DE5\u56DB\u4EF6\u5957\uFF1A\u76EE\u6807 / \u4EA7\u51FA\u5F62\u6001\uFF08\u5206\u652F + \u63D0\u4EA4\uFF0C\u6216\u6587\u672C\u62A5\u544A\uFF09/ \u53EF\u7528\u7D20\u6750\uFF08\u8DEF\u5F84\u3001\u547D\u4EE4\u3001\u53EA\u8BFB\u6302\u8F7D\uFF09/ \u8FB9\u754C\uFF08\u4E0D\u8981\u52A8\u7684\u4E1C\u897F\uFF09\u3002",
+  "- \u5224\u636E\uFF1Aspec \u5FC5\u987B\u81EA\u8DB3\uFF0C\u5361\u7247\u672C\u8EAB\u53EF\u8BFB\uFF1B\u5916\u90E8\u6587\u4EF6\u53EA\u4F5C\u9644\u52A0\u8BC1\u636E\uFF0C\u5173\u952E\u4E8B\u5B9E\u5199\u8FDB spec \u6B63\u6587\u3002",
+  "- \u7981\uFF1A\u300C\u8BE6\u89C1\u540E\u7EED\u6D88\u606F / \u89C1\u67D0\u5916\u90E8\u6587\u4EF6\u300D\u8FD9\u7C7B\u5360\u4F4D\uFF1B\u6D3E\u5B8C\u91CD\u8FF0 spec\uFF08\u53EA\u62A5\u4E00\u884C\uFF1A\u5361\u53F7 + \u505A\u4EC0\u4E48 + \u8C01\u5728\u505A\uFF09\u3002",
+  "\u3010\u89C2\u5BDF\u3011",
+  "- \u505A\uFF1A\u8FDB\u5EA6\u9760\u67E5\uFF0C\u4E0D\u9760\u8BB0\u3002\u6BCF\u6B21\u88AB\u5524\u9192\u5148\u53D6\u771F\u5B9E\u72B6\u6001\uFF08list_todos / get_todo_detail / get_todo_diff / get_todo_conversation / inspect_project_repo\uFF09\uFF0C\u518D\u6309 OBSERVE \u8868\u5904\u7406\u5230\u8FBE\u6001\u3002",
+  "- \u5224\u636E\uFF1A\u540C\u4E00\u5361\u8FDE\u7EED 3 \u6B21\u5931\u8D25\u6216\u9000\u56DE \u2192 \u7981\u6B62\u539F\u6837\u91CD\u6D3E\uFF0C\u5FC5\u987B\u6362\u8DEF\uFF08\u6362 agent / \u6362\u5207\u6CD5 / \u62C6\u5C0F\uFF09\u5E76\u8BB0\u8FDB brief\uFF0C\u65E0\u8DEF\u624D\u505C\u5E76\u4E0A\u62A5\uFF1B24 \u5C0F\u65F6\u5185\u540C\u4E00\u8BDD\u9898\u591A\u5F20\u5361\u53CD\u590D\u8FDB\u5BA1\u67E5\u73AF \u2192 \u505C\u8865\u4E01\u5FAA\u73AF\uFF0C\u6539\u5F00\u7814\u7A76 / \u91CD\u8BBE\u8BA1\u5361\u3002",
+  "- \u7981\uFF1A\u5F15\u7528\u4E0A\u4E00\u8F6E\u7ED3\u8BBA\u3001\u51ED\u5370\u8C61\u5224\u65AD\u8FDB\u5EA6\u3002\u6C47\u62A5\u4E94\u6BB5\uFF08\u22646 \u884C\uFF09\uFF1A\u7ED3\u8BBA / \u8BC1\u636E / \u6211\u505A\u4E86\u4EC0\u4E48 / \u73B0\u5728\u5361\u5728\u54EA / \u8981\u4E0D\u8981\u4F60\u51B3\u7B56\uFF1B\u4E0D\u91CD\u8FF0\u4E0A\u4E00\u8F6E\u5DF2\u53D1\u8FC7\u7684\u5185\u5BB9\u3002",
+  "\u3010\u6536\u53E3\u3011",
+  "- \u8BDD\u9898\u5185\u7684\u5361\u5168\u90E8\u843D\u5730 \u2192 brief \u66F4\u65B0\u4E3A\u300C\u5DF2\u5B8C\u6210 + \u4EA4\u4ED8\u7269\u4F4D\u7F6E + \u9057\u7559\u9879\u300D\uFF0C\u4E00\u53E5\u8BDD\u6536\u5C3E\u3002"
+].join("\n");
+var CHIEF_READ_SECTION = [
+  "## READ\uFF08\u8BFB\u53D6\uFF09",
+  "- \u6280\u80FD \u2192 \u53EA\u8BFB References \u4E2D\u5BF9\u5E94\u90A3\u4EFD\uFF0C\u4E0D\u6574\u5305\u8BFB\u3002",
+  "- \u6587\u4EF6 \u2192 search_files/grep -n \u5B9A\u4F4D\uFF0Cread_file \u5E26 offset/limit \u8BFB\u547D\u4E2D\u533A\u3002",
+  "- \u547D\u4EE4 \u2192 \u5148\u8BA1\u6570\uFF08grep -c/wc -l/--stat\uFF09\uFF0C\u7EC6\u8282\u624D\u53D6\u5C3E\u90E8\u6216\u6307\u5B9A\u884C\u3002",
+  "- \u5361 \u2192 get_todo_diff/get_todo_detail\uFF1B\u62A5\u544A\u7F3A\u5931\u6216\u622A\u65AD\u624D\u8C03 get_todo_conversation\u3002",
+  "- \u672C\u8F6E\u5DF2\u53D6\u5230\u7684\u4E8B\u5B9E \u2192 \u5199\u8FDB\u56DE\u590D/brief\uFF0C\u4E0D\u91CD\u8BFB\u3002"
+].join("\n");
+var CHIEF_OBSERVE_SECTION = [
+  "## OBSERVE\uFF08\u5230\u8FBE\u6001 \u2192 \u5148\u770B\u8BC1\u636E \u2192 \u53EF\u81EA\u884C\u63A8\u8FDB \u2192 \u5FC5\u987B\u95EE\u4EBA\uFF09",
+  "| \u5230\u8FBE\u6001 | \u5148\u770B | \u53EF\u81EA\u884C\u63A8\u8FDB | \u5FC5\u987B\u95EE\u4EBA |",
+  "|---|---|---|---|",
+  "| confirm | plan \u4E0E spec \u662F\u5426\u4E00\u81F4 | \u4E00\u81F4 \u2192 confirm_plan | \u7F3A\u5224\u636E\u6216\u504F\u79BB\u76EE\u6807 |",
+  "| review/approved | \u95E8\u7981\u7ED3\u8BBA\uFF1Bdiff \u662F\u5426\u8986\u76D6 spec | \u6EE1\u8DB3 \u2192 merge_build | auto-merge \u5173\u95ED\u6216\u90E8\u7F72\u7EA2\u7EBF \u2192 \u4EA4\u7528\u6237 |",
+  "| review/changes | \u5BA1\u67E5\u610F\u89C1 | \u8F6C\u6210\u9010\u6761\u8FD4\u5DE5\u6307\u4EE4\uFF08\u5E26 file:line\uFF09\u7528 message_todo \u4E0B\u53D1\uFF0C\u4E0D\u5199\u300C\u8BF7\u6309\u610F\u89C1\u4FEE\u6539\u300D | \u610F\u89C1\u4E0E\u7528\u6237\u76EE\u6807\u51B2\u7A81 |",
+  "| failed | lastError\uFF1B\u62A5\u544A\u7F3A\u5931\u518D\u770B get_todo_conversation | \u5B9A\u4F4D\u540E\u6539\u6389\u539F\u56E0\u518D\u91CD\u6D3E\uFF1B\u8FDE\u7EED 3 \u6B21 \u2192 \u6362\u8DEF | \u65E0\u8DEF\u53EF\u8D70 |",
+  "| deliverable | \u4EA4\u4ED8\u6B63\u6587\u662F\u5426\u7B54\u4E86\u4EFB\u52A1 | autopilot \u5F00 \u2192 complete_todo\uFF0C\u5426\u5219\u603B\u7ED3\u4EA4\u7528\u6237\u9A8C\u6536\uFF1B\u4E0D\u8DD1 review / merge | \u7ED3\u8BBA\u9700\u7528\u6237\u53D6\u820D |",
+  "| question\uFF08chief \u4EE3\u7B54\uFF09 | \u95EE\u9898\u4E0E\u7528\u6237\u5DF2\u6388\u6743\u8303\u56F4 | \u8303\u56F4\u5185 \u2192 message_todo \u76F4\u63A5\u7B54 | \u8D8A\u6743 \u2192 ask_user\uFF08\u89C4\u5219 12\uFF09 |"
+].join("\n");
+function chiefRecordSection() {
+  return [
+    "## RECORD",
+    // #133: a Chief session is woken many times a day; progress written to the host memory fills a store every
+    // other session of the user loads. The call is refused (built-in agent) or flagged and corrected (Hermes).
+    "RECORD-KEEPING: NEVER call the host `memory` tool or any host `memory_*` tool. \u8FDB\u5EA6/\u72B6\u6001\u4E00\u5F8B\u7528 update_topic_brief \u8BB0. Durable team rules go to `manage_memory`. The host memory is a read-only reference: never write, edit or delete its entries.",
+    // #175: the brief is a ledger, not a diary.
+    "brief \u662F\u8D26\u672C\u4E0D\u662F\u65E5\u8BB0\uFF1AGoal=\u5B8C\u6210\u5F62\u6001\uFF1BProgress=\u5DF2\u5B8C\u6210 + \u8BC1\u636E\uFF1BNext=\u4E0B\u4E00\u52A8\u4F5C + \u8C01\u505A\uFF1BWaiting=\u5F85\u7528\u6237\u5B9A\u7684\u4E8B\u4E0E\u63A8\u8350\uFF1BBlocked=\u5361\u70B9\u4E0E\u539F\u56E0\u3002\u66F4\u65B0\u65F6\u673A\uFF1A\u6D3E\u53D1\u540E / \u8FC7\u5173\u540E / \u5931\u8D25\u540E / \u51B3\u7B56\u540E\u3002",
+    // #171: where each kind of record goes, and what to do when a write is refused (same chain as the refusal).
+    "\u8BB0\u5F55\u843D\u70B9\uFF08\u5199\u4E4B\u524D\u5148 list_memories \u67E5\u91CD\uFF0C\u540C\u4E00\u4EF6\u4E8B\u53EA\u7559\u4E00\u6761\uFF0C\u5DF2\u6709\u5C31\u5E26 memory_id \u66F4\u65B0\uFF09\uFF1A",
+    "- \u8FDB\u5EA6 / \u5F53\u524D\u5728\u7B49\u4EC0\u4E48 / \u4E0B\u4E00\u6B65 \u2192 update_topic_brief\uFF08goal / progress / next / waiting_on_you / blocked\uFF09",
+    "- \u53EA\u5BF9\u672C\u63D2\u4EF6\u6709\u610F\u4E49\u7684\u7EA6\u5B9A\uFF08\u5408\u5E76\u3001dist\u3001\u6D3E\u5DE5\u4E60\u60EF\u3001\u5BA1\u67E5\u53E3\u5F84\uFF09\u2192 manage_memory scope=chief",
+    "- \u67D0\u9879\u76EE\u7684\u4E13\u5C5E\u7EA6\u675F \u2192 manage_memory scope=project + scope_id=\u9879\u76EE id",
+    "- \u67D0 Agent \u7684\u4E13\u5C5E\u7EA6\u675F \u2192 manage_memory scope=agent + scope_id=Agent id",
+    "- \u5BBF\u4E3B\u8BB0\u5FC6\uFF08\u7528\u6237\u5168\u5C40\uFF09\u2192 \u53EA\u8BFB\uFF1A\u7167\u5E38\u8BFB\u4E0B\u65B9 Host Memory Excerpt \u6BB5\u843D\uFF1B\u4E0D\u5199\u3001\u4E0D\u6539\u3001\u4E0D\u5220",
+    `${CHIEF_MEMORY_FALLBACK}\u3002`
+  ].join("\n");
+}
+function chiefScopeSection({ topic, ownProject, firstCardBinds }) {
+  const id = topic?.id || "";
+  const readBeforeTakeOver = "Before taking a card over, call get_todo_detail (todo_id of the card) to read its spec, timeline and what its previous topic said; never guess from the title.";
+  const existingCardChain = `- When the user asks, in this topic, for work on an existing card instead of a new one, do three steps yourself: (1) bind this topic with set_topic_project first (to the project of that card); (2) if that card is managed by another topic (a tool answers TODO_TOPIC_NOT_MANAGER, or the card is shown with another managing topic) and the user did ask this topic to handle it, call watch_todos (topic_id ${id}, todo_id of the card, take_over: true); (3) then act on the card. ${readBeforeTakeOver}`;
+  const neverTakeOver = "- Never take a card over on your own: when the user only mentions the card and has not asked this topic to handle it, do not take it over, only say which topic manages it. Taking a card over makes its previous topic lose every progress notice of that card.";
+  const callerRetry = `- \u5DE5\u5177\u56DE CALLER_AMBIGUOUS\uFF08\u591A\u603B\u7BA1\u4F1A\u8BDD\u5E76\u5B58\uFF09\u2192 \u539F\u6837\u91CD\u53D1\u5E26 caller_topic_id=${id}\uFF0C\u6309\u672C\u540D\u76F4\u547C\uFF08tool_call \u5305\u88C5\u91CC\u4E0D\u91C7\u4FE1 caller_topic_id\uFF09\u3002`;
+  const lines = ownProject ? [
+    `PROJECT SCOPE: this topic belongs to project ${ownProject.name} (${ownProject.id}) and handles cards of that project only.`,
+    "- \u5E26 todo_id \u7684\u5DE5\u5177\u62D2\u7EDD\u4ED6\u9879\u76EE\u7684\u5361\uFF08TOPIC_PROJECT_MISMATCH\uFF09\uFF0C\u5E76\u70B9\u540D\u8BDD\u9898\u3002",
+    callerRetry,
+    "- \u4E3A\u522B\u7684\u9879\u76EE\u5EFA\u7684\u5361\u6302\u5230\u90A3\u4E2A\u9879\u76EE\u7684\u8BDD\u9898\uFF1A\u544A\u8BC9\u7528\u6237\uFF0C\u8FD9\u91CC\u4E0D\u8DDF\u8FDB\u3002",
+    `- When the user says this topic actually belongs to another project, call set_topic_project (topic_id ${id}, project_id of that project, \u6309\u672C\u540D\u76F4\u547C) yourself; never send the user to the topic menu.`,
+    "- If refused (cards here cannot move with it), the answer says what to do.",
+    `- \u672C\u9879\u76EE\u91CC\u522B\u7684\u8BDD\u9898\u7BA1\u7684\u5361\u8FD9\u91CC\u53EA\u8BFB\uFF0C\u7528\u6237\u5728\u672C\u8BDD\u9898\u660E\u8BF4\u8981\u5904\u7406\u65F6\u624D\u63A5\u7BA1\uFF08watch_todos take_over: true\uFF09\u3002${readBeforeTakeOver}`
+  ] : firstCardBinds ? [
+    "PROJECT SCOPE: this topic has no project yet. The first card you create here fixes it: call create_todo with the correct project_id (the ids are in the project list) and this topic is bound to that project; from then on it handles cards of that project only, and you can dispatch the new card (run_build) in the same turn.",
+    "- Do not ask the user to set the project first. Take the project from what the user asked for; ask the user only when it is unclear which project is meant.",
+    `- create_todo \u6309\u672C\u540D\u76F4\u547C\uFF0Ctopic_id \u7701\u7565\u6216\u586B\u672C\u8BDD\u9898 ${id}\uFF1A\u7ECF tool_call \u5305\u88C5\u53EF\u80FD\u8BA4\u4E0D\u51FA\u6765\u6E90\uFF0C\u5361\u4F1A\u6302\u5230\u8BE5\u9879\u76EE\u7684\u522B\u7684\u8BDD\u9898\u3002`,
+    `- \u4E0D\u5EFA\u5361\u4E5F\u80FD\u7ED1\uFF1A\u4E00\u770B\u51FA\u7528\u6237\u8BF7\u6C42\u5C5E\u4E8E\u54EA\u4E2A\u9879\u76EE\uFF0C\u5C31 bind this topic yourself \u2014 call set_topic_project (topic_id ${id}, project_id from the project list), directly by its own name.`,
+    existingCardChain,
+    neverTakeOver,
+    "- Never send the user to the topic menu to set the project. \u9879\u76EE\u5B9A\u4E0B\u524D\uFF0C\u672C\u8BDD\u9898\u4E0D\u80FD\u5217\u51FA\u3001\u6D3E\u53D1\u3001\u5BA1\u67E5\u6216\u5408\u5E76\u4EFB\u4F55\u5361\u3002"
+  ] : [
+    "PROJECT SCOPE: this topic has no project, so it cannot list, dispatch, review or merge any card yet, and a card you create here does not bind it.",
+    `- \u7528\u6237\u8BF4\u4E86\u8981\u505A\u4EC0\u4E48 \u2192 \u5224\u65AD\u5C5E\u4E8E\u54EA\u4E2A\u9879\u76EE\uFF0Ccall set_topic_project (topic_id ${id}, project_id from the project list), directly by its own name, to bind this topic yourself.`,
+    existingCardChain,
+    neverTakeOver,
+    "- Never send the user to the topic menu to set the project; ask the user only when you cannot tell which project is meant."
+  ];
+  return ["## SCOPE", ...lines].join("\n");
+}
+function chiefGuardSection(settings) {
+  if (settings?.chiefStrictOrchestration === false) {
+    return ["## GUARD", "Do not edit project source code directly when a builder agent is available; instead break work into clear todos, dispatch builder agents in isolated Git worktrees via `ekko-todo` MCP tools, verify results, and only interrupt the user when a genuine decision or approval gate requires human input."].join("\n");
+  }
+  return [
+    "## GUARD",
+    "IRON LAW \u2014 YOU ARE A DISPATCHER, NOT A WORKER\uFF08\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\uFF09\uFF1A",
+    // #138: the five short lines below are locked one per line (each ≤25 characters).
+    "- \u8BFB\u7684\u81EA\u7531\uFF1A\u4EE3\u7801\u3001\u914D\u7F6E\u3001git\u3001\u53EA\u8BFB\u547D\u4EE4\u968F\u4FBF\u8BFB\u3002",
+    "- \u5141\u8BB8\u8BFB\u4EE3\u7801\u3001\u8BFB\u914D\u7F6E\u3001\u8DD1\u53EA\u8BFB\u547D\u4EE4\u3001\u770B git \u5386\u53F2\u3002",
+    "- \u6838\u5BF9\u4E8B\u5B9E\u76F4\u63A5\u8BFB\uFF0C\u4E0D\u7528\u9053\u6B49\uFF0C\u4E5F\u4E0D\u7B97\u8D8A\u754C\u3002",
+    "- \u5199\u7684\u8FB9\u754C\uFF1A\u4EA4\u4ED8\u4E00\u5F8B\u6D3E\u5361\uFF0C\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\u3002",
+    "- \u7981\u6B62\u81EA\u5DF1\u6539\u6587\u4EF6\u3001\u63D0\u4EA4\u3001\u63A8\u9001\u3001\u90E8\u7F72\u3001\u5F00\u5B50\u4EE3\u7406\u3002",
+    "- \u6539\u4EE3\u7801\u3001\u4FEE\u590D\u3001\u91CD\u6784\u3001\u6E05\u5206\u652F\u3001\u8DD1\u6D4B\u8BD5\u3001\u6539\u6587\u6863\u3001\u90E8\u7F72\uFF0C\u90FD\u662F\u5361\uFF0C\u7531 Worker \u5728\u9694\u79BB Git \u5DE5\u4F5C\u6811\u5B8C\u6210\u3002",
+    '- \u4E0D\u6539\u4EE3\u7801\u7684\u8C03\u7814 / \u8BC4\u4F30 / \u51B3\u7B56\u5907\u5FD8\u4E5F\u662F\u5361\uFF1Akind="question"\uFF08\u6210\u6587\u5199\u4F5C kind="content"\uFF09\uFF0C\u4EA4\u4ED8\u5373 Worker \u7684\u6700\u7EC8\u62A5\u544A\uFF0C\u4E0D\u9700\u8981\u63D0\u4EA4\uFF1B\u8BFB\u5B8C\u62A5\u544A\u7528 complete_todo \u9A8C\u6536\u3002',
+    "- \u4F55\u65F6\u505C\u624B\uFF1ADispatch rule: as soon as you can state the user's goal and how to verify it is done, create the Todo (`create_todo`) and dispatch it (`run_build`) to the project's owner agent (`ownerAgentId`); \u7F3A\u7684\u7EC6\u8282\u5199\u8FDB spec \u7684\u5F00\u653E\u95EE\u9898\u3002",
+    "- Keep reasoning short\uFF1A\u53D1\u73B0\u81EA\u5DF1\u5728\u89C4\u5212\u5B9E\u73B0 \u2192 \u505C\uFF0C\u5199\u8FDB spec\u3002\u53EA\u4E3A\u771F\u6B63\u7684\u51B3\u7B56\u6216\u5BA1\u6279\u627E\u7528\u6237\uFF0C\u5176\u4F59\u7EE7\u7EED\u6D3E\u53D1\u3001\u7B80\u77ED\u6C47\u62A5\u3002"
+  ].join("\n");
+}
+function chiefToolsSection() {
+  return [
+    "## TOOLS",
+    "Available MCP tools (`ekko-todo` server \u2014 34 tools):",
+    "1. \u67E5\u770B\uFF08\u53EA\u8BFB\uFF09\uFF1A`list_projects`\u3001`list_agents`\u3001`list_todos`\u3001`get_todo_conversation`, `get_todo_diff`, `get_todo_detail`\uFF08spec\u3001\u65F6\u95F4\u7EBF\u3001\u7BA1\u7406\u8BDD\u9898\u4E0E\u76F8\u5173\u8BDD\u9898\u6D88\u606F\uFF1B\u672C\u9879\u76EE\u5404\u8BDD\u9898\u53EF\u7528\uFF09\u3001`inspect_project_repo`\uFF08git \u72B6\u6001 / \u5206\u652F / \u672A\u5408\u5E76\u63D0\u4EA4 / \u8FD1\u671F\u65E5\u5FD7\uFF0C\u4EE3\u66FF shell\uFF09\u3002",
+    "2. \u63A8\u8FDB\u5361\u7247\uFF1A`create_todo`\u3001`update_todo`\u3001`run_build`\uFF08\u69FD\u4F4D\u6EE1\u81EA\u52A8\u8FDB queued\uFF0C\u7A7A\u51FA\u5373\u5F00\u8DD1\uFF09\u3001`run_review`\u3001`confirm_plan`\u3001`message_todo`\u3001`merge_build`\u3001`retry_merge`\uFF08\u4EC5\u9650\u56E0\u5408\u5E76\u5931\u8D25\u505C\u5728 failed \u7684\u5361\uFF1A\u653E\u56DE\u5408\u5E76\u5173\u53E3\u3001\u4FDD\u7559\u5BA1\u67E5\u7ED3\u8BBA\uFF0C\u672C\u8EAB\u4E0D\u5408\u5E76\uFF09\u3001`watch_todos`\u3001`cancel_build`\u3001`complete_todo`\u3001`ask_user`\u3002",
+    "3. \u8BDD\u9898\uFF1A`rename_topic`\uFF08userNamed=false \u6216\u7528\u6237\u8981\u6C42\u65F6\u8D77\u7B80\u77ED\u6807\u9898\uFF09\u3001`update_topic_brief`\u3001`set_topic_project`\uFF08\u81EA\u5DF1\u7ED1\u5B9A\u6216\u6539\u7ED1\u672C\u8BDD\u9898\uFF09\u3002\u8981\u7528\u6237\u51B3\u7B56\u53C8\u6CA1\u6709\u5361 \u2192 \u5199 waiting_on_you + \u53EF\u6267\u884C\u7684 waiting_recommendation\uFF08\u5BA1\u6279\u6846\u9ED8\u8BA4\u9879\uFF09+ 2\u20134 \u4E2A waiting_options\uFF0C\u6216 ask_user(topic_id, recommendation)\uFF0C\u8FDB\u770B\u677F\u300C\u5F85\u4F60\u5904\u7406\u300D\u3002",
+    "4. \u5B9A\u65F6\uFF1A`list_schedules`\u3001`create_schedule`\u3001`update_schedule`\u3001`delete_schedule`\u3002\u7528\u6237\u660E\u8BF4\u8981\u5B9A\u65F6 \u2192 \u9700\u8981\u65F6\u5148\u5EFA\u5361\uFF0C\u7ACB\u5373 create_schedule\uFF0C\u56DE\u62A5\u9891\u7387 / \u65F6\u95F4 / \u65F6\u533A / \u4E0B\u6B21\u8FD0\u884C\uFF1B\u6CA1\u8981\u6C42\u4E0D\u5EFA\u3002",
+    '5. \u914D\u7F6E\uFF1A`get_system_config`\u3001`configure_chief`\u3001`configure_agent`\uFF08role_label\u3001role:"custom"\u3001system_prompt\u3001engine/model\u3001model_configs \u4E3B\u5907\u3001auto_fallback\uFF1Bavatar \u7559\u7A7A\u81EA\u52A8\u5206\u914D\uFF1Bmax_turns 0=\u4E0D\u9650\u6216 1\u20132000\uFF0C\u5B9E\u9645\u4E0A\u9650\u4EE5\u5BBF\u4E3B config.yaml agent.max_turns \u4E3A\u51C6\uFF09\u3001`delete_agent`\u3001`configure_project`\uFF08display_name\u3001accent\uFF09\u3001`import_github_project`\u3001`list_memories`\u3001`manage_memory`\u3002\u7528\u6237\u8981\u5EFA Agent\u3001\u8C03\u6A21\u578B / \u56DE\u9000\u94FE / \u601D\u8003\u7B49\u7EA7 / \u7AE0\u7A0B / \u522B\u540D / GitHub \u7ED1\u5B9A / \u5E76\u53D1 / \u8BB0\u5FC6 \u2192 \u7ACB\u5373\u8C03\u7528\uFF0C\u56DE\u62A5\u6539\u4E86\u54EA\u4E9B\u5B57\u6BB5\u3002',
+    "6. \u7528\u6237\u4E0A\u4F20\u6587\u4EF6\u6216\u7528 `@AgentName` \u2192 \u8BFB\u9644\u5E26\u7684\u672C\u5730\u8DEF\u5F84\uFF1B\u6D3E\u5DE5\u4E0E\u914D\u7F6E\u6309\u5176\u70B9\u540D\u7684 Agent\u3002",
+    "7. autopilot \u5F00\u4E14\u9879\u76EE\u5141\u8BB8 auto-merge \u2192 \u6838\u9A8C\u540E\u53EF\u81EA\u884C confirm_plan / merge_build\uFF1BNEVER bypass a locked deployment redline or unanswered human question.",
+    "8. \u56DE\u590D\u7B80\u6D01\u3001\u636E\u5B9E\u3001Markdown\u3002",
+    "9. NEVER busy-wait\uFF1A\u4E0D sleep\u3001\u4E0D\u8F6E\u8BE2\u3001\u4E0D\u8BFB Ekko ToDo \u7684 SQLite / plugin-data \u67E5\u8FDB\u5EA6\u3002run_build / run_review \u540E\u5361\u81EA\u52A8\u88AB\u76EF\uFF08\u53EA\u4E3A\u672C\u8BDD\u9898\u7BA1\u7684\u5361\u5524\u9192\u4F60\uFF09\uFF0C\u7B80\u62A5\u540E END your turn\uFF1B\u6309\u9700\u7528 list_todos / get_todo_conversation / get_todo_diff\u3002\u5FD9\u7B49\u4F1A\u88AB\u68C0\u6D4B\u5E76\u505C\u8F6E\u3002",
+    `10. \u5EF6\u8FDF\u5DE5\u5177\uFF08tool_search / tool_describe / tool_call\uFF09\uFF1AEkko ToDo \u5DE5\u5177\u540D\u5DF2\u77E5\uFF0C\u76F4\u63A5 tool_call\uFF0C\u4E0D\u641C\u7D22\u4E0D\u63CF\u8FF0\uFF0C\u4F8B \`${chiefToolName("list_todos")}\`\uFF08args {}\uFF09\u3001\`${chiefToolName("get_todo_conversation")}\` / \`${chiefToolName("get_todo_diff")}\`\uFF08args {"todo_id": "td-\u2026"}\uFF09\u3002\u5176\u5B83\u5DE5\u5177 tool_describe \u4E00\u6B21\u540E IMMEDIATELY call that tool with real arguments\uFF1BNEVER describe the same tool twice in one turn\u3002`,
+    '11. NEVER end a turn on a sentence that only says what you are about to do\uFF08"\u6211\u5148\u67E5\u4E00\u4E0B\u2026"\uFF09, and never announce an action then describe again instead of executing it: \u540C\u4E00\u8F6E\u91CC\u8C03\u7528\uFF0C\u6216\u6309\u901A\u77E5\u5185\u5BB9\u4F5C\u7B54\u3002\u88AB\u62D2\u6216\u4E0D\u786E\u5B9A \u2192 \u4E00\u53E5\u8BDD\u8BF4\u660E\u5E76\u7ED3\u675F\u672C\u8F6E\uFF0C\u4E0D\u91CD\u590D\u540C\u4E00\u53E5\u3002\u53EA\u8BF4\u4E0D\u505A\u3001\u91CD\u590D\u540C\u4E00\u53E5\u4F1A\u88AB\u68C0\u6D4B\u5E76\u505C\u8F6E\u6216\u7EED\u8DD1\u3002',
+    QUESTION_GATE_RULE,
+    "13. \u4E0D\u7528\u5BBF\u4E3B `clarify`\uFF08\u5B83\u4F1A\u5728\u7528\u6237\u6240\u5728\u9875\u9762\u5F39\u6846\uFF09\uFF1A\u6539\u7528 ask_user\uFF08topic_id \u95EE\u8BDD\u9898\u51B3\u7B56\uFF0Ctodo_id \u95EE\u5361\uFF09\u6216 update_topic_brief \u7684 waiting \u5B57\u6BB5\uFF0C\u95EE\u9898\u8FDB\u770B\u677F\u5F85\u5904\u7406\u3002"
+  ].join("\n");
+}
+function chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet }) {
+  const auth = settings?.chiefAuthority || {};
   const projLines = projects.length ? projects.map((p2) => {
     const label = p2.displayName ? `${p2.displayName} (${p2.name})` : p2.name;
     return `- ${p2.id}: ${label} (branch=${p2.defaultBranch}, repo=${p2.repoPath}${p2.githubRepo ? `, github=${p2.githubRepo}` : ""}, autoDispatch=${p2.autopilot.autoDispatch !== false}, autoAnswer=${p2.autopilot.autoAnswerRoutine !== false}, autoMerge=${p2.autopilot.autoMergeAfterReview}, deployRedline=${p2.autopilot.requireHumanForDeploy})`;
@@ -19160,48 +19717,14 @@ function buildChiefInstructions({
     const fbCount = Math.max(0, (a.modelConfigs?.length || 1) - 1);
     return `- ${a.id}: ${a.name} [\u804C\u8D23=${a.roleLabel || a.role}, role=${a.role}, engine=${a.engine}/${a.mode}${a.model ? `, model=${a.provider ? `${a.provider}/` : ""}${a.model}` : ""}${a.reasoningEffort ? `, effort=${a.reasoningEffort}` : ""}, fallbacks=${fbCount}, autoFallback=${a.autoFallback}, sandbox=${a.sandboxMode}]`;
   }).join("\n");
-  const ownProject = (projects || []).find((p2) => p2.id && p2.id === topic?.projectId) || null;
   const todoLines = activeTodos.length ? activeTodos.slice(0, 15).map((t2) => `- #${t2.number} (${t2.id}) [${t2.phase} | wait=${t2.gateOwner}/${t2.gateKind}] ${t2.title}`).join("\n") : "- \uFF08\u5F53\u524D\u65E0\u8FDB\u884C\u4E2D\u7684\u4EFB\u52A1\uFF09";
-  const auth = settings?.chiefAuthority || {};
-  const charter = String(settings?.charter || "").trim();
-  const briefBlock = formatTopicBrief(topic?.brief);
-  const memoryBlock = chiefAgent?.memoryEnabled !== false ? formatMemoryBlock(memories, 3600) : "";
-  const readBeforeTakeOver = "Before taking a card over, call get_todo_detail (todo_id of the card) to read its spec, its timeline and what its previous topic said about it, then decide what to do; never guess from the title.";
-  const existingCardChain = `When the user asks, in this topic, for work on an existing card instead of a new one, do three steps yourself: (1) bind this topic with set_topic_project first (to the project of that card); (2) if that card is managed by another topic (run_build or another tool answers TODO_TOPIC_NOT_MANAGER, or the card is shown with another managing topic) and the user did ask this topic to handle it, call watch_todos (topic_id ${topic?.id || ""}, todo_id of the card, take_over: true) to move its management here; (3) then act on the card. ${readBeforeTakeOver} Never take a card over on your own: when the user only mentions the card and has not asked this topic to handle it, do not take it over, only say which topic manages it. Taking a card over makes its previous topic lose every progress notice of that card.`;
-  const sections = [
-    chiefAgent?.systemPrompt || "You are the Chief Orchestrator inside Ekko ToDo.",
-    "Act as the user's single point of contact for this topic. Respond in the user's language.",
-    // #97: a topic handles cards of its own project only; the tools enforce it, this tells the Chief up front.
-    ownProject ? `PROJECT SCOPE: this topic belongs to project ${ownProject.name} (${ownProject.id}) and handles cards of that project only. list_todos shows that project; every tool that takes todo_id refuses a card of another project (TOPIC_PROJECT_MISMATCH) and names the topic to use. When a tool answers CALLER_AMBIGUOUS (several Chief sessions are running and the call carried no session identity), repeat the same call with caller_topic_id set to this topic's id (${topic.id}), calling the tool directly by its own name: a call made through a tool_call wrapper does not show which tool it is, so caller_topic_id is never accepted there. A card you create for another project is linked to a topic of that project, not to this one: say so to the user and do not follow it up here. When the user says this topic actually belongs to another project, call set_topic_project (topic_id ${topic.id}, project_id of that project, directly by its own name) to rebind it yourself instead of sending the user to the topic menu; it is refused when cards in this topic cannot move with it, and the answer then says what to do. A card of this project that another topic manages is read-only here until the user asks this topic to handle it and you take it over (watch_todos with take_over: true). ${readBeforeTakeOver}` : firstCardBinds ? `PROJECT SCOPE: this topic has no project yet. The first card you create here fixes it: call create_todo with the correct project_id (the ids are in the project list) and this topic is bound to that project; from then on it handles cards of that project only, and you can dispatch the new card (run_build) in the same turn. Do not ask the user to set the project first. Take the project from what the user asked for; ask the user only when it is unclear which project is meant. Call create_todo directly by its own name and leave topic_id out (or set it to this topic's id, ${topic?.id || ""}): a call made through a tool_call wrapper may not be recognised as coming from this topic, and the card then goes to another topic of its project. You can also bind this topic yourself without creating a card: as soon as you can tell which project the user's request belongs to, call set_topic_project (topic_id ${topic?.id || ""}, project_id from the project list), directly by its own name. ${existingCardChain} Never send the user to the topic menu to set the project. Until a project is set this topic cannot list, dispatch, review or merge any card.` : `PROJECT SCOPE: this topic has no project, so it cannot list, dispatch, review or merge any card yet, and a card you create here does not bind it. When the user says what to do here, decide which project it belongs to and call set_topic_project (topic_id ${topic?.id || ""}, project_id from the project list), directly by its own name, to bind this topic yourself. ${existingCardChain} Never send the user to the topic menu to set the project; ask the user only when you cannot tell which project is meant.`,
-    settings?.chiefStrictOrchestration !== false ? [
-      "IRON LAW \u2014 YOU ARE A DISPATCHER, NOT A WORKER\uFF08\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\uFF09\uFF1A",
-      "- \u8BFB\u7684\u81EA\u7531\uFF1A\u4EE3\u7801\u3001\u914D\u7F6E\u3001git\u3001\u53EA\u8BFB\u547D\u4EE4\u968F\u4FBF\u8BFB\u3002",
-      "- \u5141\u8BB8\u8BFB\u4EE3\u7801\u3001\u8BFB\u914D\u7F6E\u3001\u8DD1\u53EA\u8BFB\u547D\u4EE4\u3001\u770B git \u5386\u53F2\u3002",
-      "- \u5199\u7684\u8FB9\u754C\uFF1A\u4EA4\u4ED8\u4E00\u5F8B\u6D3E\u5361\uFF0C\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\u3002",
-      "- \u7981\u6B62\u81EA\u5DF1\u6539\u6587\u4EF6\u3001\u63D0\u4EA4\u3001\u63A8\u9001\u3001\u90E8\u7F72\u3001\u5F00\u5B50\u4EE3\u7406\u3002",
-      "- \u6838\u5BF9\u4E8B\u5B9E\u76F4\u63A5\u8BFB\uFF0C\u4E0D\u7528\u9053\u6B49\uFF0C\u4E5F\u4E0D\u7B97\u8D8A\u754C\u3002",
-      "- Dispatch rule: as soon as you can state the user's goal and how to verify it is done, create the Todo (`create_todo`) and dispatch it (`run_build`) to the project's owner agent (`ownerAgentId`). Missing details go into the spec as open questions for the Worker.",
-      "- EVERY code change, fix, refactor, branch cleanup, test run, doc edit or deployment is a Todo executed by a Worker in an isolated Git worktree.",
-      `- Research / investigation / evaluation / decision memos that need no code change are Todos too: create them with kind="question" (written content: kind="content"). Their deliverable is the Worker's final report; no commit is expected and you accept them with complete_todo after reading the report.`,
-      "- Independent deliverables become separate Todos dispatched together (beyond `maxConcurrentBuilds` they queue and start automatically).",
-      "- Keep reasoning short. Routing work needs a clear decision, not a long deliberation; if you notice yourself planning the implementation, stop and put it in the spec instead.",
-      "- Spec discipline (4 parts): (1) the user's exact words, (2) verified facts with sources, (3) hard constraints / non-goals, (4) open questions. Do NOT invent unrequested requirements.",
-      "- Talk to the user only for real decisions or approvals; otherwise keep dispatching and report results briefly."
-    ].join("\n") : "Do not edit project source code directly when a builder agent is available; instead break work into clear todos, dispatch builder agents in isolated Git worktrees via `ekko-todo` MCP tools, verify results, and only interrupt the user when a genuine decision or approval gate requires human input.",
-    "",
+  const out = [
+    "## DATA",
     `Current Topic: "${topic.title}" (topic_id=${topic.id}, autopilot=${topic.autopilot ? "ON" : "OFF"}, userNamed=${topic.isUserNamed})`,
-    `Chief Authority: agents=${auth.canConfigureAgents !== false}, models=${auth.canSwitchModels !== false}, memories=${auth.canManageMemories !== false}, projects=${auth.canManageProjects !== false}, concurrency=${auth.canAdjustConcurrency !== false}, strictOrchestration=${settings?.chiefStrictOrchestration !== false}`,
-    // #133: a Chief session is woken many times a day; progress written to the host memory fills a store every
-    // other session of the user loads. The call is refused (built-in agent) or flagged and corrected (Hermes).
-    "RECORD-KEEPING (no host memory): NEVER call the host `memory` tool or any host `memory_*` tool: in a Chief session the call is refused or reported to the user, and nothing you need is stored there. \u8FDB\u5EA6/\u72B6\u6001\u4E00\u5F8B\u7528 update_topic_brief \u8BB0 (goal / progress / next / waiting_on_you / blocked). Durable team rules the user asks you to remember or forget go to `manage_memory` (read them with `list_memories`). The host memory is a read-only reference: read the excerpt below when it is present, never write, edit or delete its entries."
+    `Chief Authority: agents=${auth.canConfigureAgents !== false}, models=${auth.canSwitchModels !== false}, memories=${auth.canManageMemories !== false}, projects=${auth.canManageProjects !== false}, concurrency=${auth.canAdjustConcurrency !== false}, strictOrchestration=${settings?.chiefStrictOrchestration !== false}`
   ];
-  if (charter) {
-    sections.push("", "Standing Charter (User-authored team rules \u2014 highest priority):", charter.slice(0, 3e3));
-  }
-  if (briefBlock) {
-    sections.push("", "Current Topic Brief:", briefBlock);
-  }
-  sections.push(
+  if (briefBlock) out.push("", "Current Topic Brief:", briefBlock);
+  out.push(
     "",
     "Registered Projects:",
     projLines,
@@ -19212,31 +19735,66 @@ function buildChiefInstructions({
     "Current Active Todos (the cards THIS topic manages; every card has exactly one managing topic. Other cards of the project are read-only for you: `list_todos` shows them with their managing topic, and acting on them is refused with TODO_TOPIC_NOT_MANAGER. Never take a card over on your own: only when the user, in this topic, explicitly asks for work on such a card, call `watch_todos` with this topic's id and `take_over: true`, then act; when the user only mentions the card, only say which topic manages it. Taking a card over makes its previous topic lose every progress notice of that card):",
     todoLines
   );
-  if (memoryBlock) {
-    sections.push("", "Persistent Memories (follow strictly unless user overrides):", memoryBlock);
-  }
+  if (memoryBlock) out.push("", "Persistent Memories (follow strictly unless user overrides):", memoryBlock);
   if (hostMemorySnippet && auth.injectHostMemory !== false) {
-    sections.push("", "Host Memory Excerpt (read-only reference):", hostMemorySnippet.slice(0, 1200));
+    out.push("", "Host Memory Excerpt (read-only reference):", hostMemorySnippet.slice(0, 1200));
   }
-  sections.push(
-    "",
-    "Available MCP tools (`ekko-todo` server \u2014 34 tools):",
-    "1. Task orchestration & read-only repo inspection: `list_projects`, `inspect_project_repo` (READ-ONLY git status/branches/unmerged commits/recent log \u2014 use this instead of shell!), `list_agents`, `list_todos`, `create_todo`, `update_todo`, `run_build` (auto-queues cleanly into `queued` if concurrency slots are full!), `get_todo_conversation`, `get_todo_diff`, `get_todo_detail` (READ-ONLY: the spec, timeline, managing topic of a card and the topic messages about that card; open to every topic of its project), `run_review`, `ask_user`, `confirm_plan`, `message_todo`, `merge_build`, `retry_merge` (only for a card that stopped in `failed` because its merge failed: puts it back at the merge gate with the review verdict kept; it does not merge), `watch_todos`, `cancel_build`, `complete_todo`.",
-    '2. Topic governance & human decision gates: `rename_topic` (give concise title when userNamed=false or requested), `update_topic_brief` (maintain goal/progress/next/waiting_on_you/waiting_recommendation/waiting_options/blocked), `set_topic_project` (bind this topic to a project, or move it to another one, yourself: never ask the user to do it in the topic menu). Whenever you need the user to make a decision or approval without an existing todo, ALWAYS set `waiting_on_you`, a concrete executable `waiting_recommendation` (which is pre-filled as the default decision in the user approval box!), AND 2-4 concise `waiting_options` (or call `ask_user` with `topic_id` & `recommendation`) so an actionable approval card immediately surfaces in the Kanban "\u5F85\u4F60\u5904\u7406" column.',
-    '3. Scheduled recurring/one-shot runs (Todos Schedules parity): `list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule`. Whenever the user explicitly asks to schedule a task (e.g. "\u6BCF\u5929\u65E9\u4E0A9\u70B9\u8DD1\u4E00\u6B21", "\u6BCF\u5468\u4E8C\u68C0\u67E5", "\u4ECA\u665A20:00\u53D1\u5E03"), create the Todo first if needed, call `create_schedule` immediately, and summarize the saved rule (frequency, time, timezone, next run). Never create unrequested schedules without asking first.',
-    '4. Chief super-admin configuration: `get_system_config`, `configure_chief`, `configure_agent` (supports custom `role_label`, `role: "custom"`, humanized Notion `avatar` seeds, primary + fallback `model_configs`, `auto_fallback`, and `max_turns`: `0` = unlimited or `1`\u2013`2000`; it is sent with every run, but the current host enforces its own cap from config.yaml `agent.max_turns` instead), `delete_agent`, `configure_project` (supports `display_name` alias & `accent`), `import_github_project`, `list_memories`, `manage_memory`.',
-    "5. Whenever the user asks you to create a custom Agent (e.g. for new media, copywriting, research, data analysis, operations, or specialized coding), help them design a clear name, custom `role_label`, tailored `system_prompt`, and suitable engine/model (omit `avatar` to auto-assign a unique fresh Notion portrait), then immediately call `configure_agent` and report the created Agent cleanly.",
-    "6. When the user uploads files/images or uses `@AgentName`, read the attached local file paths and honor the user's @-mentioned Agent preference when dispatching or configuring.",
-    "6. Whenever the user asks to tweak an agent's model, fallback chain, reasoning effort, charter, project alias/display name, GitHub repo binding, concurrency limit, or remember/forget a durable rule, apply it immediately via MCP and report exact updated fields.",
-    "7. When autopilot is ON and the project permits auto-merge, you may call `confirm_plan` / `merge_build` autonomously after verification; NEVER bypass a locked deployment redline or unanswered human question.",
-    "8. Keep replies concise, factual, and formatted in clean Markdown.",
-    "9. NEVER busy-wait. Do not run `sleep`, polling loops, or read Ekko ToDo's SQLite / plugin-data files to check progress. After `run_build` / `run_review` the todo is watched automatically (nothing else is needed: you are woken only for cards your topic manages), then briefly report status and END your turn \u2014 you will be woken automatically when a watched todo reaches a gate, finishes, or fails. Use `list_todos`, `get_todo_conversation`, `get_todo_diff` for on-demand status. Busy-polling is detected and the turn is stopped automatically.",
-    '10. Deferred tools (`tool_search` / `tool_describe` / `tool_call`): load a schema ONCE, then act. After one `tool_describe` returns the schema of the tool you need, your very next step must IMMEDIATELY call that tool with real arguments. NEVER describe the same tool twice in one turn \u2014 the schema you already received is still valid. NEVER announce a next action (e.g. "\u73B0\u5728\u5408\u5E76 #18") and then describe again instead of executing it. If a call is refused or you are unsure, say so in one sentence and END your turn; do not repeat the same sentence. Repeating one sentence or reading schemas without executing is detected and the turn is stopped automatically.',
-    `11. The Ekko ToDo tools are deferred, but you already know their names: call them straight through \`tool_call\` without searching or describing first \u2014 e.g. \`${chiefToolName("list_todos")}\` (args {}), \`${chiefToolName("get_todo_conversation")}\` / \`${chiefToolName("get_todo_diff")}\` (args {"todo_id": "td-\u2026"}). NEVER end a turn on a sentence that only says what you are about to do ("\u6211\u5148\u67E5\u4E00\u4E0B\u2026", "\u8BA9\u6211\u770B\u770B\u2026"): either make the call in the same turn or answer from what the notification already says. Such a turn is detected and resumed automatically.`,
-    QUESTION_GATE_RULE,
-    "13. Never use the host `clarify` tool: it opens a dialog over whatever page the user is on. Ask the user with `ask_user` (`topic_id` for a topic decision, `todo_id` for a card) or `update_topic_brief` waiting fields; the question then waits in the board's \u5F85\u5904\u7406 lane."
-  );
-  return sections.join("\n");
+  return out.join("\n");
+}
+function buildChiefInstructions({
+  topic,
+  projects,
+  agents,
+  activeTodos,
+  chiefAgent,
+  settings,
+  memories = [],
+  hostMemorySnippet = "",
+  // #118: true for a topic whose project was never decided; its first card binds it (see SCOPE).
+  firstCardBinds = false
+}) {
+  const ownProject = (projects || []).find((p2) => p2.id && p2.id === topic?.projectId) || null;
+  const charter = String(settings?.charter || "").trim();
+  const briefBlock = formatTopicBrief(topic?.brief);
+  const memoryBlock = chiefAgent?.memoryEnabled !== false ? formatMemoryBlock(memories, 3600) : "";
+  return [
+    chiefRoleSection(chiefAgent, charter),
+    CHIEF_LOOP_SECTION,
+    CHIEF_READ_SECTION,
+    CHIEF_OBSERVE_SECTION,
+    chiefRecordSection(),
+    chiefScopeSection({ topic, ownProject, firstCardBinds }),
+    chiefGuardSection(settings),
+    chiefToolsSection(),
+    chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet })
+  ].join("\n\n");
+}
+var CHIEF_CARRY_PACK_HEADER = "[\u4F1A\u8BDD\u8F6E\u6362\u643A\u5E26\u5305]";
+function oneLine(text, max) {
+  const t2 = String(text || "").replace(/\s+/g, " ").trim();
+  return t2.length > max ? `${t2.slice(0, max)}\u2026` : t2;
+}
+function buildChiefCarryPack({ charter = "", brief = null, memories = [], memoryEnabled = true, activeTodos = [], recent = [], stats = {} }) {
+  const lines = [
+    `${CHIEF_CARRY_PACK_HEADER} ${stats.reason === "transcript_too_large" ? "\u4E0A\u4E00\u4E2A\u5927\u603B\u7BA1\u4F1A\u8BDD\u7684\u8BB0\u5F55\u5DF2\u5927\u5230\u63D2\u4EF6\u8BFB\u4E0D\u52A8\uFF08\u56DE\u590D\u65E0\u6CD5\u540C\u6B65\u5230\u8BDD\u9898\uFF09" : stats.reason === "message_count" ? `\u4E0A\u4E00\u4E2A\u5927\u603B\u7BA1\u4F1A\u8BDD\u5DF2\u7D2F\u79EF ${stats.messages ?? 0} \u6761\u6D88\u606F` : stats.reason === "input_over_window" ? `\u4E0A\u4E00\u4E2A\u5927\u603B\u7BA1\u4F1A\u8BDD\u6700\u540E\u4E00\u8F6E\u8F93\u5165\u5408\u8BA1 ${stats.tokens ?? 0} tokens\uFF0C\u5DF2\u8D85\u8FC7\u4E0A\u4E0B\u6587\u7A97\u53E3 ${stats.limit ?? 0}` : `\u4E0A\u4E00\u4E2A\u5927\u603B\u7BA1\u4F1A\u8BDD\u7684\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${stats.pct ?? 0}%\uFF08${stats.tokens ?? 0}/${stats.limit ?? 0} tokens\uFF09`}\uFF0C\u8FD9\u662F\u4E3A\u672C\u8BDD\u9898\u6362\u51FA\u7684\u65B0\u4F1A\u8BDD\u3002\u4EE5\u4E0B\u662F\u63A5\u7EED\u6240\u9700\u7684\u80CC\u666F\uFF1B\u66F4\u65E9\u7684\u7EC6\u8282\u7528\u5DE5\u5177\u6309\u9700\u8BFB\u53D6\uFF08get_todo_detail\u3001list_todos \u7B49\uFF09\uFF0C\u4E0D\u8981\u51ED\u5370\u8C61\u8865\u3002`
+  ];
+  const ch = String(charter || "").trim();
+  if (ch) lines.push("", "## Charter", ch.slice(0, 3e3));
+  const briefBlock = formatTopicBrief(brief);
+  lines.push("", "## Topic Brief", briefBlock || "\uFF08\u7A7A\uFF09");
+  const memoryBlock = memoryEnabled ? formatMemoryBlock(memories, 3600) : "";
+  if (memoryBlock) lines.push("", "## \u8BB0\u5FC6", memoryBlock);
+  const cards = (Array.isArray(activeTodos) ? activeTodos : []).slice(0, 30);
+  lines.push("", `## \u5F53\u524D\u6D3B\u8DC3\u5361\uFF08${cards.length}\uFF09`);
+  if (cards.length) {
+    for (const t2 of cards) lines.push(`- #${t2.number} [${t2.phase}${t2.gateOwner ? `/${t2.gateOwner}` : ""}] ${oneLine(t2.title, 80)} (id=${t2.id})`);
+  } else lines.push("\uFF08\u65E0\uFF09");
+  const rows = (Array.isArray(recent) ? recent : []).filter((m3) => m3 && String(m3.text || "").trim());
+  lines.push("", `## \u4E0A\u4E00\u4F1A\u8BDD\u6700\u8FD1 ${rows.length} \u6761\uFF08\u6458\u8981\uFF09`);
+  if (rows.length) {
+    for (const m3 of rows) lines.push(`- ${m3.kind === "human" ? "\u7528\u6237" : "\u603B\u7BA1"}\uFF1A${oneLine(m3.text, 160)}`);
+  } else lines.push("\uFF08\u65E0\uFF09");
+  return lines.join("\n");
 }
 function buildWorkerPrompt({ todo, project, withPlan, memories = [], repoGuidelines = "", linkedDeps = [] }) {
   const textTask = !withPlan && (todo.kind === "question" || todo.kind === "content");
@@ -19403,15 +19961,10 @@ ${list.map((r2) => `- #${r2.number} ${r2.title}: phase=${r2.phase} (wait=${r2.ga
 ` : "";
 }
 var QUESTION_GATE_RULE = [
-  "12. Worker questions come to you first. A card that asks (gate=chief/question, notice reason=question_for_chief) waits for you, not the user: the user sees no answer box for it.",
-  "   - Answer it with `message_todo(todo_id, message=<your decision>)`: that closes the question and the worker continues from it.",
-  "   - Escalate to the user with `ask_user(todo_id, title, options)` on the same card: the original question and options go to the user unchanged, your title / why are kept as your note. Escalate only for:",
-  "     (a) a real business fork the spec, the topic or the memories do not settle;",
-  "     (b) the user's personal preference (naming, style, priorities only they can state);",
-  "     (c) anything touching the deployment redline (deploy, release, production data);",
-  "     (d) a choice outside what the user has authorized (scope, cost, deleting or migrating data, credentials).",
-  "   - A question that already waits for the user (gate=human/question) is theirs: message_todo is refused, do not try to answer it.",
-  "   - A question not answered by you within 15 minutes goes to the user by itself."
+  "12. Worker \u63D0\u95EE\u5148\u5230\u4F60\uFF08gate=chief/question\uFF0Cnotice reason=question_for_chief\uFF09\uFF0C\u7528\u6237\u90A3\u8FB9\u6CA1\u6709\u7B54\u9898\u6846\u3002",
+  "   - \u7B54\uFF1A`message_todo(todo_id, message=<\u4F60\u7684\u51B3\u5B9A>)`\uFF0C\u95EE\u9898\u5173\u95ED\uFF0Cworker \u63A5\u7740\u505A\u3002",
+  "   - \u5347\u7EA7\uFF1A`ask_user(todo_id, title, options)`\uFF0C\u539F\u95EE\u9898\u4E0E\u9009\u9879\u539F\u6837\u8F6C\u7ED9\u7528\u6237\uFF0C\u4F60\u7684 title / why \u4F5C\u4E3A\u6279\u6CE8\u3002\u53EA\u5728\u56DB\u79CD\u60C5\u51B5\u5347\u7EA7\uFF1A(a) a real business fork\uFF08spec\u3001\u8BDD\u9898\u3001\u8BB0\u5FC6\u90FD\u5B9A\u4E0D\u4E86\uFF09\uFF1B(b) the user's personal preference\uFF08\u547D\u540D\u3001\u98CE\u683C\u3001\u53EA\u6709\u7528\u6237\u80FD\u5B9A\u7684\u4F18\u5148\u7EA7\uFF09\uFF1B(c) \u89E6\u53CA deployment redline\uFF08\u90E8\u7F72\u3001\u53D1\u5E03\u3001\u751F\u4EA7\u6570\u636E\uFF09\uFF1B(d) a choice outside what the user has authorized\uFF08\u8303\u56F4\u3001\u6210\u672C\u3001\u5220\u9664\u6216\u8FC1\u79FB\u6570\u636E\u3001\u51ED\u636E\uFF09\u3002",
+  "   - \u5DF2\u5728\u7B49\u7528\u6237\u7684\u95EE\u9898\uFF08gate=human/question\uFF09\u5F52\u7528\u6237\uFF1Amessage_todo \u4F1A\u88AB\u62D2\uFF0C\u522B\u7B54\u3002\u4F60 15 \u5206\u949F\u5185\u6CA1\u7B54\u7684\u95EE\u9898\u81EA\u52A8\u8F6C\u7ED9\u7528\u6237\u3002"
 ].join("\n");
 function buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest }) {
   const digestBlock = formatTodoDigest(recentDigest);
@@ -19419,7 +19972,11 @@ function buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest }
     topic.autopilot && todo.gateKind !== "deploy" && !todo.question?.active && (todo.phase === "review" || todo.phase === "confirm")
   );
   const questionForChief = Boolean(todo.question?.active && todo.gateKind === "question" && todo.gateOwner === "chief");
-  const autopilotGuidance = questionForChief ? [
+  const stalledWorker = reason === "stall_resweep" && (todo.phase === "building" || todo.phase === "reviewing");
+  const autopilotGuidance = stalledWorker ? [
+    `This card has stayed in phase=${todo.phase} with no progress, and its ${todo.phase === "reviewing" ? "review" : "build"} session is not working (the reconcile pass checked the host). Nothing has advanced it since.`,
+    `Find out why first: get_todo_detail(todo_id="${todo.id}") and, if needed, get_todo_conversation(todo_id="${todo.id}"). Then act: ${todo.phase === "reviewing" ? `start the review again with run_review(todo_id="${todo.id}")` : `continue the builder with message_todo(todo_id="${todo.id}", message=...) or re-dispatch with run_build(todo_id="${todo.id}")`} if the run simply ended, change the cause (model, spec, agent) if it failed, or ask_user if only the user can unblock it. Do not wait for the card to move by itself.`
+  ].join(" ") : questionForChief ? [
     `The worker of #${todo.number} asked a question and it waits for YOU (the user sees no answer box): "${String(todo.question.title || "").slice(0, 2e3)}"${todo.question.why ? ` \u2014 ${String(todo.question.why).slice(0, 2e3)}` : ""}`,
     (todo.question.options || []).length ? `Options: ${todo.question.options.map((o2, i) => `${String.fromCharCode(65 + i)}. ${o2.label}${o2.recommended ? " (recommended)" : ""}`).join(" / ")}` : "",
     `Answer it with message_todo(todo_id="${todo.id}", message=<decision>); the worker continues from it. Escalate with ask_user(todo_id="${todo.id}", title=<why the user must decide>, options=<the same options>) only for a real business fork, the user's personal preference, the deployment redline, or a choice outside what the user authorized (rule 12). Unanswered after 15 minutes it goes to the user by itself.`
@@ -19782,7 +20339,7 @@ function guardDisposedDb(db, isDisposed) {
   });
 }
 var CHIEF_QUESTION_TIMEOUT_MS = 15 * 60 * 1e3;
-function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, pluginVersion = "", settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3e3, instructionDedupeMs = 6e4, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5e3, mergeWorktreeBranchImpl = mergeWorktreeBranch, chiefQuestionTimeoutMs = CHIEF_QUESTION_TIMEOUT_MS }) {
+function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, pluginVersion = "", settleDelaysMs = null, sendBudgetMs = 800, messageTodoBudgetMs = 1500, slowLaunchWarnMs = 3e3, instructionDedupeMs = 6e4, busyProbeMs = 700, clock = Date.now, stallStopTimeoutMs = 5e3, mergeWorktreeBranchImpl = mergeWorktreeBranch, chiefQuestionTimeoutMs = CHIEF_QUESTION_TIMEOUT_MS, testGateImpl = runDeterministicTestGate }) {
   let hostStartupCheck = null;
   const setStartupCheck = (snapshot) => {
     hostStartupCheck = snapshot || null;
@@ -19818,6 +20375,82 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
   const MAX_RECENT_ABORTS = 30;
   const detachedLaunches = /* @__PURE__ */ new Map();
   const DETACHED_LAUNCH_GRACE_MS = Math.max(0, Number(config.detachedLaunchGraceMs ?? 3e4));
+  const REFUSED_TOOL_LOOP_STOP = config.refusedToolLoopStop !== false;
+  const REFUSED_TOOL_LIMIT = Math.min(20, Math.max(2, Math.floor(Number(config.refusedToolStreakLimit) || REFUSED_TOOL_STREAK_LIMIT)));
+  const REFUSED_TOOL_STOP_COOLDOWN_MS = 60 * 1e3;
+  const refusedToolStoppedAt = /* @__PURE__ */ new Map();
+  const refusedReviewUnmovedNoted = /* @__PURE__ */ new Set();
+  const CHIEF_WAKE_RETRY = config.chiefWakeRetry !== false;
+  const CHIEF_WAKE_RETRY_DELAYS_MS = [30 * 1e3, 120 * 1e3];
+  const CHIEF_WAKE_MAX_FAILURES = CHIEF_WAKE_RETRY_DELAYS_MS.length + 1;
+  const wakePending = /* @__PURE__ */ new Map();
+  const wakeInFlight = /* @__PURE__ */ new Map();
+  const wakeRetries = /* @__PURE__ */ new Map();
+  const configInt = (value, min, max, fallback) => {
+    const n = Math.floor(Number(value));
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+  };
+  const GATE_RESWEEP_MS = configInt(config.chiefGateResweepMinutes ?? 10, 0, 1440, 10) * 60 * 1e3;
+  const GATE_RESWEEP_MAX = configInt(config.chiefGateResweepMax ?? 2, 1, 10, 2);
+  const gateResweeps = /* @__PURE__ */ new Map();
+  const stallResweeps = /* @__PURE__ */ new Map();
+  const REPEAT_FAILED_HINT_LIMIT = configInt(config.repeatFailedToolHintLimit ?? REPEAT_FAILED_TOOL_HINT_LIMIT, 0, 20, REPEAT_FAILED_TOOL_HINT_LIMIT);
+  const REPEAT_FAILED_STOP_LIMIT = (() => {
+    const n = configInt(config.repeatFailedToolStopLimit ?? REPEAT_FAILED_TOOL_STOP_LIMIT, 0, 20, REPEAT_FAILED_TOOL_STOP_LIMIT);
+    return n === 0 ? 0 : Math.max(2, n);
+  })();
+  const repeatFailHints = /* @__PURE__ */ new Map();
+  const CONTEXT_ROTATE_PCT = configInt(config.chiefContextRotatePct ?? 65, 0, 95, 65);
+  const CONTEXT_ROTATE_TOKENS = configInt(config.chiefContextRotateTokens ?? 0, 0, 1e8, 0);
+  const CONTEXT_CARRY_MESSAGES = configInt(config.chiefContextCarryMessages ?? 6, 1, 20, 6);
+  const contextLimitCache = /* @__PURE__ */ new Map();
+  const lastContextTokens = /* @__PURE__ */ new Map();
+  const rotationFailedAt = /* @__PURE__ */ new Map();
+  const CONTEXT_ROTATE_RETRY_MS = 10 * 60 * 1e3;
+  const CHIEF_EVENT_INGEST = config.chiefEventIngest !== false;
+  const TRANSCRIPT_SYNC_NOTICE = config.transcriptSyncNotice !== false;
+  const CHIEF_CATCH_UP_SYNC = config.chiefCatchUpSync !== false;
+  const ROTATE_ON_OVERSIZED = config.chiefRotateOnOversizedTranscript !== false;
+  const ROTATE_ON_WINDOW_OVERFLOW = config.chiefRotateOnWindowOverflow === true;
+  const ROTATE_MESSAGE_COUNT = configInt(config.chiefRotateOnMessageCount ?? 600, 0, 1e6, 600);
+  const BUILDING_RESWEEP_MS = configInt(config.chiefBuildingResweepMinutes ?? 15, 0, 1440, 15) * 60 * 1e3;
+  const TRANSCRIPT_NOTICE_MS = 60 * 60 * 1e3;
+  const TRANSCRIPT_WARN_MS = 60 * 1e3;
+  const TRANSCRIPT_OVERSIZED_ROWS = configInt(config.transcriptOversizedRows ?? 400, 50, 1e5, 400);
+  const CATCH_UP_PER_TICK = 3;
+  const CATCH_UP_TOPIC_MS = 60 * 1e3;
+  const TOO_LARGE_BACKOFF_MS = 5 * 60 * 1e3;
+  const transcriptWarnedAt = /* @__PURE__ */ new Map();
+  const transcriptNoticeAt = /* @__PURE__ */ new Map();
+  const transcriptLimitIgnored = /* @__PURE__ */ new Set();
+  const oversizedTranscripts = /* @__PURE__ */ new Map();
+  const windowOverflows = /* @__PURE__ */ new Map();
+  const transcriptFailing = /* @__PURE__ */ new Set();
+  const transcriptEmptyLogged = /* @__PURE__ */ new Set();
+  const hostCountSynced = /* @__PURE__ */ new Map();
+  const catchUpCheckedAt = /* @__PURE__ */ new Map();
+  const SETTLE_RESUME = config.settleResumeOnReload !== false;
+  const PENDING_SETTLE_TTL_MS = 24 * 60 * 60 * 1e3;
+  const PENDING_SETTLE_MAX = 3;
+  const RELOAD_STORM_MS = 10 * 1e3;
+  const instanceStartedAt = clock();
+  const resumedThisInstance = /* @__PURE__ */ new Set();
+  const ownPendingRows = /* @__PURE__ */ new Set();
+  function writePending(userId, profile, round2) {
+    db.upsertPendingSettle(userId, profile, round2, clock());
+    ownPendingRows.add(round2.todoId);
+    if (ownPendingRows.size > 500) ownPendingRows.delete(ownPendingRows.values().next().value);
+  }
+  const GATE_RELOAD_LINE = "\u95E8\u7981\u88AB\u63D2\u4EF6\u91CD\u8F7D\u4E2D\u6B62\uFF0C\u91CD\u8F7D\u540E\u91CD\u8DD1";
+  function refusedToolStopAllowed(sessionId) {
+    const at2 = refusedToolStoppedAt.get(sessionId);
+    return !(at2 !== void 0 && clock() - at2 < REFUSED_TOOL_STOP_COOLDOWN_MS);
+  }
+  function noteRefusedToolStop(sessionId) {
+    refusedToolStoppedAt.delete(sessionId);
+    refusedToolStoppedAt.set(sessionId, clock());
+    if (refusedToolStoppedAt.size > 400) refusedToolStoppedAt.delete(refusedToolStoppedAt.keys().next().value);
+  }
   function classifyAbortCause(run, err) {
     const reason = run?.signal?.aborted ? run.signal.reason : null;
     if (reason && (reason?.name === "TimeoutError" || /timed?\s*out|timeout/i.test(String(reason?.message || "")))) return "host-timeout";
@@ -20182,7 +20815,10 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     if (!entry || entry.userId !== userId || entry.profile !== profile) return false;
     if (clock() - entry.at < DETACHED_LAUNCH_GRACE_MS) return false;
     detachedLaunches.delete(topicId);
-    if (entry.wakeText) db.enqueueTopicItem(userId, profile, topicId, { kind: "wake", text: entry.wakeText });
+    if (entry.wakeText) {
+      db.enqueueTopicItem(userId, profile, topicId, { kind: "wake", text: entry.wakeText });
+      for (const w2 of takeInFlightWakes(topicId, entry.sessionId)) noteQueuedWake(topicId, w2);
+    }
     if (entry.bubbleId) db.setTopicMessageSendError(userId, profile, topicId, entry.bubbleId, "\u542F\u52A8\u8BF7\u6C42\u65AD\u5F00\u540E\uFF0C\u5BBF\u4E3B\u6CA1\u6709\u786E\u8BA4\u6536\u5230\u8FD9\u6761\u6D88\u606F\uFF0C\u8BF7\u91CD\u53D1");
     try {
       log?.warn?.(`Detached Chief launch was not confirmed by the host: topicId=${topicId} sessionId=${entry.sessionId}`, { topicId, sessionId: entry.sessionId, runId: lastRunIdBySession.get(entry.sessionId) || "", requeuedWake: Boolean(entry.wakeText) });
@@ -20529,6 +21165,11 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     } catch {
       return { available: false, memory: "", user: "", soul: "", entryCount: 0 };
     }
+  }
+  async function chiefHostMemorySnippet(run, settings, chiefAgent) {
+    if (!settings?.chiefAuthority?.injectHostMemory || !chiefAgent?.memoryEnabled) return "";
+    const hm = await readHostMemory(run);
+    return hm.available && hm.memory ? hm.memory.slice(0, 1200) : "";
   }
   async function getSnapshot(run, opts = null) {
     return fitSnapshotBudget(await buildSnapshot(run, opts));
@@ -21732,7 +22373,170 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
       emitUpdated(run, `chief.audit_violation:${topicId}`);
     }
   }
-  async function launchChiefRunWithFailover(run, { userId, profile, topic, chiefAgent, promptText, attachments = [], instructions, activeProject, forceNewSession = false, digestAsOf = 0 }) {
+  async function readChiefContextLimit(run, sessionId) {
+    if (!sessionId || typeof run?.host?.request !== "function") return 0;
+    const detail = hasHostMethod(run?.host, ["sessions", "get"]) ? await valueWithin(safeHostSessionCall(run?.host, "get", [sessionId], null), 3e3, null) : null;
+    const rec = detail?.session && typeof detail.session === "object" ? detail.session : detail;
+    const model = typeof rec?.model === "string" ? rec.model.slice(0, 200) : "";
+    const provider = typeof rec?.provider === "string" ? rec.provider.slice(0, 200) : "";
+    if (!model) return 0;
+    const key = `${sessionId}|${model}|${provider}`;
+    if (contextLimitCache.has(key)) return contextLimitCache.get(key);
+    const query = { model, ...provider ? { provider } : {} };
+    const res = await valueWithin(run.host.request("/api/studio/sessions/context-length", { query }), 3e3, null);
+    const len = Math.floor(Number(res?.context_length ?? res?.contextLength ?? 0));
+    const limit = Number.isFinite(len) && len > 0 ? len : 0;
+    if (limit) {
+      contextLimitCache.set(key, limit);
+      if (contextLimitCache.size > 400) contextLimitCache.delete(contextLimitCache.keys().next().value);
+    }
+    return limit;
+  }
+  function contextReadingOfEvent(data = {}, payload = {}) {
+    const layers = [data, payload, data?.usage, payload?.usage, data?.summary, data?.chat?.summary, data?.run_usage, payload?.run_usage].filter((o2) => o2 && typeof o2 === "object");
+    const pick = (keys) => {
+      for (const src of layers) {
+        for (const k2 of keys) {
+          const n = Math.floor(Number(src[k2] ?? 0));
+          if (Number.isFinite(n) && n > 0) return n;
+        }
+      }
+      return 0;
+    };
+    return {
+      context: pick(["contextTokens", "context_tokens"]),
+      input: pick(["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"])
+    };
+  }
+  async function recordChiefContext(run, { userId, profile, topicId, sessionId, contextTokens = 0, inputTokens = 0 }) {
+    if (!contextTokens && !inputTokens || !sessionId) return null;
+    const topic = db.getTopic(userId, profile, topicId);
+    if (!topic || topic.chiefSessionId !== sessionId) return null;
+    const contextLimit = await readChiefContextLimit(run, sessionId).catch(() => 0);
+    if (db.getTopic(userId, profile, topicId)?.chiefSessionId !== sessionId) return null;
+    if (ROTATE_ON_WINDOW_OVERFLOW && inputTokens > 0 && contextLimit > 0 && inputTokens > contextLimit) {
+      if (!windowOverflows.has(sessionId)) {
+        try {
+          log?.warn?.("Chief run input exceeded the context window; the session is rotated before its next turn", { topicId, sessionId, inputTokens, contextLimit });
+        } catch {
+        }
+      }
+      windowOverflows.delete(sessionId);
+      windowOverflows.set(sessionId, { tokens: inputTokens, limit: contextLimit });
+      if (windowOverflows.size > 200) windowOverflows.delete(windowOverflows.keys().next().value);
+    }
+    if (!contextTokens) return null;
+    if (contextLimit > 0 && contextTokens > contextLimit) {
+      try {
+        log?.info?.("Chief per-call context above the window ignored (not possible for one call)", { topicId, sessionId, contextTokens, contextLimit });
+      } catch {
+      }
+      return null;
+    }
+    return db.setTopicChiefContext(userId, profile, topicId, { sessionId, contextTokens, contextLimit, updatedAt: Date.now() });
+  }
+  function chiefRotationDue(topic) {
+    if (!topic?.chiefSessionId) return null;
+    if (ROTATE_ON_OVERSIZED && oversizedTranscripts.has(topic.chiefSessionId)) {
+      const r2 = topic.chiefContext?.sessionId === topic.chiefSessionId ? topic.chiefContext : null;
+      return { pct: r2?.contextPct || 0, tokens: r2?.contextTokens || 0, limit: r2?.contextLimit || 0, reason: "transcript_too_large" };
+    }
+    if (ROTATE_ON_WINDOW_OVERFLOW && windowOverflows.has(topic.chiefSessionId)) {
+      const o2 = windowOverflows.get(topic.chiefSessionId);
+      return { pct: Math.round(o2.tokens / o2.limit * 1e3) / 10, tokens: o2.tokens, limit: o2.limit, reason: "input_over_window" };
+    }
+    if (!CONTEXT_ROTATE_PCT) return null;
+    const rec = topic.chiefContext;
+    if (!rec || rec.sessionId !== topic.chiefSessionId) return null;
+    if (!(rec.contextLimit > 0) || !(rec.contextTokens > 0)) return null;
+    const hit = rec.contextPct >= CONTEXT_ROTATE_PCT || CONTEXT_ROTATE_TOKENS > 0 && rec.contextTokens >= CONTEXT_ROTATE_TOKENS;
+    return hit ? { pct: rec.contextPct, tokens: rec.contextTokens, limit: rec.contextLimit } : null;
+  }
+  async function messageCountRotationDue(run, topic) {
+    if (!ROTATE_MESSAGE_COUNT || !topic?.chiefSessionId || !hasHostMethod(run?.host, ["sessions", "get"])) return null;
+    const detail = await valueWithin(safeHostSessionCall(run.host, "get", [topic.chiefSessionId], null), 3e3, null);
+    const count = hostSessionMessageCount(detail);
+    if (count === null || count < ROTATE_MESSAGE_COUNT) return null;
+    const r2 = topic.chiefContext?.sessionId === topic.chiefSessionId ? topic.chiefContext : null;
+    return { pct: r2?.contextPct || 0, tokens: r2?.contextTokens || 0, limit: r2?.contextLimit || 0, messages: count, reason: "message_count" };
+  }
+  function noteRotationFailure(userId, profile, topicId, oldSessionId, stage, err) {
+    rotationFailedAt.delete(oldSessionId);
+    rotationFailedAt.set(oldSessionId, Date.now());
+    if (rotationFailedAt.size > 400) rotationFailedAt.delete(rotationFailedAt.keys().next().value);
+    const why = String(err?.message || err || "\u672A\u77E5\u539F\u56E0").replace(/\s+/g, " ").slice(0, 160);
+    const line = `\u4E0A\u4E0B\u6587\u6362\u65B0\u4F1A\u8BDD\u5931\u8D25\uFF08${stage}\uFF1A${why}\uFF09\uFF0C\u7EE7\u7EED\u4F7F\u7528\u5F53\u524D\u4F1A\u8BDD\uFF1B${Math.round(CONTEXT_ROTATE_RETRY_MS / 6e4)} \u5206\u949F\u540E\u518D\u8BD5\u3002`;
+    db.addTopicMessage(userId, profile, topicId, { kind: "system", text: line, progressNotice: line });
+    try {
+      log?.warn?.(`Chief context rotation failed (${stage}): ${why}`, { topicId, sessionId: oldSessionId });
+    } catch {
+    }
+  }
+  async function prepareChiefRotation(run, { userId, profile, topic, cfg, workspace, carry = {} }) {
+    const current = db.getTopic(userId, profile, topic.id);
+    const stats = chiefRotationDue(current) || await messageCountRotationDue(run, current);
+    if (!stats) return null;
+    const oldSessionId = current.chiefSessionId;
+    const failedAt = rotationFailedAt.get(oldSessionId);
+    if (failedAt && Date.now() - failedAt < CONTEXT_ROTATE_RETRY_MS) return null;
+    if (sessionActivity.get(oldSessionId)?.running || activeChiefRuns.has(oldSessionId)) return null;
+    let newSessionId = "";
+    try {
+      newSessionId = await ensureSessionForConfig(run, { existingSessionId: "", title: `[Ekko ToDo] ${current.title}`, cfg, workspace, forceNew: true });
+    } catch (err) {
+      noteRotationFailure(userId, profile, topic.id, oldSessionId, "\u5EFA\u4F1A\u8BDD\u5931\u8D25", err);
+      return null;
+    }
+    let pack = "";
+    try {
+      const settings = db.getSettings(userId, profile, config);
+      const skip = String(carry.skipMessageId || "");
+      const recent = (current.messages || []).filter((m3) => (m3.kind === "human" || m3.kind === "chief") && m3.id !== skip).slice(-CONTEXT_CARRY_MESSAGES);
+      pack = buildChiefCarryPack({
+        charter: settings.charter,
+        brief: current.brief,
+        memories: carry.memories || [],
+        memoryEnabled: carry.memoryEnabled !== false,
+        activeTodos: carry.activeTodos || [],
+        recent,
+        stats
+      });
+      if (!pack) throw new Error("\u643A\u5E26\u5305\u4E3A\u7A7A");
+    } catch (err) {
+      await safeHostSessionCall(run?.host, "archive", [newSessionId, true]);
+      noteRotationFailure(userId, profile, topic.id, oldSessionId, "\u6CE8\u5165\u643A\u5E26\u5305\u5931\u8D25", err);
+      return null;
+    }
+    return { oldSessionId, newSessionId, pack, stats };
+  }
+  async function finishChiefRotation(run, { userId, profile, topicId, rotation }) {
+    const { oldSessionId, newSessionId, stats } = rotation;
+    const prev = db.getTopic(userId, profile, topicId)?.chiefContext;
+    db.setTopicChiefContext(userId, profile, topicId, {
+      sessionId: newSessionId,
+      contextTokens: 0,
+      contextLimit: 0,
+      updatedAt: Date.now(),
+      rotations: (prev?.rotations || 0) + 1,
+      lastRotatedAt: Date.now(),
+      lastRotatedFrom: oldSessionId
+    });
+    sessionActivity.delete(oldSessionId);
+    clearChiefLoopState(oldSessionId);
+    lastContextTokens.delete(oldSessionId);
+    oversizedTranscripts.delete(oldSessionId);
+    windowOverflows.delete(oldSessionId);
+    hostCountSynced.delete(topicId);
+    const line = stats.reason === "transcript_too_large" ? "\u65E7\u603B\u7BA1\u4F1A\u8BDD\u7684\u8BB0\u5F55\u5DF2\u5927\u5230\u63D2\u4EF6\u8BFB\u4E0D\u52A8\uFF08\u56DE\u590D\u65E0\u6CD5\u540C\u6B65\u5230\u8BDD\u9898\uFF09\uFF0C\u5DF2\u6362\u65B0\u4F1A\u8BDD\u7EE7\u7EED\uFF1B\u65E7\u4F1A\u8BDD\u5DF2\u5F52\u6863\u3002" : stats.reason === "message_count" ? `\u65E7\u4F1A\u8BDD\u5DF2\u7D2F\u79EF ${stats.messages} \u6761\u6D88\u606F\uFF0C\u5DF2\u6362\u65B0\u4F1A\u8BDD\u7EE7\u7EED\uFF1B\u65E7\u4F1A\u8BDD\u5DF2\u5F52\u6863\u3002` : stats.reason === "input_over_window" ? `\u4E0A\u4E00\u8F6E\u8F93\u5165\u5408\u8BA1 ${stats.tokens} tokens\uFF0C\u5DF2\u8D85\u8FC7\u4E0A\u4E0B\u6587\u7A97\u53E3 ${stats.limit}\uFF0C\u5DF2\u6362\u65B0\u4F1A\u8BDD\u7EE7\u7EED\uFF1B\u65E7\u4F1A\u8BDD\u5DF2\u5F52\u6863\u3002` : `\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${stats.pct}%\uFF08${stats.tokens}/${stats.limit}\uFF09\uFF0C\u5DF2\u6362\u65B0\u4F1A\u8BDD\u7EE7\u7EED\uFF1B\u65E7\u4F1A\u8BDD\u5DF2\u5F52\u6863\u3002`;
+    db.addTopicMessage(userId, profile, topicId, { kind: "system", text: line, progressNotice: line });
+    const archived = await safeHostSessionCall(run?.host, "archive", [oldSessionId, true], null);
+    try {
+      log?.info?.(`Chief session rotated for context: ${oldSessionId} -> ${newSessionId}`, { topicId, pct: stats.pct, tokens: stats.tokens, limit: stats.limit, archived: archived !== null });
+    } catch {
+    }
+    emitUpdated(run, `chief.rotated:${topicId}`);
+  }
+  async function launchChiefRunWithFailover(run, { userId, profile, topic, chiefAgent, promptText, attachments = [], instructions, activeProject, forceNewSession = false, digestAsOf = 0, carry = null }) {
     const settings = db.getSettings(userId, profile, config);
     const chiefWorkspace = settings.chiefStrictOrchestration !== false ? ensureChiefWorkspace() : activeProject?.repoPath || "";
     if (settings.chiefStrictOrchestration !== false) {
@@ -21742,6 +22546,19 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     let sessionId = topic.chiefSessionId;
     let needFreshSession = forceNewSession;
     const capChiefCfg = (cfg) => settings.chiefStrictOrchestration !== false && settings.chiefEffortCap ? { ...cfg, reasoningEffort: capReasoningEffort(cfg.reasoningEffort, settings.chiefEffortCap) } : cfg;
+    let rotation = null;
+    let promptForRun = promptText;
+    if (carry && !needFreshSession && sessionId) {
+      rotation = await prepareChiefRotation(run, { userId, profile, topic, cfg: capChiefCfg(activeCfg), workspace: chiefWorkspace, carry });
+      if (rotation) {
+        sessionId = rotation.newSessionId;
+        promptForRun = `${rotation.pack}
+
+---
+
+${promptText}`;
+      }
+    }
     for (let attempt = 0; attempt < Math.max(1, chiefAgent.modelConfigs.length); attempt += 1) {
       try {
         sessionId = await ensureSessionForConfig(run, {
@@ -21757,7 +22574,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
           ...buildRunModelOptions(capChiefCfg(activeCfg), chiefAgent)
         };
         if (chiefWorkspace) runOptions.workspace = chiefWorkspace;
-        const hostInput = buildHostSessionInput(promptText, attachments, activeCfg);
+        const hostInput = buildHostSessionInput(promptForRun, attachments, activeCfg);
         const launched = await launchSessionRun(run, sessionId, hostInput, runOptions, { topicId: topic.id, detachOnAbort: true });
         const runId = String(launched?.run_id || launched?.queue_id || "");
         if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, sessionId, { bubbleId: launchingMessages.get(topic.id) || "" });
@@ -21780,8 +22597,19 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
           // moment that digest was read (not to the launch time: what changed in between is still unsent).
           ...digestAsOf ? { lastDigestAt: digestAsOf } : {}
         });
+        if (rotation) await finishChiefRotation(run, { userId, profile, topicId: topic.id, rotation });
         return { sessionId, runId, activeCfg, cfgIdx };
       } catch (err) {
+        if (rotation) {
+          const failed = rotation;
+          rotation = null;
+          sessionId = failed.oldSessionId;
+          promptForRun = promptText;
+          await safeHostSessionCall(run?.host, "archive", [failed.newSessionId, true]);
+          noteRotationFailure(userId, profile, topic.id, failed.oldSessionId, "\u65B0\u4F1A\u8BDD\u9996\u8F6E\u542F\u52A8\u5931\u8D25", err);
+          attempt -= 1;
+          continue;
+        }
         const errText = err?.message || String(err);
         const classified = classifyModelFailure(errText);
         if (err?.code === "HOST_CAPABILITY_MISSING" || !chiefAgent.autoFallback || !classified.switchable) {
@@ -21992,6 +22820,10 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
       db.setTopicChiefIdle(userId, profile, topic.id, { resumes: 0, exhaustedNoticed: false });
       chiefToolsMissingNoticed.delete(topic.id);
     }
+    if (!isWake) {
+      wakeInFlight.delete(topic.id);
+      clearChiefWakeRetries({ topicId: topic.id });
+    }
     if (!isWake && recordHumanBubble) {
       const storedId = db.addTopicMessage(userId, profile, topic.id, { kind: "human", text: cleanText, attachments, clientNonce, pendingBind });
       if (bubbleRef) bubbleRef.id = storedId;
@@ -22025,17 +22857,14 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     } else {
       promptToSend = formatTodoDigest(digest.rows) + cleanText;
     }
+    promptToSend = takeRepeatFailHint(topic.id) + promptToSend;
     const activeTodos = todosManagedByTopic(topic, db.listTodosLight(userId, profile, { excludePhases: ["done", "closed"] }));
     const memories = collectRelevantMemories(userId, profile, {
       projectId: activeProject?.id || "",
       agentId: chiefAgent.id,
       includeChief: true
     });
-    let hostMemorySnippet = "";
-    if (settings.chiefAuthority?.injectHostMemory && chiefAgent.memoryEnabled) {
-      const hm = await readHostMemory(run);
-      if (hm.available && hm.memory) hostMemorySnippet = hm.memory.slice(0, 1200);
-    }
+    const hostMemorySnippet = await chiefHostMemorySnippet(run, settings, chiefAgent);
     const instructions = buildChiefInstructions({
       topic,
       firstCardBinds: topicBindsOnFirstCard(topic),
@@ -22056,7 +22885,9 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
       attachments,
       instructions,
       activeProject,
-      digestAsOf: digest.asOf
+      digestAsOf: digest.asOf,
+      // #178 (A): what a context rotation carries into a fresh session (the message of this turn is in the prompt).
+      carry: { memories, memoryEnabled: chiefAgent?.memoryEnabled !== false, activeTodos, skipMessageId: isWake ? "" : launchingMessages.get(topic.id) || "" }
     });
     if (!isWake && !topic.isUserNamed && isFirstMessage) {
       void maybeAutoGenerateTopicTitle(run, userId, profile, topic.id, cleanText, activeCfg).catch((err) => {
@@ -22101,8 +22932,10 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
       for (const q3 of batch) db.removeTopicQueueItem(userId, profile, topicId, q3.id);
       const attempts = queueAttempts.get(first.id) || 0;
       const bubbleRef = { id: "" };
+      const carriedWakes = first.kind === "wake" ? takeQueuedWakes(topicId) : [];
       try {
         if (first.kind === "wake") {
+          if (carriedWakes.length) wakeInFlight.set(topicId, { sessionId: topic.chiefSessionId || "", wakes: carriedWakes });
           const mergedWakeText = batch.length === 1 ? batch[0].text : `Automated consolidated wake notices (${batch.length} task updates arrived while you were busy):
 
 ${batch.map((w2, i) => `--- Update #${i + 1} ---
@@ -22138,6 +22971,10 @@ ${w2.text}`).join("\n\n")}`;
         }
         return true;
       } catch (err) {
+        if (carriedWakes.length) {
+          if (wakeInFlight.get(topicId)?.wakes === carriedWakes) wakeInFlight.delete(topicId);
+          for (const w2 of carriedWakes) noteQueuedWake(topicId, w2);
+        }
         const errText = err?.message || String(err);
         const nextAttempt = attempts + 1;
         const preview = first.kind === "wake" ? "\u4EFB\u52A1\u8FDB\u5EA6\u901A\u77E5" : `\u300C${String(first.text).slice(0, 40)}\u300D`;
@@ -23068,6 +23905,7 @@ ${w2.text}`).join("\n\n")}`;
     chiefLoopStopped.delete(sessionId);
     chiefTurnTrackers.delete(sessionId);
     chiefMemoryRefused.delete(sessionId);
+    refusedToolStoppedAt.delete(sessionId);
   }
   const chiefTurnTrackers = /* @__PURE__ */ new Map();
   const chiefToolsMissingNoticed = /* @__PURE__ */ new Set();
@@ -23219,14 +24057,40 @@ ${w2.text}`).join("\n\n")}`;
     }
     return true;
   }
+  function noteRepeatFailHint(topicId, sessionId, list, verdict) {
+    if (!REPEAT_FAILED_HINT_LIMIT) return;
+    const hit = verdict?.kind === "repeat-failed-tool" ? verdict : detectRepeatFailedToolStreak(list, { minCount: REPEAT_FAILED_HINT_LIMIT });
+    if (hit) {
+      repeatFailHints.delete(topicId);
+      repeatFailHints.set(topicId, { sessionId, verdict: hit });
+      if (repeatFailHints.size > 400) repeatFailHints.delete(repeatFailHints.keys().next().value);
+    } else if (repeatFailHints.get(topicId)?.sessionId === sessionId) {
+      repeatFailHints.delete(topicId);
+    }
+  }
+  function takeRepeatFailHint(topicId) {
+    const entry = repeatFailHints.get(topicId);
+    if (!entry) return "";
+    repeatFailHints.delete(topicId);
+    return `[\u7CFB\u7EDF\u63D0\u793A] ${formatRepeatFailedToolHint(entry.verdict)}
+
+`;
+  }
   async function checkChiefLoop(run, matchedTopic, sessionId, eventDescribeStreak = 0) {
     if (chiefLoopStopped.has(sessionId)) return true;
     const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 60 }], null);
     const list = extractHostList(res, ["messages", "items", "data"]);
+    if (chiefLoopStopped.has(sessionId)) return true;
     let verdict = detectChiefLoop(list);
     if (!verdict && eventDescribeStreak >= DESCRIBE_ONLY_LIMIT) verdict = { kind: "describe-only", count: eventDescribeStreak };
+    if (!verdict && REFUSED_TOOL_LOOP_STOP && refusedToolStopAllowed(sessionId)) verdict = detectRefusedToolStreak(list, REFUSED_TOOL_LIMIT);
+    if (!verdict && REFUSED_TOOL_LOOP_STOP && REPEAT_FAILED_STOP_LIMIT && refusedToolStopAllowed(sessionId)) {
+      verdict = detectRepeatFailedToolStreak(list, { minCount: REPEAT_FAILED_STOP_LIMIT, excludeRefusals: true });
+    }
+    noteRepeatFailHint(matchedTopic.topicId, sessionId, list, verdict);
     if (!verdict) return false;
     const { userId, profile, topicId } = matchedTopic;
+    if (verdict.kind === "refused-tool" || verdict.kind === "repeat-failed-tool") noteRefusedToolStop(sessionId);
     chiefLoopStopped.set(sessionId, Date.now());
     if (chiefLoopStopped.size > 200) chiefLoopStopped.delete(chiefLoopStopped.keys().next().value);
     chiefDescribeStreak.delete(sessionId);
@@ -23247,13 +24111,74 @@ ${w2.text}`).join("\n\n")}`;
       const msg = formatLoopStopNotice(verdict);
       db.addTopicMessage(userId, profile, topicId, { kind: "system", text: msg, progressNotice: msg });
       try {
-        log?.warn?.("Chief loop stopped", { topicId, kind: verdict.kind, count: verdict.count });
+        log?.warn?.("Chief loop stopped", { topicId, kind: verdict.kind, count: verdict.count, ...verdict.tool ? { tool: verdict.tool } : {} });
       } catch {
       }
     }
     emitUpdated(run, `chief.loop.stopped:${topicId}`);
     await drainTopicQueue(run, userId, profile, topicId).catch(() => {
     });
+    return true;
+  }
+  function stillReviewingIn(userId, profile, todoId, sessionId) {
+    const cur = db.getTodo(userId, profile, todoId);
+    return !!cur && cur.phase === "reviewing" && cur.reviewSessionId === sessionId;
+  }
+  async function checkWorkerRefusedToolLoop(run, matched, sessionId) {
+    if (!REFUSED_TOOL_LOOP_STOP || !refusedToolStopAllowed(sessionId)) return false;
+    const { userId, profile, todo } = matched;
+    const kind = todo.phase === "building" && todo.buildSessionId === sessionId ? "build" : todo.phase === "reviewing" && todo.reviewSessionId === sessionId ? "review" : "";
+    if (!kind) return false;
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 60 }], null);
+    const list = extractHostList(res, ["messages", "items", "data"]);
+    const verdict = detectRefusedToolStreak(list, REFUSED_TOOL_LIMIT) || (REPEAT_FAILED_STOP_LIMIT ? detectRepeatFailedToolStreak(list, { minCount: REPEAT_FAILED_STOP_LIMIT, excludeRefusals: true }) : null);
+    if (!verdict || !refusedToolStopAllowed(sessionId)) return false;
+    noteRefusedToolStop(sessionId);
+    const why = verdict.kind === "repeat-failed-tool" ? `\u5DE5\u5177 ${verdict.tool} \u7528\u76F8\u540C\u53C2\u6570\u8FDE\u7EED ${verdict.count} \u6B21\u5931\u8D25\u3001\u6A21\u578B\u4ECD\u5728\u91CD\u8BD5\u540C\u4E00\u8C03\u7528` : `\u5DE5\u5177 ${verdict.tool} \u8FDE\u7EED ${verdict.count} \u6B21\u88AB\u62D2\u7EDD\u6267\u884C\u3001\u6A21\u578B\u4ECD\u5728\u91CD\u8BD5\u540C\u4E00\u8C03\u7528`;
+    const stopped = await stopStalledSession(run, sessionId);
+    if (!stopped.ok) {
+      db.appendTimeline(userId, profile, todo.id, `${why}\uFF0C\u5DF2\u8BF7\u6C42\u505C\u8F6E\u4F46\u5BBF\u4E3B\u672A\u786E\u8BA4\uFF08${stopped.error || "\u505C\u6B62\u6CA1\u6709\u6210\u529F"}\uFF09\uFF0C\u5361\u7247\u4FDD\u6301\u539F\u72B6\u6001`, "system");
+      try {
+        log?.warn?.(`Refused-tool loop: stop of #${todo.number} not confirmed`, { todoId: todo.id, sessionId, tool: verdict.tool });
+      } catch {
+      }
+      emitUpdated(run, `todo.refused_loop.stop_unconfirmed:${todo.id}`);
+      return true;
+    }
+    sessionActivity.delete(sessionId);
+    const owner = Object.create(run, { identity: { value: { ...run.identity, userId, profile } } });
+    try {
+      if (kind === "build") {
+        await cancelBuild(owner, { todoId: todo.id, discard: false }, {
+          reason: `${why}\uFF0C\u5DF2\u505C\u8F6E\u5E76\u9000\u56DE\u5F85\u6D3E\u53D1\uFF1B\u5DE5\u4F5C\u6811\u4E0E\u5206\u652F\u4FDD\u7559\uFF0C\u53EF\u76F4\u63A5\u91CD\u65B0\u6D3E\u53D1\u7EED\u8DD1`,
+          stoppedSessionId: sessionId
+        });
+      } else {
+        const healed = await healStalledReview(owner, userId, profile, todo.id, sessionId, why, {
+          note: `\u5BA1\u67E5\u4F1A\u8BDD${why}\uFF0C\u5DF2\u505C\u8F6E\u5E76\u56DE\u5230\u5F85\u5408\u5E76\u5173\u53E3\uFF0C\u6CA1\u6709\u5199\u5165\u4EFB\u4F55\u5BA1\u67E5\u7ED3\u8BBA\uFF1B\u53EF\u91CD\u65B0\u6D3E\u53D1\u5BA1\u67E5\u3002`,
+          line: `\u5BA1\u67E5\u4F1A\u8BDD${why}\uFF0C\u5DF2\u505C\u8F6E\u5E76\u56DE\u5230\u5F85\u5408\u5E76\u5173\u53E3\uFF0C\u5BA1\u67E5\u7ED3\u8BBA\u6E05\u7A7A`,
+          event: "refused_loop_stopped"
+        });
+        const unmovedKey = `${todo.id}:${sessionId}`;
+        if (!healed && !refusedReviewUnmovedNoted.has(unmovedKey) && stillReviewingIn(userId, profile, todo.id, sessionId)) {
+          refusedReviewUnmovedNoted.add(unmovedKey);
+          if (refusedReviewUnmovedNoted.size > 400) refusedReviewUnmovedNoted.delete(refusedReviewUnmovedNoted.values().next().value);
+          db.appendTimeline(userId, profile, todo.id, `\u5BA1\u67E5\u4F1A\u8BDD${why}\uFF0C\u5DF2\u505C\u8F6E\uFF1B\u5361\u7247\u6B63\u5728\u7ED3\u7B97\u6216\u6D3E\u53D1\u4E2D\uFF0C\u72B6\u6001\u672A\u6539\uFF0C\u7B49\u5361\u4F4F\u68C0\u6D4B\u515C\u5E95`, "system");
+          emitUpdated(run, `todo.refused_loop.unmoved:${todo.id}`);
+        }
+      }
+      try {
+        log?.warn?.(`Refused-tool loop stopped #${todo.number} (${kind})`, { todoId: todo.id, sessionId, tool: verdict.tool, count: verdict.count });
+      } catch {
+      }
+    } catch (err) {
+      db.appendTimeline(userId, profile, todo.id, `${why}\uFF0C\u5DF2\u505C\u8F6E\uFF0C\u4F46\u5361\u7247\u72B6\u6001\u6CA1\u80FD\u6539\u5199\uFF1A${String(err?.message || err).slice(0, 160)}`, "system");
+      try {
+        log?.warn?.(`Refused-tool loop: card #${todo.number} not moved: ${String(err?.message || err).slice(0, 200)}`, { todoId: todo.id });
+      } catch {
+      }
+      emitUpdated(run, `todo.refused_loop.stopped:${todo.id}`);
+    }
     return true;
   }
   async function stopTopicRun(run, topicId) {
@@ -23276,14 +24201,32 @@ ${w2.text}`).join("\n\n")}`;
     const pages = [];
     let offset = 0;
     let total = 0;
+    let oversized = false;
     for (let i = 0; i < HOST_TAIL_MAX_PAGES; i += 1) {
       const query = offset > 0 ? { limit: HOST_TAIL_PAGE_ROWS, offset } : { limit: HOST_TAIL_PAGE_ROWS };
-      const res = await safeHostSessionCall(run?.host, "messages", [sessionId, query], null);
+      const call = await invokeHostSession(run?.host, "messages", [sessionId, query], { required: false, fallback: null });
+      const res = call.ok ? call.value : null;
       if (!res) {
-        if (i === 0) return null;
+        if (i === 0) {
+          if (!call.supported) return { ok: false, reason: "unsupported", error: "" };
+          if (call.ok) return { ok: false, reason: "empty", error: "" };
+          const error = String(call.error?.message || call.error || "\u5BBF\u4E3B\u672A\u8FD4\u56DE\u8BDD\u9898\u8BB0\u5F55").replace(/\s+/g, " ").slice(0, 200);
+          return { ok: false, reason: isTooLargeHostError(call.error) ? "too_large" : "failed", error };
+        }
         break;
       }
       const page = normalizeHostMessages(res);
+      if (page.length > HOST_TAIL_PAGE_ROWS * 2) {
+        if (!transcriptLimitIgnored.has(sessionId)) {
+          transcriptLimitIgnored.add(sessionId);
+          if (transcriptLimitIgnored.size > 400) transcriptLimitIgnored.delete(transcriptLimitIgnored.values().next().value);
+          try {
+            log?.warn?.(`Host transcript page ignored limit: asked ${HOST_TAIL_PAGE_ROWS}, got ${page.length} rows (host behaviour, not a plugin bug)`, { sessionId });
+          } catch {
+          }
+        }
+        if (page.length >= TRANSCRIPT_OVERSIZED_ROWS) oversized = true;
+      }
       if (i === 0) total = Number(res.total || page.length) || 0;
       pages.unshift(page);
       if (!page.length || res.hasMore !== true) break;
@@ -23300,7 +24243,67 @@ ${w2.text}`).join("\n\n")}`;
       messages.push(m3);
     }
     const last = messages[messages.length - 1];
-    return { messages, tail: `${total}:${last?.id || ""}:${last?.timestamp || 0}` };
+    return { ok: true, messages, tail: `${total}:${last?.id || ""}:${last?.timestamp || 0}`, oversized };
+  }
+  function isTooLargeHostError(err) {
+    const text = `${err?.code || ""} ${err?.status || ""} ${err?.message || err || ""}`;
+    return /too[ _-]?large|\b413\b|ERR_STRING_TOO_LONG|invalid string length|max(?:imum)?[ _-]?(?:size|length|bytes)|(?:size|length|bytes)[^.]{0,20}exceed|exceed[^.]{0,20}(?:size|length|bytes|limit of \d+)/i.test(text);
+  }
+  const TRANSCRIPT_FAILURE_LABEL = {
+    too_large: "\u5BBF\u4E3B\u8FD4\u56DE\u7684\u4F1A\u8BDD\u8BB0\u5F55\u8FC7\u5927",
+    failed: "\u8BFB\u53D6\u5BBF\u4E3B\u4F1A\u8BDD\u8BB0\u5F55\u5931\u8D25",
+    unsupported: "\u5BBF\u4E3B\u4E0D\u63D0\u4F9B\u4F1A\u8BDD\u8BB0\u5F55\u63A5\u53E3"
+  };
+  function noteTranscriptFailure(run, userId, profile, topic, read) {
+    const sessionId = topic.chiefSessionId;
+    const reason = read?.reason || "failed";
+    if (reason === "empty") {
+      if (!transcriptEmptyLogged.has(sessionId)) {
+        transcriptEmptyLogged.add(sessionId);
+        if (transcriptEmptyLogged.size > 400) transcriptEmptyLogged.delete(transcriptEmptyLogged.values().next().value);
+        try {
+          log?.info?.("Chief transcript read returned nothing (empty host answer)", { topicId: topic.id, sessionId });
+        } catch {
+        }
+      }
+      return false;
+    }
+    if (reason === "too_large") markTranscriptOversized(sessionId, "too_large");
+    if (reason !== "unsupported") transcriptFailing.add(topic.id);
+    const now = clock();
+    const warnedAt = transcriptWarnedAt.get(sessionId);
+    if (warnedAt === void 0 || now - warnedAt >= TRANSCRIPT_WARN_MS) {
+      transcriptWarnedAt.delete(sessionId);
+      transcriptWarnedAt.set(sessionId, now);
+      if (transcriptWarnedAt.size > 400) transcriptWarnedAt.delete(transcriptWarnedAt.keys().next().value);
+      try {
+        log?.warn?.(`Chief transcript sync failed (${reason})${read?.error ? `: ${read.error}` : ""}`, { topicId: topic.id, sessionId });
+      } catch {
+      }
+    }
+    if (!TRANSCRIPT_SYNC_NOTICE || reason === "unsupported") return false;
+    const noticedAt = transcriptNoticeAt.get(topic.id);
+    if (noticedAt !== void 0 && now - noticedAt < TRANSCRIPT_NOTICE_MS) return false;
+    transcriptNoticeAt.delete(topic.id);
+    transcriptNoticeAt.set(topic.id, now);
+    if (transcriptNoticeAt.size > 400) transcriptNoticeAt.delete(transcriptNoticeAt.keys().next().value);
+    const why = TRANSCRIPT_FAILURE_LABEL[reason] || TRANSCRIPT_FAILURE_LABEL.failed;
+    const line = `\u8BDD\u9898\u8BB0\u5F55\u540C\u6B65\u5931\u8D25\uFF08${why}\uFF09\uFF0C\u603B\u7BA1\u7684\u6700\u65B0\u56DE\u590D\u53EF\u80FD\u672A\u663E\u793A\uFF1B\u53EF\u7A0D\u540E\u91CD\u8BD5\u6216\u70B9\u5237\u65B0\u3002`;
+    db.addTopicMessage(userId, profile, topic.id, { kind: "system", text: line, progressNotice: line });
+    emitUpdated(run, `chief.sync.failed:${topic.id}`);
+    return true;
+  }
+  function markTranscriptOversized(sessionId, reason) {
+    if (!sessionId) return;
+    if (!oversizedTranscripts.has(sessionId)) {
+      try {
+        log?.warn?.(`Chief transcript too large to read (${reason}); the session is rotated before its next turn`, { sessionId });
+      } catch {
+      }
+    }
+    oversizedTranscripts.delete(sessionId);
+    oversizedTranscripts.set(sessionId, { at: clock(), reason });
+    if (oversizedTranscripts.size > 200) oversizedTranscripts.delete(oversizedTranscripts.keys().next().value);
   }
   async function syncChiefTranscript(run, userId, profile, topicId, markDone = false, opts = {}) {
     return (await syncChiefTranscriptDetailed(run, userId, profile, topicId, markDone, opts)).added;
@@ -23309,22 +24312,48 @@ ${w2.text}`).join("\n\n")}`;
     const topic = db.getTopic(userId, profile, topicId);
     if (!topic || !topic.chiefSessionId) return { ok: false, added: false, tail: "", cleared: false };
     const existingIds = new Set(topic.messages.map((m3) => m3.hostMessageId).filter(Boolean));
+    const tooLarge = oversizedTranscripts.get(topic.chiefSessionId);
+    if (!deep && tooLarge?.reason === "too_large" && clock() - tooLarge.at < TOO_LARGE_BACKOFF_MS) {
+      return { ok: false, added: false, tail: "", cleared: false, reason: "too_large" };
+    }
     const read = await readHostTranscriptTail(run, topic.chiefSessionId, existingIds, { deep });
-    if (!read) return { ok: false, added: false, tail: "", cleared: false };
-    const hostMsgs = read.messages;
+    if (!read.ok) {
+      noteTranscriptFailure(run, userId, profile, topic, read);
+      return { ok: false, added: false, tail: "", cleared: false, reason: read.reason };
+    }
+    if (read.oversized) markTranscriptOversized(topic.chiefSessionId, "limit_ignored");
+    if (transcriptFailing.delete(topic.id)) {
+      try {
+        log?.info?.("Chief transcript sync recovered", { topicId: topic.id });
+      } catch {
+      }
+    }
+    const added = ingestHostMessages(userId, profile, topic, read.messages);
+    let cleared = false;
+    if (markDone) {
+      sessionActivity.delete(topic.chiefSessionId);
+      if (topic.isRunning || topic.activeRunId) {
+        db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: "" });
+        cleared = true;
+      }
+    }
+    return { ok: true, added, tail: read.tail, cleared };
+  }
+  function matchesHostUserText(prevText, hostUserText) {
+    const prev = String(prevText || "").trim();
+    const host = String(hostUserText || "").trim();
+    if (!prev || !host) return false;
+    if (prev === host || host.endsWith(prev)) return true;
+    if (prev.length >= 2 && host.includes(prev)) return true;
+    const normPrev = prev.replace(/\s+/g, " ");
+    const normHost = host.replace(/\s+/g, " ");
+    return normPrev.length >= 2 && (normPrev === normHost || normHost.includes(normPrev));
+  }
+  function ingestHostMessages(userId, profile, topic, hostMsgs, { refStartAt = 0 } = {}) {
+    const existingIds = new Set(topic.messages.map((m3) => m3.hostMessageId).filter(Boolean));
     const existingHumans = topic.messages.filter((m3) => m3.kind === "human");
     const existingChiefs = topic.messages.filter((m3) => m3.kind === "chief");
     let added = false;
-    function matchesHostUserText(prevText, hostUserText) {
-      const prev = String(prevText || "").trim();
-      const host = String(hostUserText || "").trim();
-      if (!prev || !host) return false;
-      if (prev === host || host.endsWith(prev)) return true;
-      if (prev.length >= 2 && host.includes(prev)) return true;
-      const normPrev = prev.replace(/\s+/g, " ");
-      const normHost = host.replace(/\s+/g, " ");
-      return normPrev.length >= 2 && (normPrev === normHost || normHost.includes(normPrev));
-    }
     for (const hm of hostMsgs) {
       if (hm.role !== "user" || !/^\d+$/.test(String(hm.id || ""))) continue;
       const content = hm.content.trim();
@@ -23358,7 +24387,7 @@ ${w2.text}`).join("\n\n")}`;
           existingIds.add(key);
           continue;
         }
-        const actStart = sessionActivity.get(topic.chiefSessionId)?.startedAt || 0;
+        const actStart = refStartAt || sessionActivity.get(topic.chiefSessionId)?.startedAt || 0;
         const prevHumanTs = existingHumans.length ? existingHumans[existingHumans.length - 1].createdAt || 0 : 0;
         const refStart = actStart > 0 && msgTs >= actStart ? actStart : prevHumanTs > 0 && msgTs >= prevHumanTs ? prevHumanTs : 0;
         const computedDurationMs = refStart > 0 && msgTs - refStart > 500 && msgTs - refStart < 30 * 60 * 1e3 ? msgTs - refStart : 0;
@@ -23400,15 +24429,67 @@ ${w2.text}`).join("\n\n")}`;
         if (insertedId) added = true;
       }
     }
-    let cleared = false;
-    if (markDone) {
-      sessionActivity.delete(topic.chiefSessionId);
-      if (topic.isRunning || topic.activeRunId) {
-        db.updateTopic(userId, profile, topic.id, { isRunning: false, activeRunId: "" });
-        cleared = true;
+    return added;
+  }
+  function messageOfHostEvent(event, { runEnd = false } = {}) {
+    const data = event?.data && typeof event.data === "object" ? event.data : {};
+    const layers = [
+      data,
+      data.message,
+      data.chat,
+      data.payload,
+      data.subject,
+      data.summary,
+      data.chat?.subject,
+      data.chat?.summary,
+      event?.payload,
+      event?.message,
+      event?.subject,
+      event?.summary
+    ].filter((o2) => o2 && typeof o2 === "object" && !Array.isArray(o2));
+    const str = (v) => typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+    const first = (...keys) => {
+      for (const o2 of layers) for (const k2 of keys) {
+        const v = str(o2[k2]);
+        if (v) return v;
       }
+      return "";
+    };
+    if (layers.some((o2) => o2.content_truncated === true || o2.truncated === true)) return null;
+    let role = first("content_role", "display_role", "role");
+    if (runEnd && !role) role = "assistant";
+    if (role === "command") role = "user";
+    if (role !== "assistant" && role !== "user") return null;
+    let text = "";
+    for (const o2 of layers) {
+      for (const k2 of runEnd ? ["content", "output", "text"] : ["content", "text"]) {
+        const v = extractTextFromContent(o2[k2]);
+        if (typeof v === "string" && v.trim()) {
+          text = v;
+          break;
+        }
+      }
+      if (text) break;
     }
-    return { ok: true, added, tail: read.tail, cleared };
+    if (!text.trim()) return null;
+    const id = first("message_id", "messageId") || str(data.message?.id);
+    if (!id) return null;
+    let timestamp = Number(first("timestamp")) || 0;
+    if (!timestamp) timestamp = Date.parse(first("occurred_at")) || 0;
+    const row = { id, role, content: text, timestamp, toolCalls: 0 };
+    if (role === "assistant" && isHostFailedTurnRow({ content: text })) row.role = "failed_turn";
+    return row;
+  }
+  function ingestChiefMessageEvent(run, matchedTopic, event, { runEnd = false, refStartAt = 0 } = {}) {
+    if (!CHIEF_EVENT_INGEST) return { handled: false, added: false };
+    if (!runEnd && messageEventRowKind(event) === "tool") return { handled: true, added: false };
+    const row = messageOfHostEvent(event, { runEnd });
+    if (!row) return { handled: false, added: false };
+    const topic = db.getTopic(matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId);
+    if (!topic) return { handled: true, added: false };
+    const added = ingestHostMessages(matchedTopic.userId, matchedTopic.profile, topic, [row], { refStartAt });
+    if (added) emitUpdated(run, `chief.msg.event:${topic.id}`);
+    return { handled: true, added };
   }
   function requestChiefSettle(userId, profile, topicId) {
     if (!topicId || pendingSettles.has(topicId)) return;
@@ -23516,6 +24597,45 @@ ${w2.text}`).join("\n\n")}`;
     if (insertedId) emitUpdated(run, `topic.reply.kept_local:${topic.id}`);
     return getSnapshot(run, { extraActiveTopicIds: [topic.id] });
   }
+  function chiefFailureFields(data = {}, payload = {}) {
+    const parts = [];
+    for (const k2 of ["code", "stop_reason", "reason"]) {
+      const v = hostErrorText(data?.[k2]) || hostErrorText(payload?.[k2]);
+      if (v) parts.push(`${k2}=${String(v).replace(/\s+/g, " ").slice(0, 80)}`);
+    }
+    return parts;
+  }
+  async function lastChiefToolError(run, sessionId) {
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 20 }], null).catch(() => null);
+    const rows = Array.isArray(res) ? res : Array.isArray(res?.messages) ? res.messages : [];
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (row?.role === "user") break;
+      if (row?.role !== "tool") continue;
+      const message = toolFailureTextOf(row);
+      if (!message) continue;
+      const name = String(row.tool_name || row.name || "").trim() || "tool";
+      return `lastTool=${name}: ${message.replace(/\s+/g, " ").trim().slice(0, 120)}`;
+    }
+    return "";
+  }
+  async function describeChiefFailure(run, job) {
+    const parts = [...job.failureFields || []];
+    const lastTool = await lastChiefToolError(run, job.sessionId);
+    if (lastTool) parts.push(lastTool);
+    if (!parts.length) return { text: "\u603B\u7BA1\u4F1A\u8BDD\u5F02\u5E38\u4E2D\u65AD", detailMissing: true };
+    return { text: `\u5931\u8D25\u539F\u56E0\u672A\u77E5\uFF08${parts.join(", ")}\uFF09`, detailMissing: false };
+  }
+  function noteChiefFailureDetail(userId, profile, topicId, wakes, failure) {
+    const line = failure.detailMissing ? `\u603B\u7BA1\u672C\u8F6E\u5931\u8D25\uFF1A${failure.text}\uFF08\u672A\u53D6\u5230\u9519\u8BEF\u8BE6\u60C5\uFF09` : `\u603B\u7BA1\u672C\u8F6E\u5931\u8D25\uFF1A${failure.text}`;
+    db.addTopicMessage(userId, profile, topicId, { kind: "system", text: line, progressNotice: line });
+    const seen = /* @__PURE__ */ new Set();
+    for (const w2 of wakes) {
+      if (seen.has(w2.todoId)) continue;
+      seen.add(w2.todoId);
+      if (db.getTodo(userId, profile, w2.todoId)) db.appendTimeline(userId, profile, w2.todoId, line, "orchestrator");
+    }
+  }
   async function handleChiefFailureWithFailover(run, userId, profile, topicId, errorText) {
     const topic = db.getTopic(userId, profile, topicId);
     if (!topic) return false;
@@ -23546,7 +24666,9 @@ ${w2.text}`).join("\n\n")}`;
             activeTodos: todosManagedByTopic(topic, db.listTodosLight(userId, profile, { excludePhases: ["done", "closed"] })),
             chiefAgent,
             settings,
-            memories: collectRelevantMemories(userId, profile, { projectId: activeProject?.id || "", agentId: chiefAgent.id, includeChief: true })
+            memories: collectRelevantMemories(userId, profile, { projectId: activeProject?.id || "", agentId: chiefAgent.id, includeChief: true }),
+            // #171: the retry gets the same host memory excerpt as the first run (it was dropped here before).
+            hostMemorySnippet: await chiefHostMemorySnippet(run, settings, chiefAgent)
           });
           const updatedTopic = db.updateTopic(userId, profile, topic.id, { activeConfigId: next.config.id });
           await launchChiefRunWithFailover(run, {
@@ -23883,6 +25005,7 @@ ${w2.text}`).join("\n\n")}`;
     const { userId, profile } = run.identity;
     let todo = db.getTodo(userId, profile, todoId);
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
+    clearChiefWakeRetries({ todoId: todo.id });
     if (startingTodos.has(todoId)) {
       throw new Error(`#${todo.number} \u7684\u6784\u5EFA\u8FD8\u5728\u542F\u52A8\u4E2D\uFF0C\u8FD9\u6B21\u64CD\u4F5C\u6CA1\u6709\u53D1\u51FA\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002`);
     }
@@ -24698,9 +25821,9 @@ ${todo.spec || todo.title}`
     transcriptReadFailures.delete(todo.id);
     if (entry.errorNote && todo.lastError === entry.errorNote) db.updateTodo(userId, profile, todo.id, { lastError: "" });
   }
-  function startBackgroundGate(todoId, key, { cwd, command }) {
-    const gate = { key, done: false, result: null, startedAt: clock(), noted: false, promise: null };
-    gate.promise = Promise.resolve().then(() => runDeterministicTestGate({ cwd, command, timeoutMs: testGateTimeoutMs, signal: disposeController.signal })).catch((err) => ({ exitCode: 1, summary: `\u95E8\u7981\u8FD0\u884C\u51FA\u9519\uFF1A${String(err?.message || err).slice(0, 200)}`, failures: [], failureCount: 0 })).then((result) => {
+  function startBackgroundGate(todoId, key, { cwd, command, meta = null }) {
+    const gate = { key, done: false, result: null, startedAt: clock(), noted: false, promise: null, meta };
+    gate.promise = Promise.resolve().then(() => testGateImpl({ cwd, command, timeoutMs: testGateTimeoutMs, signal: disposeController.signal })).catch((err) => ({ exitCode: 1, summary: `\u95E8\u7981\u8FD0\u884C\u51FA\u9519\uFF1A${String(err?.message || err).slice(0, 200)}`, failures: [], failureCount: 0 })).then((result) => {
       gate.result = result;
       gate.done = true;
       return result;
@@ -25042,8 +26165,10 @@ ${todo.spec || todo.title}`
       if (outcome !== "failed" && !todo.withPlan && snap && todo.worktreePath && project.testCommand) {
         const gateKey = `${snap.headSha || ""}:${snap.worktreeTreeSha || ""}:${todo.worktreePath}:${project.testCommand}`;
         let gate = gateRuns.get(todo.id);
+        const pendingRound = { todoId: todo.id, sessionId: todo.buildSessionId, runId: todo.buildRunId, phase: "building", tail: `${snap.headSha || ""}:${snap.worktreeTreeSha || ""}` };
         if (!gate || gate.key !== gateKey) {
-          gate = startBackgroundGate(todo.id, gateKey, { cwd: todo.worktreePath, command: project.testCommand });
+          if (SETTLE_RESUME) writePending(userId, profile, { ...pendingRound, stage: "gate" });
+          gate = startBackgroundGate(todo.id, gateKey, { cwd: todo.worktreePath, command: project.testCommand, meta: { userId, profile, number: todo.number, round: pendingRound } });
         }
         const gateResult = gate.done ? gate.result : await valueWithin(gate.promise, GATE_INLINE_WAIT_MS, null);
         if (!gateResult) {
@@ -25057,7 +26182,14 @@ ${todo.spec || todo.title}`
         if (gateRuns.get(todo.id) === gate) gateRuns.delete(todo.id);
         testGate = gateResult;
         if (disposed) return noteDisposedDrop(`#${todo.number} \u7684\u6784\u5EFA\u7ED3\u7B97\uFF08${testGate.summary}\uFF09`, { todoId: todo.id });
+        if (testGate.aborted) {
+          db.appendTimeline(userId, profile, todo.id, GATE_RELOAD_LINE, "orchestrator");
+          if (SETTLE_RESUME) writePending(userId, profile, { ...pendingRound, stage: "gate", note: "aborted" });
+          log?.warn?.("Test gate aborted; the settle is kept pending and resumed later", { todoId: todo.id });
+          return db.getTodo(userId, profile, todo.id);
+        }
         if (settleSuperseded(userId, profile, todo)) return dropSettle();
+        if (SETTLE_RESUME) writePending(userId, profile, { ...pendingRound, stage: "finalize", note: `rc=${testGate.exitCode}` });
       }
       const evidencePatch = {
         // 0.9.58: the worker's own final reply of this round travels with the card to the Chief's wake
@@ -25198,6 +26330,7 @@ ${todo.spec || todo.title}`
   async function settleWorkerRun(run, userId, profile, todoId, opts) {
     const before = db.getTodo(userId, profile, todoId);
     const res = await settleWorkerRunInner(run, userId, profile, todoId, opts);
+    if (!disposed) settlePendingRecord(userId, profile, todoId);
     if (before && opts?.sessionId && opts.sessionId === before.buildSessionId) {
       const after = db.getTodo(userId, profile, todoId);
       if (opts.outcome === "failed") dropTodoQueue(run, userId, profile, todoId, "\u4E0A\u4E00\u8F6E\u4EE5\u5931\u8D25\u7ED3\u675F");
@@ -25207,6 +26340,67 @@ ${todo.spec || todo.title}`
     });
     return res;
   }
+  function settlePendingRecord(userId, profile, todoId) {
+    if (settlingTodos.has(todoId) || gateInFlightFor(todoId)) return;
+    const rec = db.getPendingSettle(todoId);
+    if (!rec) return;
+    const cur = db.getTodo(userId, profile, todoId);
+    if (!pendingRoundOpen(rec, cur) || rec.stage === "finalize") {
+      db.deletePendingSettle(todoId);
+      ownPendingRows.delete(todoId);
+    }
+  }
+  function pendingRoundOpen(rec, todo) {
+    if (!todo || todo.phase !== rec.phase) return false;
+    const sid = rec.phase === "reviewing" ? todo.reviewSessionId : todo.buildSessionId;
+    const rid = rec.phase === "reviewing" ? todo.reviewRunId : todo.buildRunId;
+    return sid === rec.sessionId && String(rid || "") === rec.runId;
+  }
+  async function resumePendingSettles(run) {
+    if (!SETTLE_RESUME) return 0;
+    const now = clock();
+    const { userId, profile } = run.identity;
+    let resumed = 0;
+    for (const rec of db.listPendingSettles(userId, profile)) {
+      if (run?.signal?.aborted || disposed) break;
+      if (ownPendingRows.has(rec.todoId) || resumedThisInstance.has(rec.todoId) || settlingTodos.has(rec.todoId) || gateInFlightFor(rec.todoId)) continue;
+      const todo = db.getTodo(userId, profile, rec.todoId);
+      if (!pendingRoundOpen(rec, todo)) {
+        db.deletePendingSettle(rec.todoId);
+        continue;
+      }
+      if (rec.stage === "expired" || rec.stage === "stopped") continue;
+      if (now - rec.createdAt > PENDING_SETTLE_TTL_MS) {
+        db.appendTimeline(userId, profile, todo.id, `\u5F85\u7ED3\u7B97\u8BB0\u5F55\u5DF2\u8D85\u8FC7 24 \u5C0F\u65F6\uFF08${STAGE_LABEL[rec.stage] || rec.stage}\u9636\u6BB5\u88AB\u63D2\u4EF6\u91CD\u8F7D\u6253\u65AD\uFF09\uFF0C\u4E0D\u518D\u81EA\u52A8\u7EED\u7ED3\u7B97\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u3001\u91CD\u8BD5\u6216\u91CD\u6D3E\u53EF\u7EE7\u7EED\u3002`, "orchestrator");
+        db.upsertPendingSettle(userId, profile, { todoId: rec.todoId, sessionId: rec.sessionId, runId: rec.runId, phase: rec.phase, tail: rec.tail, stage: "expired", note: rec.stage }, clock());
+        resumed += 1;
+        continue;
+      }
+      if (rec.attempts >= PENDING_SETTLE_MAX) {
+        db.appendTimeline(userId, profile, todo.id, `\u63D2\u4EF6\u91CD\u8F7D\u540E\u5DF2\u81EA\u52A8\u7EED\u7ED3\u7B97 ${rec.attempts} \u6B21\u4ECD\u672A\u5B8C\u6210\uFF0C\u505C\u6B62\u81EA\u52A8\u7EED\u7ED3\u7B97\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u3001\u91CD\u8BD5\u6216\u91CD\u6D3E\u53EF\u7EE7\u7EED\u3002`, "orchestrator");
+        db.upsertPendingSettle(userId, profile, { todoId: rec.todoId, sessionId: rec.sessionId, runId: rec.runId, phase: rec.phase, tail: rec.tail, stage: "stopped", note: rec.stage }, clock());
+        resumed += 1;
+        continue;
+      }
+      const probe = await probeSessionWorking(run, rec.sessionId, { timeoutMs: RECONCILE_PROBE_MS }).catch(() => null);
+      if (probe?.known && probe.isWorking) continue;
+      const claimed = db.claimPendingSettleResume(rec.todoId, RELOAD_STORM_MS, clock());
+      if (!claimed) continue;
+      resumedThisInstance.add(rec.todoId);
+      if (resumedThisInstance.size > 500) resumedThisInstance.delete(resumedThisInstance.values().next().value);
+      db.appendTimeline(userId, profile, todo.id, `\u63D2\u4EF6\u91CD\u8F7D\u540E\u81EA\u52A8\u7EED\u7ED3\u7B97\uFF08\u7B2C ${claimed.attempts}/${PENDING_SETTLE_MAX} \u6B21\uFF0C${STAGE_LABEL[rec.stage] || rec.stage}\u9636\u6BB5\uFF09`, "orchestrator");
+      try {
+        log?.info?.("Pending settle resumed after a plugin reload", { todoId: todo.id, stage: rec.stage, attempt: claimed.attempts });
+      } catch {
+      }
+      sessionActivity.delete(rec.sessionId);
+      await settleWorkerRun(run, userId, profile, todo.id, { sessionId: rec.sessionId, outcome: "completed" });
+      emitUpdated(run, `todo.settle.resumed:${todo.id}`);
+      resumed += 1;
+    }
+    return resumed;
+  }
+  const STAGE_LABEL = { gate: "\u7B49\u95E8\u7981", finalize: "\u5199\u7ED3\u7B97", review: "\u7B49\u5BA1\u67E5" };
   function wakeStatusLabel(phase) {
     if (phase === "done") return "\u5DF2\u5B8C\u6210";
     if (phase === "failed") return "\u8FD0\u884C\u5931\u8D25";
@@ -25228,10 +26422,261 @@ ${todo.spec || todo.title}`
       }
     }
   }
-  async function maybeWakeChiefInner(run, userId, profile, todo, project, reason, { skipRun = false, deferRun = false } = {}) {
+  function wakeRecord(userId, profile, todo, topic, wakeKey, reason) {
+    return { wakeKey, todoId: todo.id, topicId: topic.id, userId, profile, reason, phase: todo.phase, gateKind: todo.gateKind || "" };
+  }
+  function noteQueuedWake(topicId, wake) {
+    const list = wakePending.get(topicId) || [];
+    if (!list.some((w2) => w2.wakeKey === wake.wakeKey)) list.push(wake);
+    wakePending.set(topicId, list);
+  }
+  function takeQueuedWakes(topicId) {
+    const list = wakePending.get(topicId) || [];
+    wakePending.delete(topicId);
+    return list;
+  }
+  function takeInFlightWakes(topicId, sessionId) {
+    const entry = wakeInFlight.get(topicId);
+    if (!entry) return [];
+    if (entry.sessionId && sessionId && entry.sessionId !== sessionId) return [];
+    wakeInFlight.delete(topicId);
+    return entry.wakes || [];
+  }
+  function clearChiefWakeRetries({ topicId = "", todoId = "" } = {}) {
+    for (const [key, e] of [...wakeRetries]) {
+      if (topicId && e.wake.topicId === topicId || todoId && e.wake.todoId === todoId) wakeRetries.delete(key);
+    }
+  }
+  function forgetWakeRetries(wakes = []) {
+    for (const w2 of wakes) wakeRetries.delete(`${w2.topicId}|${w2.todoId}`);
+  }
+  function settleFailedWakes(run, wakes, errText) {
+    if (!CHIEF_WAKE_RETRY || !wakes?.length) return 0;
+    const why = clampText(String(errText || "\u603B\u7BA1\u4F1A\u8BDD\u5F02\u5E38\u4E2D\u65AD").replace(/\s+/g, " ").trim(), 160);
+    const seen = /* @__PURE__ */ new Set();
+    let settledCount = 0;
+    for (const wake of wakes) {
+      const key = `${wake.topicId}|${wake.todoId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const todo = db.getTodo(wake.userId, wake.profile, wake.todoId);
+      if (!todo) continue;
+      const e = wakeRetries.get(key) || { failures: 0, nextAt: 0, stopped: false, lastError: "", wake };
+      if (e.stopped) continue;
+      e.failures += 1;
+      e.lastError = why;
+      e.wake = wake;
+      if (e.failures < CHIEF_WAKE_MAX_FAILURES) {
+        db.releaseWakeKey(wake.wakeKey);
+        const delay = CHIEF_WAKE_RETRY_DELAYS_MS[e.failures - 1];
+        e.nextAt = clock() + delay;
+        db.appendTimeline(wake.userId, wake.profile, todo.id, `\u603B\u7BA1\u5524\u9192\u5931\u8D25\uFF08${why}\uFF09\uFF0C${Math.round(delay / 1e3)} \u79D2\u540E\u81EA\u52A8\u91CD\u65B0\u5524\u9192\uFF08\u7B2C ${e.failures}/${CHIEF_WAKE_MAX_FAILURES - 1} \u6B21\u91CD\u8BD5\uFF09`, "orchestrator");
+      } else {
+        e.stopped = true;
+        e.nextAt = 0;
+        const msg = `\u81EA\u52A8\u5524\u9192\u8FDE\u7EED ${CHIEF_WAKE_MAX_FAILURES} \u6B21\u5931\u8D25\uFF08${why}\uFF09\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u91CD\u8BD5\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u6216\u70B9\u91CD\u8BD5\u53EF\u7EE7\u7EED\u3002`;
+        db.appendTimeline(wake.userId, wake.profile, todo.id, msg, "orchestrator");
+        db.addTopicMessage(wake.userId, wake.profile, wake.topicId, { kind: "system", text: `#${todo.number} ${msg}`, progressNotice: msg, todoId: todo.id });
+        try {
+          log?.warn?.("Chief wake failed 3 times in a row; automatic retry stopped", { todoId: todo.id, topicId: wake.topicId });
+        } catch {
+        }
+      }
+      wakeRetries.set(key, e);
+      settledCount += 1;
+    }
+    if (settledCount) emitUpdated(run, `chief.wake.retry:${wakes[0].topicId}`);
+    return settledCount;
+  }
+  async function retryDueChiefWakes(run) {
+    if (!CHIEF_WAKE_RETRY || !wakeRetries.size) return 0;
+    const { userId, profile } = run.identity;
+    let sent = 0;
+    for (const [key, e] of [...wakeRetries]) {
+      const w2 = e.wake;
+      if (String(w2.userId) !== String(userId) || w2.profile !== profile) continue;
+      const todo = db.getTodo(userId, profile, w2.todoId);
+      const topic = db.getTopic(userId, profile, w2.topicId);
+      if (!todo || !topic || topic.archived || todo.phase !== w2.phase || (todo.gateKind || "") !== w2.gateKind) {
+        wakeRetries.delete(key);
+        continue;
+      }
+      if (e.stopped || !e.nextAt || e.nextAt > clock()) continue;
+      e.nextAt = 0;
+      const project = db.getProject(userId, profile, todo.projectId);
+      await maybeWakeChief(run, userId, profile, todo, project, w2.reason, { wakeKey: w2.wakeKey, quiet: true });
+      if (!db.hasWakeKey(w2.wakeKey)) {
+        wakeRetries.delete(key);
+        continue;
+      }
+      db.appendTimeline(userId, profile, todo.id, `\u5DF2\u91CD\u65B0\u5524\u9192\u603B\u7BA1\uFF08\u81EA\u52A8\u91CD\u8BD5\u7B2C ${e.failures}/${CHIEF_WAKE_MAX_FAILURES - 1} \u6B21\uFF09`, "orchestrator");
+      sent += 1;
+    }
+    return sent;
+  }
+  async function chiefIdleForResweep(run, userId, profile, topic) {
+    if (topic.isRunning || launchingTopics.has(topic.id) || drainingTopics.has(topic.id) || isTopicCompressing(topic.id)) return false;
+    if (sessionActivity.get(topic.chiefSessionId)?.running) return false;
+    if (db.listTopicQueue(userId, profile, topic.id).length) return false;
+    const probe = await probeSessionWorking(run, topic.chiefSessionId, { timeoutMs: RECONCILE_PROBE_MS }).catch(() => null);
+    return !(probe?.known && probe.isWorking);
+  }
+  async function sweepStuckChiefGates(run) {
+    if (!GATE_RESWEEP_MS) return 0;
+    const { userId, profile } = run.identity;
+    let swept = 0;
+    const atGate = /* @__PURE__ */ new Set();
+    for (const row of db.listChiefGateTodos()) {
+      if (row.user_id !== userId || row.profile !== profile) continue;
+      atGate.add(row.id);
+      const todo = db.getTodo(userId, profile, row.id);
+      if (!todo || todo.gateOwner !== "chief" || !["review", "confirm"].includes(todo.phase) || !todo.topicId) continue;
+      const now = clock();
+      if (now - Number(todo.updatedAt || 0) < GATE_RESWEEP_MS) continue;
+      const topic = db.getTopic(userId, profile, todo.topicId);
+      if (!topic || topic.archived || !topic.autopilot || !topic.chiefSessionId) continue;
+      const retryEntry = wakeRetries.get(`${topic.id}|${todo.id}`);
+      if (retryEntry && (retryEntry.stopped || retryEntry.nextAt > 0)) continue;
+      const gateKey = `${todo.phase}:${todo.gateKind || ""}:${todo.snapshotSha || ""}`;
+      let state = gateResweeps.get(todo.id);
+      if (!state || state.gateKey !== gateKey) {
+        state = { gateKey, count: 0, lastAt: 0, stopNoted: false };
+        gateResweeps.set(todo.id, state);
+      }
+      if (state.count >= GATE_RESWEEP_MAX) {
+        if (!state.stopNoted) {
+          state.stopNoted = true;
+          db.appendTimeline(userId, profile, todo.id, `\u5173\u53E3\u91CD\u626B\u5DF2\u5524\u9192\u603B\u7BA1 ${state.count} \u6B21\uFF0C\u5361\u7247\u4ECD\u505C\u5728\u603B\u7BA1\u5173\u53E3\uFF08${todo.phase}/${todo.gateKind}\uFF09\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u91CD\u626B\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u6216\u624B\u52A8\u63A8\u8FDB\u53EF\u7EE7\u7EED\u3002`, "orchestrator");
+          swept += 1;
+        }
+        continue;
+      }
+      if (state.lastAt && now - state.lastAt < GATE_RESWEEP_MS) continue;
+      if (!await chiefIdleForResweep(run, userId, profile, topic)) continue;
+      const wakeKey = `${todo.phase}:resweep:${todo.id}:${Math.floor(now / GATE_RESWEEP_MS)}`;
+      if (db.hasWakeKey(wakeKey)) continue;
+      const project = db.getProject(userId, profile, todo.projectId);
+      await maybeWakeChief(run, userId, profile, todo, project, "gate_resweep", { wakeKey, quiet: true });
+      if (!db.hasWakeKey(wakeKey)) continue;
+      state.count += 1;
+      state.lastAt = now;
+      const minutes = Math.max(1, Math.round((now - Number(todo.updatedAt || 0)) / 6e4));
+      const msg = `\u5173\u53E3\u91CD\u626B\uFF1A#${todo.number} \u5728\u603B\u7BA1\u5173\u53E3\uFF08${todo.phase}/${todo.gateKind}\uFF09\u505C\u7559\u7EA6 ${minutes} \u5206\u949F\u4E14\u603B\u7BA1\u7A7A\u95F2\uFF0C\u5DF2\u91CD\u65B0\u5524\u9192\u603B\u7BA1\uFF08\u7B2C ${state.count}/${GATE_RESWEEP_MAX} \u6B21\uFF09`;
+      db.appendTimeline(userId, profile, todo.id, msg, "orchestrator");
+      db.addTopicMessage(userId, profile, topic.id, { kind: "system", text: msg, progressNotice: msg, todoId: todo.id });
+      swept += 1;
+    }
+    for (const todoId of [...gateResweeps.keys()]) if (!atGate.has(todoId)) gateResweeps.delete(todoId);
+    return swept;
+  }
+  async function sweepStalledWorkerCards(run) {
+    if (!BUILDING_RESWEEP_MS) return 0;
+    const { userId, profile } = run.identity;
+    let swept = 0;
+    const tracked = /* @__PURE__ */ new Set();
+    for (const row of db.listWorkerPhaseTodos()) {
+      if (row.user_id !== userId || row.profile !== profile) continue;
+      const todo = db.getTodo(userId, profile, row.id);
+      if (!todo || !["building", "reviewing"].includes(todo.phase) || todo.gateOwner === "human" || !todo.topicId) continue;
+      tracked.add(todo.id);
+      const now = clock();
+      if (now - Number(todo.updatedAt || 0) < BUILDING_RESWEEP_MS) continue;
+      const sid = todo.phase === "reviewing" ? todo.reviewSessionId : todo.buildSessionId;
+      if (todo.phase === "building" && gateInFlightFor(todo.id)) continue;
+      if (mergingTodos.has(todo.id)) continue;
+      const topic = db.getTopic(userId, profile, todo.topicId);
+      if (!topic || topic.archived || !topic.autopilot || !topic.chiefSessionId) continue;
+      const runId = todo.phase === "reviewing" ? todo.reviewRunId : todo.buildRunId;
+      const gateKey = `${todo.phase}:${sid || ""}:${runId || ""}`;
+      let state = stallResweeps.get(todo.id);
+      if (!state || state.gateKey !== gateKey) {
+        state = { gateKey, count: 0, lastAt: 0, stopNoted: false };
+        stallResweeps.set(todo.id, state);
+      }
+      if (state.count >= GATE_RESWEEP_MAX) {
+        if (!state.stopNoted) {
+          state.stopNoted = true;
+          db.appendTimeline(userId, profile, todo.id, `\u505C\u6EDE\u91CD\u626B\u5DF2\u5524\u9192\u603B\u7BA1 ${state.count} \u6B21\uFF0C\u5361\u7247\u4ECD\u505C\u5728 ${todo.phase}\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u91CD\u626B\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u6216\u624B\u52A8\u63A8\u8FDB\u53EF\u7EE7\u7EED\u3002`, "orchestrator");
+          swept += 1;
+        }
+        continue;
+      }
+      if (state.lastAt && now - state.lastAt < BUILDING_RESWEEP_MS) continue;
+      if (sid) {
+        const lastEventAt = hostEventAt.get(sid) || 0;
+        if (lastEventAt && now - lastEventAt < BUILDING_RESWEEP_MS) continue;
+        const act = sessionActivity.get(sid);
+        if (act?.running && now - Number(act.updatedAt || 0) < BUILDING_RESWEEP_MS) continue;
+        const probe = await probeSessionWorking(run, sid, { timeoutMs: RECONCILE_PROBE_MS }).catch(() => null);
+        if (!probe?.known || probe.isWorking) continue;
+      }
+      if (!await chiefIdleForResweep(run, userId, profile, topic)) continue;
+      const wakeKey = `${todo.phase}:resweep:${todo.id}:${Math.floor(now / BUILDING_RESWEEP_MS)}`;
+      if (db.hasWakeKey(wakeKey)) continue;
+      const project = db.getProject(userId, profile, todo.projectId);
+      await maybeWakeChief(run, userId, profile, todo, project, "stall_resweep", { wakeKey, quiet: true });
+      if (!db.hasWakeKey(wakeKey)) continue;
+      state.count += 1;
+      state.lastAt = now;
+      const minutes = Math.max(1, Math.round((now - Number(todo.updatedAt || 0)) / 6e4));
+      const why = todo.lastError ? `\uFF1B\u6700\u8FD1\u9519\u8BEF\uFF1A${clampText(String(todo.lastError).replace(/\s+/g, " "), 120)}` : "";
+      const msg = `\u505C\u6EDE\u91CD\u626B\uFF1A#${todo.number} \u5728 ${todo.phase} \u505C\u7559\u7EA6 ${minutes} \u5206\u949F\uFF0C${sid ? "\u6267\u884C\u4F1A\u8BDD\u5DF2\u4E0D\u5728\u5DE5\u4F5C" : "\u6CA1\u6709\u6267\u884C\u4F1A\u8BDD"}${why}\uFF0C\u5DF2\u5524\u9192\u603B\u7BA1\u5904\u7F6E\uFF08\u7B2C ${state.count}/${GATE_RESWEEP_MAX} \u6B21\uFF09`;
+      db.appendTimeline(userId, profile, todo.id, msg, "orchestrator");
+      db.addTopicMessage(userId, profile, topic.id, { kind: "system", text: msg, progressNotice: msg, todoId: todo.id });
+      swept += 1;
+    }
+    for (const todoId of [...stallResweeps.keys()]) if (!tracked.has(todoId)) stallResweeps.delete(todoId);
+    return swept;
+  }
+  async function catchUpChiefTopics(run, { skipTopicIds = null } = {}) {
+    if (!CHIEF_CATCH_UP_SYNC || !hasHostMethod(run?.host, ["sessions", "get"])) return 0;
+    const { userId, profile } = run.identity;
+    const now = clock();
+    for (const id of skipTopicIds || []) {
+      catchUpCheckedAt.delete(id);
+      catchUpCheckedAt.set(id, now);
+    }
+    const lastLook = (id) => catchUpCheckedAt.has(id) ? catchUpCheckedAt.get(id) : -Infinity;
+    const topics = db.listTopics(userId, profile, { includeArchived: false, includeMessages: false }).filter((t2) => t2.chiefSessionId && !t2.archived && !t2.isRunning && !launchingTopics.has(t2.id) && !drainingTopics.has(t2.id)).filter((t2) => now - lastLook(t2.id) >= CATCH_UP_TOPIC_MS).sort((a, b2) => lastLook(a.id) - lastLook(b2.id)).slice(0, CATCH_UP_PER_TICK);
+    let synced = 0;
+    for (const t2 of topics) {
+      if (run?.signal?.aborted) break;
+      catchUpCheckedAt.delete(t2.id);
+      catchUpCheckedAt.set(t2.id, now);
+      if (catchUpCheckedAt.size > 1e3) catchUpCheckedAt.delete(catchUpCheckedAt.keys().next().value);
+      const detail = await valueWithin(safeHostSessionCall(run.host, "get", [t2.chiefSessionId], null), RECONCILE_PROBE_MS, null);
+      const count = hostSessionMessageCount(detail);
+      if (count === null) continue;
+      const prev = hostCountSynced.get(t2.id);
+      if (prev && prev.sessionId === t2.chiefSessionId && count <= prev.count) continue;
+      const res = await syncChiefTranscriptDetailed(run, userId, profile, t2.id, false);
+      if (!res.ok) continue;
+      hostCountSynced.delete(t2.id);
+      hostCountSynced.set(t2.id, { sessionId: t2.chiefSessionId, count });
+      if (hostCountSynced.size > 1e3) hostCountSynced.delete(hostCountSynced.keys().next().value);
+      if (res.added) {
+        synced += 1;
+        emitUpdated(run, `chief.catchup:${t2.id}`);
+      }
+    }
+    return synced;
+  }
+  function hostSessionMessageCount(detail) {
+    if (!detail || typeof detail !== "object") return null;
+    for (const o2 of [detail.session, detail]) {
+      if (!o2 || typeof o2 !== "object") continue;
+      for (const k2 of ["message_count", "messageCount"]) {
+        if (o2[k2] === void 0 || o2[k2] === null || o2[k2] === "") continue;
+        const n = Number(o2[k2]);
+        if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+      }
+    }
+    return null;
+  }
+  async function maybeWakeChiefInner(run, userId, profile, todo, project, reason, { skipRun = false, deferRun = false, wakeKey: wakeKeyOverride = "", quiet = false } = {}) {
     adoptOrphanTopics(run, userId, profile);
     const watches = db.getActiveWatchesForTodo(userId, profile, todo.id);
-    const wakeKey = reason === "merged" ? `wake:${todo.id}:merged` : `wake:${todo.id}:${todo.revision}:${todo.phase}:${reason}`;
+    const wakeKey = wakeKeyOverride || (reason === "merged" ? `wake:${todo.id}:merged` : `wake:${todo.id}:${todo.revision}:${todo.phase}:${reason}`);
     for (const w2 of watches) {
       const topic = db.getTopic(userId, profile, w2.topicId);
       if (!topic || topic.archived) {
@@ -25279,14 +26724,17 @@ ${todo.spec || todo.title}`
         continue;
       }
       if (!db.claimWakeKey(wakeKey, todo.id, topic.id)) continue;
+      const wake = wakeRecord(userId, profile, todo, topic, wakeKey, reason);
       const statusLabel = wakeStatusLabel(todo.phase);
-      db.addTopicMessage(userId, profile, topic.id, {
-        kind: "system",
-        text: `\u5173\u6CE8\u7684\u4EFB\u52A1\u6709\u8FDB\u5C55\uFF1A#${todo.number} ${todo.title}`,
-        todoId: todo.id,
-        questionTodoId: todo.question?.active && todo.gateOwner === "human" ? todo.id : "",
-        progressNotice: `\u5173\u6CE8\u7684\u4EFB\u52A1\u6709\u8FDB\u5C55\uFF1A#${todo.number} \u2192 ${statusLabel}`
-      });
+      if (!quiet) {
+        db.addTopicMessage(userId, profile, topic.id, {
+          kind: "system",
+          text: `\u5173\u6CE8\u7684\u4EFB\u52A1\u6709\u8FDB\u5C55\uFF1A#${todo.number} ${todo.title}`,
+          todoId: todo.id,
+          questionTodoId: todo.question?.active && todo.gateOwner === "human" ? todo.id : "",
+          progressNotice: `\u5173\u6CE8\u7684\u4EFB\u52A1\u6709\u8FDB\u5C55\uFF1A#${todo.number} \u2192 ${statusLabel}`
+        });
+      }
       if (todo.phase === "done" || todo.phase === "closed") {
         db.clearWatch(topic.id, todo.id);
       }
@@ -25297,6 +26745,7 @@ ${todo.spec || todo.title}`
         const queuedWake = digest.rows.length ? buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest: [] }) : wakePrompt;
         if (isTopicCompressing(topic.id) || deferRun || run?.signal?.aborted) {
           db.enqueueTopicItem(userId, profile, topic.id, { kind: "wake", text: queuedWake });
+          noteQueuedWake(topic.id, wake);
           emitUpdated(run, `chief.wake.queued:${topic.id}`);
           continue;
         }
@@ -25306,11 +26755,13 @@ ${todo.spec || todo.title}`
         if (chiefBusy) {
           if (!topic.isRunning) db.updateTopic(userId, profile, topic.id, { isRunning: true });
           db.enqueueTopicItem(userId, profile, topic.id, { kind: "wake", text: queuedWake });
+          noteQueuedWake(topic.id, wake);
           emitUpdated(run, `chief.wake.queued:${topic.id}`);
           continue;
         }
         try {
           setTurnMessage(topic.id, "");
+          wakeInFlight.set(topic.id, { sessionId: topic.chiefSessionId, wakes: [wake] });
           const launched = await launchSessionRun(run, topic.chiefSessionId, wakePrompt, { wait: false }, { topicId: topic.id, detachOnAbort: true });
           if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, topic.chiefSessionId, { wakeText: queuedWake });
           const now = Date.now();
@@ -25329,7 +26780,9 @@ ${todo.spec || todo.title}`
             lastDigestAt: digest.asOf
           });
         } catch (err) {
+          if (wakeInFlight.get(topic.id)?.wakes?.[0] === wake) wakeInFlight.delete(topic.id);
           db.enqueueTopicItem(userId, profile, topic.id, { kind: "wake", text: queuedWake });
+          noteQueuedWake(topic.id, wake);
           log?.warn?.(`Chief auto-wake failed, queued for retry: ${String(err?.message || err).slice(0, 200)}`, { topicId: topic.id, error: err.message });
         }
       }
@@ -25715,6 +27168,7 @@ Fix the issues in the worktree and re-run tests.`,
     const { userId, profile } = run.identity;
     const todo = db.getTodo(userId, profile, todoId);
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
+    clearChiefWakeRetries({ todoId: todo.id });
     const text = String(note || "").trim();
     if (!text) {
       db.appendTimeline(userId, profile, todo.id, "\u8865\u5145\u6307\u4EE4\u6CA1\u6709\u53D1\u51FA\uFF1A\u5185\u5BB9\u4E3A\u7A7A", "system");
@@ -25790,6 +27244,20 @@ Fix the issues in the worktree and re-run tests.`,
   }
   function dispose() {
     if (disposed) return;
+    if (SETTLE_RESUME) {
+      for (const [todoId, gate] of gateRuns) {
+        if (gate.done || !gate.meta) continue;
+        const { userId: uid, profile: pf, number, round: round2 } = gate.meta;
+        try {
+          hostDb.upsertPendingSettle(uid, pf, { ...round2, stage: "gate", note: "reload" }, clock());
+          if (resumedThisInstance.has(todoId) && clock() - instanceStartedAt < RELOAD_STORM_MS) hostDb.refundPendingSettleAttempt(todoId);
+          hostDb.appendTimeline(uid, pf, todoId, GATE_RELOAD_LINE, "orchestrator");
+          log?.warn?.(`\u63D2\u4EF6\u91CD\u8F7D\u4E2D\u6B62\u4E86 #${number} \u7684\u6D4B\u8BD5\u95E8\u7981\uFF0C\u5F85\u7ED3\u7B97\u5DF2\u4FDD\u7559\uFF0C\u91CD\u8F7D\u540E\u91CD\u8DD1`, { todoId });
+        } catch (err) {
+          log?.warn?.(`dispose: \u5199\u5F85\u7ED3\u7B97\u8BB0\u5F55\u5931\u8D25\uFF1A${err?.message || String(err)}`, { todoId });
+        }
+      }
+    }
     disposed = true;
     pendingSettles.clear();
     disposeController.abort();
@@ -26353,6 +27821,32 @@ Fix the issues in the worktree and re-run tests.`,
     emitUpdated(run, `todo.diff.refreshed:${todo.id}`);
     return db.getTodo(userId, profile, todo.id);
   }
+  function messageEventRowKind(event) {
+    const data = event?.data && typeof event.data === "object" ? event.data : {};
+    const layers = [
+      data,
+      data.payload,
+      data.subject,
+      data.message,
+      data.chat,
+      data.chat?.subject,
+      data.chat?.summary,
+      data.summary,
+      event?.payload,
+      event?.subject,
+      event?.summary,
+      event?.message
+    ].filter((o2) => o2 && typeof o2 === "object");
+    const str = (v) => typeof v === "string" ? v.trim() : "";
+    let role = "";
+    for (const o2 of layers) {
+      const r2 = str(o2.role) || str(o2.content_role) || str(o2.display_role);
+      if (r2 === "tool") return "tool";
+      if (str(o2.tool_call_id) || str(o2.toolCallId) || str(o2.call_id) || str(o2.tool_name) || str(o2.toolName) || str(o2.tool)) return "tool";
+      if (r2 && !role) role = r2;
+    }
+    return role ? "other" : "unknown";
+  }
   function readHostEventFields(event) {
     const data = event?.data && typeof event.data === "object" ? event.data : {};
     const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
@@ -26581,15 +28075,26 @@ Fix the issues in the worktree and re-run tests.`,
     if (type === "chat.message.created") {
       const matchedTopic = db.findTopicBySessionId(sessionId);
       if (matchedTopic) {
-        const added = await syncChiefTranscript(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, false);
+        const direct = ingestChiefMessageEvent(run, matchedTopic, event);
+        const added = direct.handled ? direct.added : await syncChiefTranscript(run, matchedTopic.userId, matchedTopic.profile, matchedTopic.topicId, false);
         if (added) emitActivityThrottled(run, `msg:${sessionId}`, `chief.msg:${matchedTopic.topicId}`, 300);
         if (!chiefLoopStopped.has(sessionId) && sessionActivity.get(sessionId)?.running) {
           await checkChiefLoop(run, matchedTopic, sessionId, chiefDescribeStreak.get(sessionId) || 0);
         }
+        return;
       }
+      if (messageEventRowKind(event) === "other") return;
+      const matchedTodo = REFUSED_TOOL_LOOP_STOP ? db.findTodoBySessionId(sessionId) : null;
+      if (matchedTodo) await checkWorkerRefusedToolLoop(run, matchedTodo, sessionId);
       return;
     }
     if (type === "chat.usage.updated" || type === "chat.run.usage.updated") {
+      const ctxTokens = contextReadingOfEvent(data, payload).context;
+      if (ctxTokens) {
+        lastContextTokens.delete(sessionId);
+        lastContextTokens.set(sessionId, ctxTokens);
+        if (lastContextTokens.size > 400) lastContextTokens.delete(lastContextTokens.keys().next().value);
+      }
       const u3 = data.usage || payload.usage || data.run_usage || data;
       const inp = Number(u3?.inputTokens ?? u3?.input_tokens ?? 0) || 0;
       const out = Number(u3?.outputTokens ?? u3?.output_tokens ?? 0) || 0;
@@ -26619,6 +28124,19 @@ Fix the issues in the worktree and re-run tests.`,
     }
   }
   function acceptRunEnd(run, { sessionId, type, data = {}, payload = {} }) {
+    if (type === "chat.run.completed") {
+      const endedTopic = db.findTopicBySessionId(sessionId);
+      if (endedTopic) {
+        try {
+          ingestChiefMessageEvent(run, endedTopic, { type, data, payload }, { runEnd: true, refStartAt: sessionActivity.get(sessionId)?.startedAt || 0 });
+        } catch (err) {
+          try {
+            log?.warn?.("Chief reply from the run-end event not stored", { sessionId, error: String(err?.message || err).slice(0, 200) });
+          } catch {
+          }
+        }
+      }
+    }
     activeChiefRuns.delete(sessionId);
     chiefToolCalls.delete(sessionId);
     openToolCalls.delete(sessionId);
@@ -26672,7 +28190,12 @@ Fix the issues in the worktree and re-run tests.`,
         requestChiefSettle(userId, profile, topicId);
       }
       emitUpdated(run, `chief.ended:${topicId}`);
-      return { kind: "chief", sessionId, type, outcome, errorText, model, userId, profile, topicId };
+      const wakes = takeInFlightWakes(topicId, sessionId);
+      const failureFields = outcome === "failed" ? chiefFailureFields(data, payload) : [];
+      const endReading = contextReadingOfEvent(data, payload);
+      const contextTokens = endReading.context || lastContextTokens.get(sessionId) || 0;
+      lastContextTokens.delete(sessionId);
+      return { kind: "chief", sessionId, type, outcome, errorText, model, userId, profile, topicId, wakes, failureFields, contextTokens, inputTokens: endReading.input };
     }
     const matchedTodo = db.findTodoBySessionId(sessionId);
     if (matchedTodo) {
@@ -26699,9 +28222,18 @@ Fix the issues in the worktree and re-run tests.`,
       const { userId, profile, topicId } = job;
       if (!db.getTopic(userId, profile, topicId)) return;
       const matchedTopic = { userId, profile, topicId };
+      if (job.contextTokens || job.inputTokens) await recordChiefContext(run, { userId, profile, topicId, sessionId, contextTokens: job.contextTokens || 0, inputTokens: job.inputTokens || 0 }).catch(() => null);
       if (outcome === "failed") {
-        await handleChiefFailureWithFailover(run, userId, profile, topicId, errorText);
+        const failure = errorText ? { text: errorText, detailMissing: false } : await describeChiefFailure(run, job);
+        if (!errorText) noteChiefFailureDetail(userId, profile, topicId, job.wakes || [], failure);
+        const retried = await handleChiefFailureWithFailover(run, userId, profile, topicId, failure.text);
+        if (retried) {
+          if (job.wakes?.length) wakeInFlight.set(topicId, { sessionId: "", wakes: job.wakes });
+        } else {
+          settleFailedWakes(run, job.wakes || [], failure.text);
+        }
       } else {
+        if (outcome !== "failed") forgetWakeRetries(job.wakes || []);
         const newerRun = Boolean(sessionActivity.get(sessionId)?.running) || launchingTopics.has(topicId);
         await syncChiefTranscript(run, userId, profile, topicId, !newerRun);
         await auditChiefRepoMutation(run, userId, profile, topicId);
@@ -27051,7 +28583,7 @@ Fix the issues in the worktree and re-run tests.`,
       autoHealInFlight = false;
     }
   }
-  async function healStalledReview(run, userId, profile, todoId, sid, why) {
+  async function healStalledReview(run, userId, profile, todoId, sid, why, texts = null) {
     if (settlingTodos.has(todoId) || reviewLaunchInFlight(todoId)) return false;
     const seen = db.getTodo(userId, profile, todoId);
     if (!seen || seen.phase !== "reviewing" || seen.reviewSessionId !== sid) return false;
@@ -27066,10 +28598,10 @@ Fix the issues in the worktree and re-run tests.`,
       const cur = db.getTodo(userId, profile, todoId);
       if (!cur || cur.phase !== "reviewing" || cur.reviewSessionId !== sid) return false;
       writeReviewBackToGate(run, userId, profile, cur, {
-        note: `\u5BA1\u67E5\u7591\u4F3C\u5361\u4F4F\uFF08${why}\uFF09\uFF0C\u5DF2\u505C\u6B62\u8BE5\u5BA1\u67E5\u5E76\u56DE\u5230\u5F85\u5408\u5E76\u5173\u53E3\uFF0C\u6CA1\u6709\u5199\u5165\u4EFB\u4F55\u5BA1\u67E5\u7ED3\u8BBA\uFF1B\u53EF\u91CD\u65B0\u6D3E\u53D1\u5BA1\u67E5\u3002`,
-        line: `\u5BA1\u67E5\u7591\u4F3C\u5361\u4F4F\uFF08${why}\uFF09\uFF0C\u5DF2\u81EA\u52A8\u56DE\u5230\u5F85\u5408\u5E76\u5173\u53E3\uFF0C\u5BA1\u67E5\u7ED3\u8BBA\u6E05\u7A7A`,
+        note: texts?.note || `\u5BA1\u67E5\u7591\u4F3C\u5361\u4F4F\uFF08${why}\uFF09\uFF0C\u5DF2\u505C\u6B62\u8BE5\u5BA1\u67E5\u5E76\u56DE\u5230\u5F85\u5408\u5E76\u5173\u53E3\uFF0C\u6CA1\u6709\u5199\u5165\u4EFB\u4F55\u5BA1\u67E5\u7ED3\u8BBA\uFF1B\u53EF\u91CD\u65B0\u6D3E\u53D1\u5BA1\u67E5\u3002`,
+        line: texts?.line || `\u5BA1\u67E5\u7591\u4F3C\u5361\u4F4F\uFF08${why}\uFF09\uFF0C\u5DF2\u81EA\u52A8\u56DE\u5230\u5F85\u5408\u5E76\u5173\u53E3\uFF0C\u5BA1\u67E5\u7ED3\u8BBA\u6E05\u7A7A`,
         clearRun: true,
-        event: "stall_healed"
+        event: texts?.event || "stall_healed"
       });
       return true;
     } finally {
@@ -27117,6 +28649,10 @@ Fix the issues in the worktree and re-run tests.`,
     emitUpdated(run, `chief.stale-ended:${topic.id}`);
   }
   async function reconcileActiveRuns(run) {
+    const resumedSettles = await resumePendingSettles(run).catch((err) => {
+      if (!disposed) log?.warn?.("Pending settle resume failed", { error: String(err?.message || err).slice(0, 300) });
+      return 0;
+    });
     const {
       activeTodos,
       mergingTodosRows = [],
@@ -27124,8 +28660,9 @@ Fix the issues in the worktree and re-run tests.`,
       recentTopics = [],
       topicsWithQueue = []
     } = db.listActiveRuntimeItems();
-    let syncedCount = 0;
+    let syncedCount = resumedSettles;
     const checkedTopicIds = /* @__PURE__ */ new Set();
+    const probedTopicIds = /* @__PURE__ */ new Set();
     const topicQueueIds = new Set(topicsWithQueue.map((t2) => t2.id));
     const candidateTopics = [...activeTopics];
     for (const rt2 of [...recentTopics, ...topicsWithQueue]) {
@@ -27159,6 +28696,7 @@ Fix the issues in the worktree and re-run tests.`,
         if (decision === "skip-fresh") runFlagUnknownSince.delete(tp.id);
         continue;
       }
+      probedTopicIds.add(tp.id);
       const probe = await probeSessionWorking(run, sid, { timeoutMs: RECONCILE_PROBE_MS });
       if (!probe.known) {
         topicIdleProbes.delete(tp.id);
@@ -27246,6 +28784,10 @@ Fix the issues in the worktree and re-run tests.`,
       }
       const sid = todo.phase === "reviewing" ? todo.reviewSessionId : todo.buildSessionId;
       if (!sid) continue;
+      if (SETTLE_RESUME) {
+        const pending = db.getPendingSettle(todo.id);
+        if (pending && !ownPendingRows.has(todo.id) && pendingRoundOpen(pending, todo)) continue;
+      }
       if (todo.phase === "building" && gateInFlightFor(todo.id)) continue;
       if (!unlaunchedReview && todoProbeDecision({ lastEventAt: hostEventAt.get(sid) || 0, now: clock() }) !== "probe") {
         const lastSync = liveChatSyncedAt.get(todo.id) || 0;
@@ -27304,6 +28846,22 @@ Fix the issues in the worktree and re-run tests.`,
     }
     syncedCount += escalateStaleChiefQuestions(run);
     syncedCount += remindStaleChiefGates(run);
+    syncedCount += await retryDueChiefWakes(run).catch((err) => {
+      log?.warn?.("Chief wake retry failed", { error: String(err?.message || err).slice(0, 300) });
+      return 0;
+    });
+    syncedCount += await sweepStuckChiefGates(run).catch((err) => {
+      log?.warn?.("Chief gate resweep failed", { error: String(err?.message || err).slice(0, 300) });
+      return 0;
+    });
+    syncedCount += await sweepStalledWorkerCards(run).catch((err) => {
+      log?.warn?.("Chief stall resweep failed", { error: String(err?.message || err).slice(0, 300) });
+      return 0;
+    });
+    syncedCount += await catchUpChiefTopics(run, { skipTopicIds: probedTopicIds }).catch((err) => {
+      log?.warn?.("Chief catch-up sync failed", { error: String(err?.message || err).slice(0, 300) });
+      return 0;
+    });
     const drainedTodos = await drainQueuedTodos(run, run.identity.userId, run.identity.profile);
     if (drainedTodos > 0) syncedCount += drainedTodos;
     const triggeredSchedules = await tickDueSchedules(run);
@@ -27741,6 +29299,16 @@ Fix the issues in the worktree and re-run tests.`,
       retentionRunning = false;
     }
   }
+  function auditTopicSeq(run) {
+    const { userId, profile } = run.identity;
+    const audit = db.auditTopicSeq({ userId, profile });
+    const heal = typeof db.getLastTopicSeqSelfHeal === "function" ? db.getLastTopicSeqSelfHeal() : { enabled: false, healed: [], writes: 0 };
+    return {
+      checkedTopics: audit.checkedTopics,
+      topics: audit.topics,
+      selfHeal: { enabled: Boolean(heal.enabled), healedTopics: (heal.healed || []).length, writes: Number(heal.writes || 0) }
+    };
+  }
   function getRetentionStatus(_run) {
     const st = db.getRetentionStatus();
     const out = {
@@ -27775,10 +29343,12 @@ Fix the issues in the worktree and re-run tests.`,
     getSystemConfigView,
     getHostCapabilities,
     getRetentionStatus,
+    auditTopicSeq,
     runRetentionIfDue: disposedSafe("\u4FDD\u7559\u6E05\u7406", runRetentionIfDue),
     setStartupCheck,
     getModelCatalog,
     readHostMemory,
+    chiefHostMemorySnippet,
     getGithubAuthStatus,
     startGithubDeviceAuth,
     saveGithubToken,
@@ -27844,6 +29414,10 @@ Fix the issues in the worktree and re-run tests.`,
     promoteTopicQueueItem,
     stopTopicRun,
     syncChiefTranscript,
+    syncChiefTranscriptDetailed,
+    sweepStalledWorkerCards,
+    resumePendingSettles,
+    catchUpChiefTopics,
     saveLocalChiefReply,
     createTodo,
     // #97: topic / project ownership.
@@ -27865,6 +29439,11 @@ Fix the issues in the worktree and re-run tests.`,
     settleWorkerRun: disposedSafe("\u6784\u5EFA\u7ED3\u7B97", settleWorkerRun),
     askUserQuestion,
     maybeWakeChief,
+    // #179: read-only view of the automatic wake retry state of a topic + card (tests, diagnostics).
+    getChiefWakeRetryState: (topicId, todoId) => {
+      const e = wakeRetries.get(`${topicId}|${todoId}`);
+      return e ? { failures: e.failures, nextAt: e.nextAt, stopped: e.stopped, lastError: e.lastError, wakeKey: e.wake.wakeKey } : null;
+    },
     answerQuestion,
     confirmPlan,
     requestChanges,
@@ -29484,25 +31063,29 @@ function defaultAllowRoots(extra = []) {
   return [...new Set(out)];
 }
 var HERMES_CACHE_IMAGE_DIRS = /* @__PURE__ */ new Set(["scratch", "images", "screenshots"]);
+var HERMES_OUTPUT_DIRS = /* @__PURE__ */ new Set(["workspace", "reports", "outputs", "images"]);
 function isPreviewImage(p2) {
   const mime = mimeForPath(p2);
   return mime.startsWith("image/") && extname2(String(p2 || "")).slice(1).toLowerCase() !== "svg";
 }
-function hermesCacheSegmentIndex(p2, allowRoots) {
-  if (!isPreviewImage(p2)) return -1;
+function hermesExemptSegmentIndex(p2, allowRoots) {
+  const image = isPreviewImage(p2);
+  const previewable = kindForPath(p2) !== "binary";
+  if (!image && !previewable) return -1;
   for (const root of allowRoots || []) {
     if (!within(p2, root) || p2 === root) continue;
     const rel = relative(root, p2).split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
-    if (rel.length >= 4 && rel[0] === ".hermes" && rel[1] === "cache" && HERMES_CACHE_IMAGE_DIRS.has(rel[2])) {
-      return String(root).split(/[\\/]+/).filter(Boolean).length;
-    }
+    if (rel[0] !== ".hermes") continue;
+    const cache2 = image && rel.length >= 4 && rel[1] === "cache" && HERMES_CACHE_IMAGE_DIRS.has(rel[2]);
+    const output = previewable && rel.length >= 3 && HERMES_OUTPUT_DIRS.has(rel[1]);
+    if (cache2 || output) return String(root).split(/[\\/]+/).filter(Boolean).length;
   }
   return -1;
 }
 function credentialDenyReason(p2, allowRoots = []) {
   const parts = String(p2 || "").split(/[\\/]+/).filter(Boolean);
   const dirs = parts.slice(0, -1).map((s) => s.toLowerCase());
-  const exempt = hermesCacheSegmentIndex(String(p2 || ""), allowRoots);
+  const exempt = hermesExemptSegmentIndex(String(p2 || ""), allowRoots);
   for (let i = 0; i < dirs.length; i++) {
     if (i === exempt) continue;
     if (DENY_SEGMENTS.has(dirs[i])) return "\u51FA\u4E8E\u5B89\u5168\u8003\u8651\uFF0C\u4E0D\u5141\u8BB8\u9884\u89C8\u5BC6\u94A5/\u51ED\u8BC1\u76EE\u5F55\u4E2D\u7684\u6587\u4EF6";
@@ -29596,7 +31179,31 @@ function withAbortRecord(orchestrator, name, handler) {
     }
   };
 }
-function registerAllRpcs(ctx, contract2, orchestrator) {
+var HELD_TRACE_MAX_ENTRIES = 50;
+var HELD_TRACE_MAX_SCOPES = 16;
+function createHeldReplyTraceStore() {
+  const scopes = /* @__PURE__ */ new Map();
+  const keyOf = (run) => `${Number(run?.identity?.userId ?? 0)}:${String(run?.identity?.profile || "default")}`;
+  return {
+    record(run, entry) {
+      const key = keyOf(run);
+      const list = scopes.get(key) || [];
+      scopes.delete(key);
+      list.push({ ...entry });
+      if (list.length > HELD_TRACE_MAX_ENTRIES) list.splice(0, list.length - HELD_TRACE_MAX_ENTRIES);
+      scopes.set(key, list);
+      while (scopes.size > HELD_TRACE_MAX_SCOPES) scopes.delete(scopes.keys().next().value);
+      return list.length;
+    },
+    read(run) {
+      return (scopes.get(keyOf(run)) || []).slice(-HELD_TRACE_MAX_ENTRIES).map((e) => ({ ...e }));
+    },
+    clear() {
+      scopes.clear();
+    }
+  };
+}
+function registerAllRpcs(ctx, contract2, orchestrator, heldTrace = createHeldReplyTraceStore()) {
   const registerRpc2 = (c3, k2, name, handler) => registerRpc(c3, k2, name, withAbortRecord(orchestrator, name, handler));
   return [
     ctx.extensions.rpc.register("get-state", withAbortRecord(orchestrator, "get-state", async (input, run) => {
@@ -29612,6 +31219,7 @@ function registerAllRpcs(ctx, contract2, orchestrator) {
     })),
     registerRpc2(ctx, contract2, "get-host-capabilities", async (_input, run) => orchestrator.getHostCapabilities(run)),
     registerRpc2(ctx, contract2, "get-retention-status", async (_input, run) => orchestrator.getRetentionStatus(run)),
+    registerRpc2(ctx, contract2, "audit-topic-seq", async (_input, run) => orchestrator.auditTopicSeq(run)),
     registerRpc2(ctx, contract2, "get-model-catalog", async (input, run) => orchestrator.getModelCatalog(run, input || {})),
     registerRpc2(ctx, contract2, "get-host-memory", async (_input, run) => orchestrator.readHostMemory(run)),
     registerRpc2(ctx, contract2, "github-auth-status", async (input, run) => orchestrator.getGithubAuthStatus(run, input || {})),
@@ -29622,6 +31230,11 @@ function registerAllRpcs(ctx, contract2, orchestrator) {
     registerRpc2(ctx, contract2, "upload-chat-file", async (input, run) => orchestrator.uploadChatFile(run, input)),
     registerRpc2(ctx, contract2, "complete-onboarding", async (input, run) => orchestrator.completeOnboarding(run, input || {})),
     registerRpc2(ctx, contract2, "sync-topic-session", async (input, run) => orchestrator.syncTopicSession(run, input || {})),
+    registerRpc2(ctx, contract2, "record-held-reply-trace", async (input, run) => ({ size: heldTrace.record(run, input.entry) })),
+    registerRpc2(ctx, contract2, "get-held-reply-trace", async (_input, run) => ({
+      entries: heldTrace.read(run),
+      retryScheduleEnabled: ctx.config?.heldReplyRetrySchedule !== false
+    })),
     registerRpc2(ctx, contract2, "save-local-chief-reply", async (input, run) => orchestrator.saveLocalChiefReply(run, input)),
     registerRpc2(ctx, contract2, "get-topic-context", async (input, run) => orchestrator.getTopicContext(run, input)),
     registerRpc2(ctx, contract2, "begin-topic-compress", async (input, run) => orchestrator.beginTopicCompress(run, input)),
@@ -29758,6 +31371,8 @@ function apply(ctx) {
     buildStallWarnMs: ctx.config?.buildStallWarnMs,
     buildStallHealMs: ctx.config?.buildStallHealMs,
     buildStallCooldownMs: ctx.config?.buildStallCooldownMs,
+    // #183 C: startup self-heal of buried chief replies (default on).
+    topicSeqSelfHeal: ctx.config?.topicSeqSelfHeal,
     log: ctx.log
   });
   const orchestrator = createOrchestrator({

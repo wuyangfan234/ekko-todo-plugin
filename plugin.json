@@ -1,7 +1,7 @@
 {
   "id": "ekko-todo",
   "name": "Ekko ToDo",
-  "version": "0.9.89",
+  "version": "0.9.92",
   "repository": "https://github.com/wuyangfan234/ekko-todo-plugin",
   "apiVersion": 1,
   "icon": "assets/logo.png",
@@ -254,6 +254,123 @@
         "description": "P0-1: settle the end of a host run (transcript copy, test gate, review, next turn) in the run-end scheduler action instead of inside the 120 s event callback. false = rollback to settling inside the callback.",
         "default": true
       },
+      "refusedToolLoopStop": {
+        "type": "boolean",
+        "description": "#173: stop the run of a Chief, build or review session whose model keeps sending one tool that is refused every time (tool result exactly {\"error\": \"...\"}, refusedToolStreakLimit times in a row with no other tool in between). A build goes back to todo, a review back to the merge gate. false = rollback (nothing is stopped for this reason).",
+        "default": true
+      },
+      "refusedToolStreakLimit": {
+        "type": "integer",
+        "description": "#173: refusals of one tool in a row that stop the run when refusedToolLoopStop is on. Arguments are not compared.",
+        "default": 3,
+        "minimum": 2,
+        "maximum": 20
+      },
+      "chiefWakeRetry": {
+        "type": "boolean",
+        "description": "#179: when a Chief run started by a card wake fails (and no model failover retries it), give the wake key back and send the wake again after 30 s, then 120 s; the third failure in a row stops and writes a topic message and a card timeline line. A user message, message_todo or a new build start clears the count. false = rollback (a failed wake run ends the wake, as before).",
+        "default": true
+      },
+      "chiefGateResweepMinutes": {
+        "type": "integer",
+        "description": "#179: minutes a card may wait unchanged at a Chief gate (phase review / confirm, gateOwner chief) of an AUTO topic whose Chief is idle (not running, not launching, empty queue) before its Chief is woken again by the reconcile pass. No phase or gate field is written. 0 = off.",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 1440
+      },
+      "chiefGateResweepMax": {
+        "type": "integer",
+        "description": "#179: wakes the gate resweep sends for one gate (phase, gateKind, snapshotSha) before it stops and writes one timeline line saying so.",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 10
+      },
+      "chiefContextRotatePct": {
+        "type": "integer",
+        "description": "#178: percent of the context window (the window the host declares for the Chief session's model via GET /api/studio/sessions/context-length) at which the next Chief turn of a topic goes to a fresh Chief session (same agent and model config) that starts with a carry pack (charter, topic brief, plugin memory, the topic's active cards, excerpts of the newest topic messages); the old session is archived, not deleted. Judged only between turns, from the host's own contextTokens at the end of the previous turn. No declared window = never rotated. 0 = off (rollback).",
+        "default": 65,
+        "minimum": 0,
+        "maximum": 95
+      },
+      "chiefContextRotateTokens": {
+        "type": "integer",
+        "description": "#178: optional absolute trigger in tokens: the Chief session is also rotated when its context number reaches this many tokens (still only with a declared window, and only when chiefContextRotatePct is not 0). 0 = not used.",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 100000000
+      },
+      "chiefContextCarryMessages": {
+        "type": "integer",
+        "description": "#178: how many of the newest topic messages (user and Chief, the message of the turn itself excluded) the carry pack of a rotation summarises, one line of at most 160 characters each.",
+        "default": 6,
+        "minimum": 1,
+        "maximum": 20
+      },
+      "chiefEventIngest": {
+        "type": "boolean",
+        "description": "#181 (A): write the message a Chief-session event carries (chat.message.created, and the reply of chat.run.completed: role, text, host message id) into the topic from the event, idempotent by host message id; the transcript is read only when the event carries no usable text (no text, no host id, or a text the host cut). A tool-result event writes nothing and reads nothing. false = rollback (every message event reads the transcript, as before).",
+        "default": true
+      },
+      "transcriptSyncNotice": {
+        "type": "boolean",
+        "description": "#181 (B): a failed Chief transcript read (the host rejected the call, or the answer was too large) writes one system line in the topic, at most once per hour per topic; a good read in between ends the failing state but not that hour. Every failure is logged (once a minute per session) either way. A host without sessions.messages is logged only; a call that succeeds with an empty answer is logged once, no line. Only an unmistakable size error (413, 'too large', string length, 'exceed' next to size/length/bytes/limit of N) counts as too large; anything unclear is a plain failure (fail-safe: too large triggers a rotation). false = log only.",
+        "default": true
+      },
+      "chiefCatchUpSync": {
+        "type": "boolean",
+        "description": "#181 (C): the reconcile pass reads the host's message_count of live Chief sessions (sessions.get), idle topics included, and reads the transcript only when it grew since the last good sync (or after a reload); at most 3 topics per pass, each at most once a minute; topics the same pass already probed are skipped. false = off.",
+        "default": true
+      },
+      "chiefRotateOnOversizedTranscript": {
+        "type": "boolean",
+        "description": "#181 (D): a Chief session whose transcript is too large to read (the call was refused as too large, or the host ignored limit and answered with at least transcriptOversizedRows rows) is rotated before its next turn through the #178 path, whatever its context percent. false = off.",
+        "default": true
+      },
+      "chiefRotateOnWindowOverflow": {
+        "type": "boolean",
+        "description": "#181 (D): OPT-IN, default off. A Chief run whose input tokens (inputTokens / input_tokens / promptTokens / prompt_tokens) exceed the context window the host declares rotates the session before its next turn through the #178 path. The meaning of summary.input_tokens is unproven (one call, or the sum of all calls of a run as #178 states — as a sum, 10 calls x 20k would rotate a session at 15 % context); capture one real chat.run.completed event and confirm it before turning this on. Independent of chiefContextRotatePct (per-call contextTokens only). No declared window = no judgment.",
+        "default": false
+      },
+      "chiefRotateOnMessageCount": {
+        "type": "integer",
+        "description": "#181 (D): the Chief session is rotated before its next turn through the #178 path when the host's message_count of that session (sessions.get, read at the rotation check before each turn; 3 s budget) is at or above this number. Topic line: '旧会话已累积 N 条消息，已换新会话继续；旧会话已归档。'. A host that gives no message_count = no judgment. Unit: messages. 0 = off.",
+        "default": 600,
+        "minimum": 0,
+        "maximum": 1000000
+      },
+      "transcriptOversizedRows": {
+        "type": "integer",
+        "description": "#181 (D): rows in one transcript page, asked for 80, from which a host that ignores limit counts the session as too large to keep reading.",
+        "default": 400,
+        "minimum": 50,
+        "maximum": 100000
+      },
+      "chiefBuildingResweepMinutes": {
+        "type": "integer",
+        "description": "#181 (E): minutes a building / reviewing card (gate not the user's) of an AUTO topic may stay unchanged while its worker session is not working (no host event in that time and the host says idle) and its Chief is idle, before the reconcile pass wakes the Chief (reason stall_resweep). Uses the #179 time-bucketed key and chiefGateResweepMax per round (phase, session, run id). No phase or gate field is written. 0 = off.",
+        "default": 15,
+        "minimum": 0,
+        "maximum": 1440
+      },
+      "settleResumeOnReload": {
+        "type": "boolean",
+        "description": "#181 (F): a worker-run settle cut off by a plugin reload is not lost. A pending_settles row is written before the test gate starts (stage gate; finalize while the result is written); dispose keeps it and writes '门禁被插件重载中止，重载后重跑' on the card; an aborted gate (rc=130) is never written as a test result; the next instance resumes the settle in its first reconcile pass; each resume is claimed in the database and one card can be claimed at most once per 10 s, so reloads within 10 s or two live instances resume it once (a resume cut off by a reload within 10 s gives its attempt back); at most 3 attempts and within 24 h, then one timeline line says why it stopped. false = off (old behaviour: the result is dropped and only the stall watchdog revives the card).",
+        "default": true
+      },
+      "repeatFailedToolHintLimit": {
+        "type": "integer",
+        "description": "#178: one tool called with the same arguments (argument hash) failing this many times in a row (tool result with a JSON error string, is_error, or a failed status; a thrown or timed-out call counts) makes the next Chief turn of the topic start with a hint to change arguments, change tool or ask the user. Any non-failed result or other arguments start the count again. 0 = off.",
+        "default": 2,
+        "minimum": 0,
+        "maximum": 20
+      },
+      "repeatFailedToolStopLimit": {
+        "type": "integer",
+        "description": "#178: the same streak this long stops the run of a Chief, build or review session through the #173 path (refusedToolLoopStop switch and its cooldown apply). Exact #173 refusal rows ({\"error\": \"...\"} only) are left to refusedToolStreakLimit. 0 = off; otherwise at least 2.",
+        "default": 3,
+        "minimum": 0,
+        "maximum": 20
+      },
       "runFlagStaleMs": {
         "type": "integer",
         "description": "P0-3: milliseconds a Chief running flag may stay on while every host probe answers unknown and the session sends no event, before it is ended.",
@@ -286,6 +403,16 @@
         "default": 300000,
         "minimum": 60000,
         "maximum": 3600000
+      },
+      "topicSeqSelfHeal": {
+        "type": "boolean",
+        "description": "#183 C: on plugin load, re-sequence a topic by message time when its last Chief reply sits more than 20 rows before the newest row with a user message after it, and add a system notice. A normal topic is never written. false = only the read-only audit-topic-seq RPC.",
+        "default": true
+      },
+      "heldReplyRetrySchedule": {
+        "type": "boolean",
+        "description": "#182 A: while a streamed Chief reply waits for its saved copy, the page re-syncs at 2.5, 6, 10, 15, 22, 30, 40, 55, 70 and 85 s after the turn ended and stops at the first saved hit. false = rollback to the legacy two retries (2.5 s, 6 s).",
+        "default": true
       },
       "retentionEnabled": {
         "type": "boolean",
