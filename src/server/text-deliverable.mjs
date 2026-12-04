@@ -59,7 +59,7 @@ const HINTS = {
 }
 
 // The last sentence of the reply: what follows the last 。！!？? or line break before the end.
-function lastSentence(text) {
+export function lastSentence(text) {
   const t = String(text || '').trim().replace(/[。！!？?…\s]+$/, '')
   const cut = Math.max(t.lastIndexOf('。'), t.lastIndexOf('！'), t.lastIndexOf('!'), t.lastIndexOf('？'), t.lastIndexOf('?'), t.lastIndexOf('\n'))
   return t.slice(cut + 1)
@@ -76,12 +76,32 @@ const MEASURED = [HTTP_STATUS, REQUEST_ANSWER, EXIT_CODE, CHECK_RESULT]
 // the reader. Looked at per small clause: only the closing clause can make it so, and never when the
 // sentence states the worker's own plan. (The first version tested the whole sentence, so "初步分析已完成，
 // 接下来我将去读 X" passed on 已完成.)
-function statesResultOrAdvice(sentence) {
+export function statesResultOrAdvice(sentence) {
   if (OWN_PLAN.test(sentence)) return false
   const parts = clauses(sentence)
   const tail = parts[parts.length - 1] || ''
   if (ADVICE_LEAD.test(tail)) return true
   return RESULT_MARK.test(tail) && !FUTURE_WORD.test(sentence)
+}
+
+/**
+ * #205: whether a reply ends with the worker's OWN next step ("接下来我去改 X。"), i.e. the worker handed the
+ * round back before doing what it just announced. Stricter than rule 2 of judgeTextDeliverable, because it is
+ * asked of a round that DID produce changes and a wrong yes costs a needless rerun:
+ *   - a reply that ends with a question mark is a question to the reader, never an intent;
+ *   - `endsWithIntent` must hold and the last sentence must not state a result or advise the reader
+ *     (`statesResultOrAdvice`), as in rule 2;
+ *   - and the last sentence must name the plan itself (`OWN_PLAN`: 我将 / 我会 / 让我 / I'll …) or a future word
+ *     (`FUTURE_WORD`: 接下来 / 下一步 / 稍后 / 准备 …). A bare connective is not enough: "测试通过，然后提交了
+ *     abc1234。" trips `endsWithIntent` on 然后 and is a report.
+ */
+export function endsWithOwnIntent(text) {
+  const t = String(text || '').trim()
+  if (!t || /[？?]$/.test(t)) return false
+  if (!endsWithIntent(t)) return false
+  const sentence = lastSentence(t)
+  if (statesResultOrAdvice(sentence)) return false
+  return OWN_PLAN.test(sentence) || FUTURE_WORD.test(sentence)
 }
 
 export function hasConcreteReference(text) {

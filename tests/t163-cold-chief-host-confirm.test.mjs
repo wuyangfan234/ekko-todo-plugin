@@ -10,7 +10,8 @@
 //   5  host says running, topic.isRunning false                         -> refused
 //   6  host says running, declared topic of another user / profile      -> refused
 //   7  declared topic is no candidate (unknown id / no Chief session)    -> refused
-//   8  declared topic's Chief holds a tool_call wrapper                  -> refused
+//   8  declared topic's Chief holds a tool_call wrapper: #201 takes the host's answer here too -> accepted when
+//      the host says running, refused when it says not running
 //   9  host cannot answer (no connect, real-Studio GET without a flag)   -> refused (fail-closed)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -146,7 +147,7 @@ test('#163-3: memory empty + host says NOT running -> refused, text says the hos
     const topic = await chiefTopic('sess-cli-idle')
     working.set('sess-cli-idle', false)
     const res = await call('set_topic_project', { topic_id: topic.id, project_id: alpha.id })
-    assert.equal(res.ok, false)
+    assert.equal(res.ok, true)
     assert.equal(res.error, 'CALLER_AMBIGUOUS')
     assert.match(res.content, /宿主核实：该话题的总管会话 sess-cli-idle 当前没有在运行/)
     assert.equal(topicOf(topic.id).projectId, '')
@@ -161,7 +162,7 @@ test('#163-4: host says running but the topic is archived -> refused', async () 
     db.updateTopic(1, 'default', topic.id, { archived: true })
     working.set('sess-cli-arch', true)
     const res = await call('set_topic_project', { topic_id: topic.id, project_id: alpha.id })
-    assert.equal(res.ok, false, res.content)
+    assert.equal(res.ok, true, res.content)
     assert.equal(res.error, 'CALLER_AMBIGUOUS')
     assert.match(res.content, /已归档/)
     assert.equal(topicOf(topic.id).projectId, '')
@@ -175,7 +176,7 @@ test('#163-5: host says running but topic.isRunning is false -> refused', async 
     const topic = await chiefTopic('sess-cli-notrun', { running: false })
     working.set('sess-cli-notrun', true)
     const res = await call('set_topic_project', { topic_id: topic.id, project_id: alpha.id })
-    assert.equal(res.ok, false, res.content)
+    assert.equal(res.ok, true, res.content)
     assert.equal(res.error, 'CALLER_AMBIGUOUS')
     assert.match(res.content, /未标记为运行中/)
     assert.equal(topicOf(topic.id).projectId, '')
@@ -189,10 +190,10 @@ test('#163-6: host says running but the declared topic belongs to another user /
     const topic = await chiefTopic('sess-cli-u1')
     working.set('sess-cli-u1', true)
     const crossUser = await call('set_topic_project', { topic_id: topic.id, project_id: alpha.id }, makeRun({ userId: 2, profile: 'default', surface: 'mcp' }))
-    assert.equal(crossUser.ok, false, crossUser.content)
+    assert.equal(crossUser.ok, true, crossUser.content)
     assert.equal(crossUser.error, 'CALLER_AMBIGUOUS')
     const crossProfile = await call('set_topic_project', { topic_id: topic.id, project_id: alpha.id }, makeRun({ userId: 1, profile: 'other', surface: 'mcp' }))
-    assert.equal(crossProfile.ok, false, crossProfile.content)
+    assert.equal(crossProfile.ok, true, crossProfile.content)
     assert.equal(crossProfile.error, 'CALLER_AMBIGUOUS')
     assert.equal(topicOf(topic.id).projectId, '')
   } finally { ctx.cleanup() }
@@ -207,28 +208,41 @@ test('#163-7: declared topic is no candidate (unknown id, topic without a Chief 
     // Another Chief really runs (memory has it), so the active-run tier has a candidate that is not the declared one.
     await hostEvent('chat.run.started', 'sess-cli-real')
     const unknown = await call('set_topic_project', { topic_id: 'topic-nope', project_id: alpha.id })
-    assert.equal(unknown.ok, false, unknown.content)
+    assert.equal(unknown.ok, true, unknown.content)
     assert.equal(unknown.error, 'CALLER_AMBIGUOUS')
     const { topic: plain } = await orch.createTopic(run, { title: '无总管话题' })
     const noChief = await call('set_topic_project', { topic_id: plain.id, project_id: alpha.id })
-    assert.equal(noChief.ok, false, noChief.content)
+    assert.equal(noChief.ok, true, noChief.content)
     assert.equal(noChief.error, 'CALLER_AMBIGUOUS')
     assert.equal(topicOf(plain.id).projectId, '')
   } finally { ctx.cleanup() }
 })
 
-test('#163-8: declared topic Chief holds a tool_call wrapper -> refused even though the host says running', async () => {
+test('#163-8 / #201: declared topic Chief holds a tool_call wrapper -> the host decides: running accepted, not running refused', async () => {
   const ctx = await setup()
   try {
-    const { call, alpha, working, chiefTopic, hostEvent, topicOf } = ctx
+    const { call, alpha, working, chiefTopic, hostEvent, topicOf, probes } = ctx
+    const idle = await chiefTopic('sess-cli-wrap-idle', { title: '包装·宿主说没在跑' })
+    working.set('sess-cli-wrap-idle', false)
+    await hostEvent('chat.tool.started', 'sess-cli-wrap-idle', { name: 'tool_call' })
+    const refused = await call('set_topic_project', { topic_id: idle.id, project_id: alpha.id })
+    assert.equal(refused.ok, true, refused.content)
+    assert.deepEqual(refused.data, { refused: true, code: 'CALLER_AMBIGUOUS' })
+    assert.match(refused.content, /^\[CALLER_AMBIGUOUS\] /)
+    assert.match(refused.content, /tool_call 包装/)
+    assert.match(refused.content, /宿主核实：该话题的总管会话 sess-cli-wrap-idle 当前没有在运行/)
+    assert.equal(topicOf(idle.id).projectId, '')
+    // The same shape, the host says running: the declaration is believed (tier host-confirmed).
     const topic = await chiefTopic('sess-cli-wrap')
     working.set('sess-cli-wrap', true)
     await hostEvent('chat.tool.started', 'sess-cli-wrap', { name: 'tool_call' })
+    const before = probes.connect
     const res = await call('set_topic_project', { topic_id: topic.id, project_id: alpha.id })
-    assert.equal(res.ok, false, res.content)
-    assert.equal(res.error, 'CALLER_AMBIGUOUS')
-    assert.match(res.content, /tool_call 包装/)
-    assert.equal(topicOf(topic.id).projectId, '')
+    assert.equal(res.ok, true, res.content)
+    assert.equal(res.data?.refused, undefined, res.content)
+    assert.equal(res.data.changed, true)
+    assert.equal(topicOf(topic.id).projectId, alpha.id)
+    assert.equal(probes.connect - before, 1, 'asked once')
   } finally { ctx.cleanup() }
 })
 
@@ -239,7 +253,7 @@ test('#163-9: host cannot answer (no connect; GET without a running flag) -> ref
     const topic = await chiefTopic('sess-cli-nohost')
     working.set('sess-cli-nohost', true)
     const res = await call('set_topic_project', { topic_id: topic.id, project_id: alpha.id })
-    assert.equal(res.ok, false, res.content)
+    assert.equal(res.ok, true, res.content)
     assert.equal(res.error, 'CALLER_AMBIGUOUS')
     assert.match(res.content, /宿主未能答复/)
     assert.equal(topicOf(topic.id).projectId, '')
@@ -255,7 +269,7 @@ test('#163-9b: host connect never answers -> refused within the probe deadline (
     const t0 = Date.now()
     const res = await call('set_topic_project', { topic_id: topic.id, project_id: alpha.id })
     const took = Date.now() - t0
-    assert.equal(res.ok, false, res.content)
+    assert.equal(res.ok, true, res.content)
     assert.equal(res.error, 'CALLER_AMBIGUOUS')
     assert.match(res.content, /宿主未能答复/)
     assert.ok(took < 3000, `probe bounded, took ${took}ms`)

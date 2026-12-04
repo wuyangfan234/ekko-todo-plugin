@@ -202,6 +202,44 @@ export function confirmLaneCounts(cards, waitingTopics = []) {
   return { total, human, chief: total - human }
 }
 
+/**
+ * The AUTO line of the board head: one glance tells whether anything waits for the user. Pure.
+ *  - `autopilot`: the active topic's AUTO switch (undefined / null = no active topic → no line).
+ *  - `human`: cards and topic decisions that wait for the user; `chief`: cards at a Chief gate; `running`: cards
+ *    being built / reviewed / merged.
+ * Modes: 'attention' (something waits for the user; said in both AUTO states), 'calm' (AUTO on, nothing waits),
+ * 'manual' (AUTO off, nothing waits right now: every gate will come to the user).
+ */
+export function autoWatchSummary({ autopilot, human = 0, chief = 0, running = 0 } = {}) {
+  if (autopilot === undefined || autopilot === null) return null
+  const h = Math.max(0, Number(human) || 0)
+  const c = Math.max(0, Number(chief) || 0)
+  const r = Math.max(0, Number(running) || 0)
+  const flow = [r > 0 ? `${r} 个在执行` : '', c > 0 ? `${c} 个由总管跟进` : ''].filter(Boolean).join('，')
+  if (h > 0) {
+    return {
+      mode: 'attention',
+      label: `等你 ${h}`,
+      detail: '',
+      title: `有 ${h} 项在等你处理${flow ? `；另有 ${flow}` : ''}。点击跳到「${LANE_LABEL.confirm}」列。`,
+    }
+  }
+  if (autopilot) {
+    return {
+      mode: 'calm',
+      label: 'AUTO 值守中',
+      detail: flow ? '无需你处理' : '暂无任务在跑',
+      title: `本话题已开 AUTO：方案、返工、审查与合并由总管跟进${flow ? `（${flow}）` : ''}，现在没有需要你处理的事。只有部署放行、连续失败这类关口才会来找你。`,
+    }
+  }
+  return {
+    mode: 'manual',
+    label: 'AUTO 关',
+    detail: '关口等你确认',
+    title: '本话题没有开 AUTO：方案、审查退回与合并的每个关口都会停下来等你。在输入框工具条打开 AUTO 后改由总管跟进。',
+  }
+}
+
 /** 7-day visibility window for the done lane. Pure: caller injects `now` (ms); never reads Date.now(). */
 export const DONE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 

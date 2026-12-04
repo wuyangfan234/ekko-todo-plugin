@@ -41,7 +41,7 @@ import {
 import { resolveLaneModes, pickInitialLane, laneIndexFromScroll, PHONE_MAX_WIDTH } from '../layout.js'
 import { matchesQuery, normalizeSearchQuery, todoSearchFields } from '../../shared/search-text.mjs'
 import { groupItems, useWorkspaceSearch } from '../workspace-search.jsx'
-import { LANE_LABEL, confirmLaneCounts, doneLaneWindow, laneEmptyHint, laneEmptyView } from '../trust-view.js'
+import { LANE_LABEL, autoWatchSummary, confirmLaneCounts, doneLaneWindow, laneEmptyHint, laneEmptyView } from '../trust-view.js'
 import { CARD_MOTION, cardMotionProps, completionBurstCandidates, diffBoardTransitions, pickBurstOrigin, planCelebration, planLaneEntrance } from '../motion.js'
 import { useCardMotion } from '../use-card-motion.js'
 import { ConfettiLayer } from './ConfettiBurst.jsx'
@@ -1060,6 +1060,14 @@ export const KanbanBoard = memo(function KanbanBoard({
   }
   const laneCounts = Object.fromEntries(lanes.map(l => [l.col.id, l.totalInLane]))
   const attentionCounts = { ...laneCounts, confirm: lanes.find(l => l.col.id === 'confirm')?.humanCount || 0 }
+  // AUTO line of the board head (trust-view.autoWatchSummary): whether anything waits for the user right now.
+  const activeBoardTopic = activeTopicId ? topics.find(t => t.id === activeTopicId) : null
+  const autoWatch = autoWatchSummary({
+    autopilot: activeBoardTopic ? Boolean(activeBoardTopic.autopilot) : null,
+    human: attentionCounts.confirm,
+    chief: Math.max(0, (laneCounts.confirm || 0) - attentionCounts.confirm),
+    running: laneCounts.doing || 0,
+  })
 
   // Empty lanes fold into a rail when four open lanes do not fit, so lanes holding cards stay on screen.
   // A lane the user folded or reopened keeps that state; a phone shows one full-width lane per page.
@@ -1140,6 +1148,39 @@ export const KanbanBoard = memo(function KanbanBoard({
               <span>待处理 {attentionCounts.confirm}</span>
               <CaretRight size={11} weight="bold" />
             </button>
+          )}
+          {/* AUTO line: calm when nothing waits for the user. The amber jump pill above already says "待处理 N" on a
+              narrow board, so the attention form only shows where that pill does not. */}
+          {!isPhone && autoWatch && !(autoWatch.mode === 'attention' && boardWidth > 0 && boardWidth < 880) && (
+            autoWatch.mode === 'attention' ? (
+              <button
+                type="button"
+                className="ot-auto-watch is-attention"
+                onClick={() => {
+                  if (laneModes.confirm === 'rail') toggleCol('confirm')
+                  const target = gridRef.current?.querySelector?.('[data-testid="lane-confirm"]')
+                  target?.scrollIntoView?.({ behavior: 'smooth', inline: 'start', block: 'nearest' })
+                }}
+                title={autoWatch.title}
+                data-testid="board-auto-watch"
+                data-mode={autoWatch.mode}
+              >
+                <span className="ot-auto-watch-dot" aria-hidden="true" />
+                <span className="ot-auto-watch-label">{autoWatch.label}</span>
+              </button>
+            ) : (
+              <span
+                className={`ot-auto-watch is-${autoWatch.mode}`}
+                title={autoWatch.title}
+                role="status"
+                data-testid="board-auto-watch"
+                data-mode={autoWatch.mode}
+              >
+                <span className="ot-auto-watch-dot" aria-hidden="true" />
+                <span className="ot-auto-watch-label">{autoWatch.label}</span>
+                {autoWatch.detail && <span className="ot-auto-watch-detail">{autoWatch.detail}</span>}
+              </span>
+            )
           )}
         </div>
 
@@ -1271,6 +1312,7 @@ export const KanbanBoard = memo(function KanbanBoard({
                 <div
                   key={col.id}
                   className="ot-lane ot-lane--collapsed"
+                  data-attention={col.id === 'confirm' && humanCount > 0 ? 'true' : undefined}
                   data-testid={`lane-${col.id}`}
                 >
                   <button

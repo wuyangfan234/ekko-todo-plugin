@@ -1071,9 +1071,18 @@ test('v0.9.49: who holds the merge gate after a build is unchanged (shared rule 
     // holds the lock is dropped, and the gate owner of the round before would be read.
     await launched(ctx, todo.id, runIdBefore)
     commitWork(get(ctx, todo.id), 'feature side 2\n')
+    // #205: on an AUTO topic the first red gate goes back into the same session once (testGateAutoFix, default
+    // on); the card stays building. The second red result is the unchanged path this test is about.
+    const runIdRed = get(ctx, todo.id).buildRunId
+    atGate = await endTurn(ctx, todo.id)
+    assert.equal(atGate.phase, 'building')
+    assert.equal(atGate.evidence.testFixNudges, 1)
+    await launched(ctx, todo.id, runIdRed)
+    commitWork(get(ctx, todo.id), 'feature side 3\n')
     atGate = await endTurn(ctx, todo.id)
     assert.equal(atGate.phase, 'review')
     assert.equal(atGate.gateOwner, 'human')
+    assert.equal(atGate.evidence.testFixNudges, 1)
   } finally { ctx.cleanup() }
 })
 

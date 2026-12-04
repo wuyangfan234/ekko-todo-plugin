@@ -284,7 +284,7 @@ test('#97 list_todos: a Chief sees its own project by default, another project i
     assert.deepEqual(ids(await call('list_todos', { topic_id: topicA.id }, runFrom('sess-alpha'))), [a.id])
 
     const otherProject = await call('list_todos', { project_id: beta.id }, runFrom('sess-alpha'))
-    assert.equal(otherProject.ok, false, 'not an empty list')
+    assert.equal(otherProject.ok, true, 'not an empty list')
     assert.equal(otherProject.error, MISMATCH)
     assert.match(otherProject.content, /话题「甲项目话题」属于项目 alpha，不能查看项目 beta 的卡片/)
     assert.ok(otherProject.content.includes(`请到项目 beta 的话题「乙项目话题」（${topicB.id}）操作`))
@@ -317,7 +317,7 @@ test('#97 list_todos without a session id: the Chief that has the tool open is t
     await hostEvent('chat.run.started', 'sess-beta')
     const unknown = await call('list_todos', {})
     assert.equal(unknown.error, 'CALLER_AMBIGUOUS', 'fail-closed: nothing is listed for a caller that cannot be told apart')
-    assert.match(unknown.content, /^无法确定调用方话题，请显式传 topic_id/)
+    assert.match(unknown.content, /^\[CALLER_AMBIGUOUS\] 无法确定调用方话题，请显式传 topic_id/)
     await hostEvent('chat.tool.started', 'sess-beta', { name: 'mcp__ekko_todo__ekko_todo__list_utodos' })
     const scoped = await call('list_todos', {})
     assert.deepEqual(scoped.data.todos.map(t => t.id), [b.id], 'the Chief that started list_todos is the caller')
@@ -368,7 +368,7 @@ test('#97 guard: every tool that takes todo_id refuses a Chief of another projec
     for (const name of TODO_TOOLS) {
       for (const [session, phrase] of [['sess-alpha', '话题「甲项目话题」属于项目 alpha'], ['sess-loose', '话题「无项目话题」未归属任何项目']]) {
         const res = await call(name, inputFor(name, card.id, topicA.id), runFrom(session))
-        assert.equal(res.ok, false, `${name} from ${session}`)
+        assert.equal(res.ok, true, `${name} from ${session}`)
         assert.equal(res.error, MISMATCH, `${name} from ${session}: ${res.content || res.thrown}`)
         assert.ok(res.content.includes(`${phrase}，不能操作项目 beta 的卡片 #${card.number}`), `${name}: ${res.content}`)
         assert.ok(res.content.includes(`请到项目 beta 的话题「乙项目话题」（${topicB.id}）操作`), `${name} names the topic to use`)
@@ -481,7 +481,7 @@ test('#97 watch: a card is watched only from a topic of its project', async () =
     assert.throws(() => orch.watchTodoFromTopic(run, { topicId: loose.id, todoId: card.id }), /未归属任何项目，不能关注/)
     // The user's own call (no Chief) is refused as well: the rule is about the topic, not the caller.
     const viaTool = await call('watch_todos', { topic_id: topicA.id, todo_id: card.id, reason: '跨项目盯卡' })
-    assert.equal(viaTool.ok, false)
+    assert.equal(viaTool.ok, true)
     assert.equal(viaTool.error, MISMATCH)
     assert.deepEqual(db.getActiveWatchesForTodo(1, 'default', card.id).map(w => w.topicId), [topicB.id])
     assert.equal((await call('watch_todos', { topic_id: topicB.id, todo_id: card.id })).ok, true)
@@ -783,13 +783,13 @@ test('#97 adopt: a topic without cards stays without a project and every answer 
     })
     assert.equal('topicScopeReason' in snap.topics.find(t => t.id === topicB.id), false, 'absent on a topic that is in order')
     const listed = await call('list_todos', {}, runFrom('sess-empty'))
-    assert.equal(listed.ok, false)
+    assert.equal(listed.ok, true)
     assert.equal(listed.error, MISMATCH)
-    assert.match(listed.content, /^本话题还没有绑定项目：话题「空话题」未归属任何项目，看不到任何项目的卡片；请调用 set_topic_project /)
+    assert.match(listed.content, /^\[TOPIC_PROJECT_MISMATCH\] 本话题还没有绑定项目：话题「空话题」未归属任何项目，看不到任何项目的卡片；请调用 set_topic_project /)
     assert.equal(listed.data.topicScopeReason.code, 'no-project')
     const acted = await call('run_build', { todo_id: card.id }, runFrom('sess-empty'))
     assert.equal(acted.error, MISMATCH)
-    assert.match(acted.content, /^本话题还没有绑定项目：由你调用 set_topic_project 绑定到卡片所在的项目/)
+    assert.match(acted.content, /^\[TOPIC_PROJECT_MISMATCH\] 本话题还没有绑定项目：由你调用 set_topic_project 绑定到卡片所在的项目/)
     // A Chief whose project has no card gets a sentence, not a bare empty answer.
     const none = await call('list_todos', {}, runFrom('sess-alpha'))
     assert.equal(none.ok, true)
@@ -959,9 +959,9 @@ test('#97 fail-closed: one running Chief is the caller and is not refused; two p
     assert.equal(orch.resolveChiefCaller(run, 'run_build').ambiguous, true)
     for (const name of ['run_build', 'message_todo', 'update_todo', 'merge_build', 'complete_todo', 'cancel_build']) {
       const res = await call(name, inputFor(name, card.id, topicB.id))
-      assert.equal(res.ok, false, name)
+      assert.equal(res.ok, true, name)
       assert.equal(res.error, AMBIGUOUS, `${name}: ${res.content || res.thrown}`)
-      assert.match(res.content, /^无法确定调用方话题，请显式传 topic_id（参数 caller_topic_id/)
+      assert.match(res.content, /^\[CALLER_AMBIGUOUS\] 无法确定调用方话题，请显式传 topic_id（参数 caller_topic_id/)
       assert.ok(res.content.includes(`「甲项目话题」（${topicA.id}）`) && res.content.includes(`「乙项目话题」（${topicB.id}）`), 'the candidates are named')
     }
     const untouched = db.getTodo(1, 'default', card.id)
@@ -1116,10 +1116,10 @@ test('#108 caller_topic_id: a tool_call wrapper is no evidence of the tool — b
       const check = orch.chiefTodoScopeCheck(run, 'run_build', card.id, declared)
       assert.equal(check.code, 'CALLER_AMBIGUOUS', declared)
       assert.match(check.text, /该话题的总管会话是经 tool_call 包装调用的，包装看不出里面是哪个工具，不能当作开着本工具的证据/)
-      assert.match(check.text, /请改为直呼工具名后重试/)
+      assert.match(check.text, /原样重试不会得到不同结果，不要重复调用/)
     }
     const forged = await call('run_build', { todo_id: card.id, caller_topic_id: topicB.id })
-    assert.deepEqual([forged.ok, forged.error], [false, 'CALLER_AMBIGUOUS'], forged.content || forged.thrown)
+    assert.deepEqual([forged.ok, forged.error, forged.data?.refused], [true, 'CALLER_AMBIGUOUS', true], forged.content || forged.thrown)
     assert.equal((await call('list_todos', { caller_topic_id: topicB.id })).error, 'CALLER_AMBIGUOUS')
     assert.equal(db.getTodo(1, 'default', card.id).phase, 'todo', 'the card of beta was not touched')
     // One Chief behind a wrapper only: its declaration is not believed either (nothing says the wrapper holds run_build).
@@ -1157,7 +1157,7 @@ test('#108 caller_topic_id: with running Chiefs only (no open tool seen) a decla
       assert.match(check.text, /无法核实：没有看到该话题的总管会话正开着本工具，仅凭「总管正在运行」不接受自报/)
     }
     const res = await call('run_build', { todo_id: card.id, caller_topic_id: topicB.id })
-    assert.deepEqual([res.ok, res.error], [false, 'CALLER_AMBIGUOUS'])
+    assert.deepEqual([res.ok, res.error, res.data?.refused], [true, 'CALLER_AMBIGUOUS', true])
     assert.equal((await call('list_todos', { caller_topic_id: topicB.id })).error, 'CALLER_AMBIGUOUS')
     assert.equal(db.getTodo(1, 'default', card.id).phase, 'todo')
     // One running Chief only: still not believed on its word, the call is refused with the declaration …
@@ -1245,7 +1245,7 @@ test('#108: the contract, the tool schema and CONTRACTS.md say when caller_topic
   for (const literal of ['#108', 'no-open-tool', 'not-candidate', '仅凭「总管正在运行」不接受自报', 'Known cost of fail-closed', 'in one transaction', 'under its own tool name only', 'in the wrapper tier `caller_topic_id` is always refused', '请改为直呼工具名后重试']) assert.ok(docs.includes(literal), `CONTRACTS.md has ${literal}`)
   const ctx = await setup()
   try {
-    assert.match(ctx.tools.get('run_build').inputSchema.properties.caller_topic_id.description, /has this tool open under its own name \(call the tool directly: a call made through a tool_call wrapper is never accepted\)/)
+    assert.match(ctx.tools.get('run_build').inputSchema.properties.caller_topic_id.description, /has this tool open under its own name, or \(#201\) when the host confirms that this topic's Chief session is running right now/)
     assert.doesNotMatch(docs, /or behind a `tool_call` wrapper/)
     for (const name of ['list_todos', 'run_build']) assert.match(contract.tools[name].description, /a tool_call wrapper hides which tool is called and is no evidence/, name)
   } finally { ctx.cleanup() }

@@ -55,7 +55,7 @@ import { DESCRIBE_ONLY_LIMIT, REFUSED_TOOL_STREAK_LIMIT, REPEAT_FAILED_TOOL_HINT
 import { checkModelInCatalog, normalizeModelRef } from '../shared/model-ref.mjs'
 import { DEFAULT_AGENT_TURNS, hostTurnBudget, turnRunOptions } from '../shared/turn-budget.mjs'
 import { MAX_DELIVERABLE_CHARS, hasTextDeliverable, inferTodoKind, isNoCodeKind, isSubstantiveReport } from '../shared/todo-kind.mjs'
-import { judgeTextDeliverable } from './text-deliverable.mjs'
+import { endsWithOwnIntent, judgeTextDeliverable } from './text-deliverable.mjs'
 import { acceptanceTimelineLine, cardAcceptance, judgeAcceptanceResults, normalizeAcceptance } from './acceptance.mjs'
 import { CHIEF_IDLE_BREAK_AT, CHIEF_IDLE_HINT_AT, classifyChiefRound, formatChiefIdleBreak, formatChiefIdleHint, formatChiefReadOnlyNudge, formatChiefResumeExhausted } from '../shared/chief-guard.mjs'
 import { CHIEF_MAX_ANNOUNCE_NUDGES, baseToolName, capReasoningEffort, createChiefTurnTracker, detectEkkoToolsMissing, formatChiefAnnounceNotice, formatChiefAnnounceNudge, formatChiefGuardNotice, formatEkkoToolsMissingNotice, isCommandInspectableTool, isHostEmptyPlaceholder, observeChiefTool } from '../shared/chief-guard.mjs'
@@ -95,14 +95,19 @@ async function probeSqlite() {
   return sqliteProbeCache
 }
 
-function readRepoGuidelines(worktreePath, maxChars = 2400) {
+// #204: a guideline file longer than `maxChars` is cut, and the text says so (it was cut silently before: the
+// worker took the first part for the whole file).
+export function readRepoGuidelines(worktreePath, maxChars = 2400) {
   if (!worktreePath) return ''
   for (const fname of ['AGENTS.md', 'CLAUDE.md']) {
     const p = join(worktreePath, fname)
     if (existsSync(p)) {
       try {
         const raw = readFileSync(p, 'utf8').trim()
-        if (raw) return `[${fname}]\n${raw.slice(0, maxChars)}`
+        if (raw.length > maxChars) {
+          return `[${fname}]\n${raw.slice(0, maxChars)}\n…（已截断：${fname} 共 ${raw.length} 字，此处只引用前 ${maxChars} 字；全文见工作树根目录的 ${fname}，动手前先读完）`
+        }
+        if (raw) return `[${fname}]\n${raw}`
       } catch {
         // ignore unreadable guideline file
       }
@@ -4021,6 +4026,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // (#125: get_todo_detail, read before a take-over), and watch_todos, which decides in its own handler (it
   // is how a topic takes a card over).
   const TODO_PROJECT_SCOPED_TOOLS = new Set(['get_todo_conversation', 'get_todo_diff', 'get_todo_detail', 'watch_todos'])
+  // #202: of those, the three that only read. An unknown caller (no session id, several Chief topics may be
+  // calling, or a caller_topic_id that cannot be verified) does not refuse them; see chiefTodoScopeCheck.
+  const READ_ONLY_TODO_TOOLS = new Set(['get_todo_conversation', 'get_todo_diff', 'get_todo_detail'])
 
   // Refusal text for a topic of the card's project that is not its managing topic.
   function notManagerText(userId, profile, topic, todo) {
@@ -4314,9 +4322,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // `tier` (#118) names the evidence the answer rests on: 'session' (identity.sessionId), 'by-name' (this
   // tool open under its own name), 'wrapper' (a tool_call wrapper open: some tool, not known which),
   // 'active-run' (a Chief run under way) or 'none'. `by` is 'caller-tool' for both by-name and wrapper.
-  // #163: `hostConfirmedSessionId` (allowActiveRunDeclaration only) is a Chief session the host itself has just
-  // reported as running (see confirmDeclaredChiefRun). It joins the active-run candidates like an activeChiefRuns
-  // entry and passes the very same checks below; it is evidence from the host, not from the caller.
+  // #163 / #201: `hostConfirmedSessionId` is a Chief session the host itself has just reported as running (see
+  // confirmDeclaredChiefRun and confirmChiefCaller); it is evidence from the host, not from the caller. With it a
+  // declared topic is taken as the caller (tier 'host-confirmed') when that topic is of this (userId, profile),
+  // not archived, marked running, and its chiefSessionId is that very session; unless the by-name tier already
+  // decides (a Chief or another session has this tool open under its own name: that evidence is finer).
   function resolveChiefCaller(run, toolName = '', declaredTopicId = '', { allowActiveRunDeclaration = false, hostConfirmedSessionId = '' } = {}) {
     const { userId, profile } = run.identity
     adoptOrphanTopics(run, userId, profile)
@@ -4376,6 +4386,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
     if (tiers.exact.chiefs.length) return settle('caller-tool', tiers.exact.chiefs.sort((a, b) => b.at - a.at).map(c => c.topic), tiers.exact.other, 'by-name')
     if (tiers.exact.other) return settle('not-chief', [], false, 'by-name')
+    const hostSid = String(hostConfirmedSessionId || '')
+    if (declared && hostSid) {
+      const named = db.getTopic(userId, profile, declared)
+      if (named && !named.archived && named.isRunning && String(named.chiefSessionId || '') === hostSid) {
+        return { by: 'declared', topics: [named], ambiguous: false, tier: 'host-confirmed' }
+      }
+    }
     if (tiers.wrapper.chiefs.length) {
       if (!allowActiveRunDeclaration || !declared || tiers.wrapper.chiefs.some(c => c.topic.id === declared)) {
         return settle('caller-tool', tiers.wrapper.chiefs.sort((a, b) => b.at - a.at).map(c => c.topic), tiers.wrapper.other, 'wrapper')
@@ -4384,13 +4401,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       return settle('not-chief', [], false, 'wrapper')
     }
     const running = []
-    const runEntries = [...activeChiefRuns]
-    const hostSid = allowActiveRunDeclaration ? String(hostConfirmedSessionId || '') : ''
-    const memoryEntry = hostSid ? activeChiefRuns.get(hostSid) : null
-    if (hostSid && (!memoryEntry || Date.now() - memoryEntry.lastSeenAt > ACTIVE_CHIEF_RUN_TTL_MS)) {
-      runEntries.push([hostSid, { startedAt: now, lastSeenAt: Date.now() }])
-    }
-    for (const [sessionId, entry] of runEntries) {
+    for (const [sessionId, entry] of [...activeChiefRuns]) {
       if (Date.now() - entry.lastSeenAt > ACTIVE_CHIEF_RUN_TTL_MS) continue
       const hit = db.findTopicBySessionId(sessionId)
       if (!hit || hit.userId !== userId || hit.profile !== profile) continue
@@ -4493,24 +4504,36 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
+  // #201: resolveChiefCaller for a call that declares its topic (caller_topic_id, or set_topic_project's topic_id)
+  // and carries no session id. When the evidence in memory does not settle the declaration (no by-name tool, no
+  // session id, not accepted already), the host is asked once whether the declared topic's Chief session is running
+  // (confirmDeclaredChiefRun: 1500 ms cache, 700 ms deadline). Only 'confirmed' makes the resolver take the declared
+  // topic (tier 'host-confirmed', same account, profile, not archived, marked running); 'not-working', 'unknown'
+  // (no answer, timeout, aborted), 'no-topic', 'no-chief' keep the refusal the resolver gave without it. Without a
+  // declaration, or with a session id, nothing is asked (the synchronous answer is returned). The answer carries
+  // `hostCheck` ({ state, sessionId, cached }) and `hostNote` (the Chinese reason) when the host was asked.
+  // create_todo never comes here (#118: its binding rests on session / by-name evidence only).
+  async function confirmChiefCaller(run, toolName, declaredTopicId, opts = {}) {
+    const declared = String(declaredTopicId || '')
+    const caller = resolveChiefCaller(run, toolName, declared, opts)
+    if (!declared || run.identity?.sessionId) return caller
+    if (caller.by === 'declared' && !caller.ambiguous) return caller
+    if (caller.tier === 'by-name') return caller
+    const hostCheck = await confirmDeclaredChiefRun(run, declared)
+    const settled = hostCheck.state === 'confirmed'
+      ? resolveChiefCaller(run, toolName, declared, { ...opts, hostConfirmedSessionId: hostCheck.sessionId })
+      : caller
+    const { userId, profile } = run.identity
+    return { ...settled, hostCheck, hostNote: hostRunCheckText(userId, profile, declared, hostCheck) }
+  }
+
   async function setTopicProject(run, { topicId, projectId, reason = '' }) {
     const { userId, profile } = run.identity
     const wantTopicId = String(topicId || '')
     const wantProjectId = String(projectId || '')
-    let caller = resolveChiefCaller(run, 'set_topic_project', wantTopicId, { allowActiveRunDeclaration: true })
-    // #163: a cold turn (no session id, nothing in memory for the declared topic) asks the host once, then the
-    // same resolver decides with the host's answer as active-run evidence. A by-name / wrapper / session answer,
-    // or one that is accepted already, asks nothing.
-    let hostCheck = null
-    const coldDeclared = !run.identity?.sessionId && wantTopicId
-      && (caller.tier === 'none' || caller.tier === 'active-run')
-      && !(caller.tier === 'active-run' && caller.by === 'declared' && !caller.ambiguous)
-    if (coldDeclared) {
-      hostCheck = await confirmDeclaredChiefRun(run, wantTopicId)
-      if (hostCheck.state === 'confirmed') {
-        caller = resolveChiefCaller(run, 'set_topic_project', wantTopicId, { allowActiveRunDeclaration: true, hostConfirmedSessionId: hostCheck.sessionId })
-      }
-    }
+    // #163 / #201: a declaration that memory does not settle asks the host once (see confirmChiefCaller).
+    const caller = await confirmChiefCaller(run, 'set_topic_project', wantTopicId, { allowActiveRunDeclaration: true })
+    const hostCheck = caller.hostCheck || null
     if (!run.identity?.sessionId) {
       try {
         log?.info?.('set_topic_project caller diagnostics', {
@@ -4540,6 +4563,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const direct = '请按工具名直接调用 set_topic_project（不要经 tool_call 包装），topic_id 填你自己所在话题的 id（指令里 Current Topic 的 topic_id）；仍被拒绝时再请用户在话题菜单「改挂项目」操作。'
     const allowedTier = caller.tier === 'session'
       || caller.tier === 'by-name'
+      || (caller.tier === 'host-confirmed' && caller.by === 'declared' && !caller.ambiguous)
       || (caller.tier === 'active-run' && caller.by === 'declared' && !caller.ambiguous)
     if (!allowedTier) {
       const why = caller.tier === 'wrapper'
@@ -4619,10 +4643,16 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             : `caller_topic_id ${caller.declaredUnknown} 无法核实：没有看到该话题的总管会话正开着本工具，仅凭「总管正在运行」不接受自报`)
         : `caller_topic_id ${caller.declaredUnknown} 不是当前可能在调用的总管话题`
       const who = names ? `当前可能的调用方：${names}` : '当前没有可核实的总管调用方'
-      return `无法确定调用方话题：${why}。${who}；调用未带会话身份，为避免跨项目、跨话题误操作已拒绝，未做任何改动。caller_topic_id 只能填你自己所在话题的 id（指令里 Current Topic 的 topic_id），且只在看到你的会话按工具名直接开着本工具时才被采信（经 tool_call 包装调用不算）；请改为直呼工具名后重试，仍被拒绝请让用户在页面上操作。`
+      // #201: the host was asked and its answer is the reason; the same call gives the same answer again.
+      const host = caller.hostNote ? `（${caller.hostNote}）` : ''
+      return `无法确定调用方话题：${why}${host}。${who}；调用未带会话身份，为避免跨项目、跨话题误操作已拒绝，未做任何改动。${CALLER_DECLARATION_RULE}原样重试不会得到不同结果，不要重复调用；仍被拒绝请让用户停掉多余的总管会话，或在页面上操作。`
     }
-    return `无法确定调用方话题，请显式传 topic_id（参数 caller_topic_id，填你所在话题的 id，即指令里 Current Topic 的 topic_id）。当前有 ${caller.topics.length} 个总管会话可能是调用方：${names}；调用未带会话身份，为避免跨项目、跨话题误操作已拒绝，未做任何改动。caller_topic_id 只在你的会话按工具名直接开着本工具时才被采信，经 tool_call 包装调用时请改为直呼工具名。`
+    return `无法确定调用方话题，请显式传 topic_id（参数 caller_topic_id，填你所在话题的 id，即指令里 Current Topic 的 topic_id）。当前有 ${caller.topics.length} 个总管会话可能是调用方：${names}；调用未带会话身份，为避免跨项目、跨话题误操作已拒绝，未做任何改动。${CALLER_DECLARATION_RULE}`
   }
+
+  // #201: when a caller_topic_id is believed, said in every CALLER_AMBIGUOUS refusal.
+  const CALLER_DECLARATION_RULE = 'caller_topic_id 只能填你自己所在话题的 id（指令里 Current Topic 的 topic_id），在两种情况下被采信：你的会话按工具名直接开着本工具，或宿主核实该话题的总管会话此刻正在运行（同账号同 Profile、话题未归档且在运行）。'
+
 
   // Where a Chief should go for a card of this project: the card's own topic when it is of the project, else
   // the project's most recent topic.
@@ -4644,19 +4674,22 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // Guard of every Chief tool that names a card: the calling Chief's topic must be a topic of the card's
   // project. Returns '' when allowed, else the refusal text. Non-Chief callers are never refused; an unknown
   // card is left to the tool itself.
-  function chiefTodoScopeViolation(run, toolName, todoId, callerTopicId = '') {
-    return chiefTodoScopeCheck(run, toolName, todoId, callerTopicId)?.text || ''
+  function chiefTodoScopeViolation(run, toolName, todoId, callerTopicId = '', opts = {}) {
+    return chiefTodoScopeCheck(run, toolName, todoId, callerTopicId, opts)?.text || ''
   }
 
   // The same check with its error code: null when allowed, else { code, text }. code is CALLER_AMBIGUOUS
   // when the caller cannot be told apart and not every candidate may act on the card (fail-closed: a call is
   // let through only when every Chief that may be making it owns the card's project), and when the call
   // carries a caller_topic_id that was not believed (#108); else TOPIC_PROJECT_MISMATCH.
-  function chiefTodoScopeCheck(run, toolName, todoId, callerTopicId = '') {
+  // #201: `caller` is the answer of confirmChiefCaller for this call when the tool layer has already asked the
+  // host (a declared caller_topic_id without session id); else the synchronous resolver decides here.
+  function chiefTodoScopeCheck(run, toolName, todoId, callerTopicId = '', { caller: resolved = null } = {}) {
     const { userId, profile } = run.identity
     const todo = db.getTodo(userId, profile, String(todoId || ''))
     if (!todo) return null
-    const caller = resolveChiefCaller(run, toolName, callerTopicId)
+    if (READ_ONLY_TODO_TOOLS.has(String(toolName))) return readOnlyTodoScopeCheck(run, toolName, todo, callerTopicId)
+    const caller = resolved || resolveChiefCaller(run, toolName, callerTopicId)
     // #108: a declared topic that was not believed refuses the call, whatever the candidates own.
     if (caller.declaredUnknown) return { code: 'CALLER_AMBIGUOUS', text: ambiguousCallerText(caller) }
     if (!caller.topics.length) return null
@@ -4671,6 +4704,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (caller.ambiguous) return { code: 'CALLER_AMBIGUOUS', text: ambiguousCallerText(caller) }
       return { code: NOT_MANAGER, text: `${notManagerText(userId, profile, caller.topics[0], todo)}${uncertainCallerNote(caller)}` }
     }
+    return projectMismatchRefusal(userId, profile, caller, todo)
+  }
+
+  // TOPIC_PROJECT_MISMATCH for the (first) calling topic, which is not a topic of the card's project.
+  function projectMismatchRefusal(userId, profile, caller, todo) {
     const topic = caller.topics[0]
     const target = projectLabel(userId, profile, todo.projectId)
     // #124: read by the Chief, so the first thing it is told is the call it makes itself.
@@ -4683,12 +4721,46 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
+  // #202: the guard of the three read-only card queries (get_todo_detail / get_todo_diff / get_todo_conversation).
+  // Their own comment in mcp-tools.mjs says they stay open to every Chief topic of the card's project; so they
+  // are not refused merely because the caller is not known: reading changes nothing, and a refusal here only fed
+  // the host's MCP circuit breaker, which then refused every call of the server (also reads) for about a minute.
+  //   - caller_topic_id is kept in the schema but takes no part in the decision (no host query either): an id
+  //     of a topic of this (userId, profile) that is not archived is ignored, verified or not. An id that is no
+  //     topic of this account and profile (another account / profile, unknown) or of an archived topic is still
+  //     refused with CALLER_AMBIGUOUS: a false statement is not ignored.
+  //   - the caller is resolved without the declaration. Several possible callers (ambiguous): let through when
+  //     at least one of them is a topic of the card's project (any of them may be reading its own project's
+  //     card); when none is, the same CALLER_AMBIGUOUS as before. One known caller: the usual rule (a topic of
+  //     another project gets TOPIC_PROJECT_MISMATCH, a topic of the project may read whatever topic manages it).
+  // Writes and state changes (every other tool, watch_todos included) keep the fail-closed rule below.
+  function readOnlyTodoScopeCheck(run, toolName, todo, callerTopicId = '') {
+    const { userId, profile } = run.identity
+    const declared = String(callerTopicId || '')
+    // With a session id the session decides and a declaration is never read (as in resolveChiefCaller).
+    if (declared && !run.identity?.sessionId) {
+      const named = db.getTopic(userId, profile, declared)
+      if (!named || named.archived) {
+        const full = resolveChiefCaller(run, toolName, declared)
+        const shown = full.declaredUnknown ? full : { ...full, ambiguous: true, declaredUnknown: declared, declaredRefusal: 'not-candidate' }
+        return { code: 'CALLER_AMBIGUOUS', text: ambiguousCallerText(shown) }
+      }
+    }
+    const caller = resolveChiefCaller(run, toolName)
+    if (!caller.topics.length) return null
+    const owners = caller.topics.filter(topic => topicOwnsProject(topic, todo.projectId))
+    if (owners.length && (caller.ambiguous || owners.length === caller.topics.length)) return null
+    if (caller.ambiguous) return { code: 'CALLER_AMBIGUOUS', text: ambiguousCallerText(caller) }
+    return projectMismatchRefusal(userId, profile, caller, todo)
+  }
+
   // Scope of list_todos. A Chief sees cards of its topic's project only; another project (by project_id or by
   // topic_id) and the cross-project overview (all_projects) are refused with the reason. A non-Chief caller
   // gets what it asked for. Returns { error } or { filter: { projectId, topicId, phase } }.
-  function chiefListScope(run, toolName, { projectId = '', topicId = '', phase = '', allProjects = false, callerTopicId = '' } = {}) {
+  function chiefListScope(run, toolName, { projectId = '', topicId = '', phase = '', allProjects = false, callerTopicId = '', caller: resolved = null } = {}) {
     const { userId, profile } = run.identity
-    const caller = resolveChiefCaller(run, toolName, callerTopicId)
+    // #201: `caller` as in chiefTodoScopeCheck.
+    const caller = resolved || resolveChiefCaller(run, toolName, callerTopicId)
     // #108: a declared topic that was not believed refuses the call, with or without candidates.
     if (caller.declaredUnknown) return { error: ambiguousCallerText(caller), code: 'CALLER_AMBIGUOUS' }
     if (!caller.topics.length) return { filter: { projectId: allProjects ? '' : projectId, topicId, phase }, chief: false }
@@ -4734,7 +4806,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // takeOver is set: then the management of the card moves to that topic (see transferTodoTopic). A Chief can
   // take a card over into its own topic only; a caller that is no Chief (the user, the page) into any topic
   // of the project.
-  function watchTodoFromTopic(run, { topicId, todoId, reason = '', takeOver = false, callerTopicId = '' }) {
+  function watchTodoFromTopic(run, { topicId, todoId, reason = '', takeOver = false, callerTopicId = '', caller: resolved = null }) {
     const { userId, profile } = run.identity
     adoptOrphanTopics(run, userId, profile)
     const todo = db.getTodo(userId, profile, String(todoId || ''))
@@ -4750,7 +4822,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
     if (!takeOver) throw codedError(NOT_MANAGER, `未关注。${notManagerText(userId, profile, topic, todo)}`)
     if (topic.archived) throw codedError(NOT_MANAGER, `话题「${topic.title}」已归档，不能接管卡片 #${todo.number}；未做任何改动。`)
-    const caller = resolveChiefCaller(run, 'watch_todos', callerTopicId)
+    const caller = resolved || resolveChiefCaller(run, 'watch_todos', callerTopicId)
     if (caller.declaredUnknown || (caller.topics.length && caller.ambiguous)) throw codedError('CALLER_AMBIGUOUS', ambiguousCallerText(caller))
     if (caller.topics.length && caller.topics[0].id !== topic.id) {
       throw codedError(NOT_MANAGER, `总管只能把卡片接管到自己所在的话题：你在话题「${caller.topics[0].title}」（${caller.topics[0].id}），不能替话题「${topic.title}」（${topic.id}）接管卡片 #${todo.number}；未做任何改动。${uncertainCallerNote(caller)}`)
@@ -6474,8 +6546,14 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       trigger: FOLLOW_UP_TRIGGERS[instructionOrigin] || 'message_todo',
     })
     // The bare text is enough only for a worker that is in the middle of this task in the same session.
+    // #204: an instruction that goes into a NEW session (forceNewSession / fresh / another engine / no build
+    // session on the card) always goes with the full task prompt, whoever sent it: that session knows nothing
+    // of the task. Before, only `message` / `changes` did, and the reruns the orchestrator starts itself (idle
+    // rerun, failover rerun) sent the bare instruction + spec, without checklist, guidelines and memories.
     let followUp = Boolean(instructionText) && (parked.length > 0
-      || (['message', 'changes'].includes(instructionOrigin) && (todo.phase !== 'building' || Boolean(needFreshSession))))
+      || Boolean(needFreshSession)
+      || !updatedPre.buildSessionId
+      || (['message', 'changes'].includes(instructionOrigin) && todo.phase !== 'building'))
     let prompt = !instructionText ? basePrompt() : followUp ? followUpPrompt() : instructionText
 
     let sessionId = updatedPre.buildSessionId
@@ -6558,7 +6636,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         needFreshSession = true
         // #107: the next attempt opens a new session, which knows nothing of the task: the bare instruction
         // is not enough there.
-        if (instructionText && instructionOrigin && !followUp) { followUp = true; prompt = followUpPrompt() }
+        // #204: whatever sent it (also an internal instruction without a kind).
+        if (instructionText && !followUp) { followUp = true; prompt = followUpPrompt() }
       }
     }
 
@@ -6736,7 +6815,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       try { log?.warn?.('build transcript read for review prompt failed; using the stored copy', { todoId: fresh.id, error: String(err?.message || err).slice(0, 200) }) } catch {}
       workerReportSource = 'stored-read-failed'
     }
-    const prompt = buildReviewPrompt({ todo: fresh, project, memories, workerReport, workerReportSource })
+    // #204: the reviewer reads the repository rules the worker was given.
+    const prompt = buildReviewPrompt({ todo: fresh, project, memories, workerReport, workerReportSource, repoGuidelines: readRepoGuidelines(fresh.worktreePath) })
     const runOptions = {
       wait: false,
       workspace: fresh.worktreePath || project.repoPath,
@@ -6908,6 +6988,24 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   // is not waiting on anything, so a delay would only stall the card.
   const MAX_IDLE_NUDGES = 3
   const WORKER_REPORT_MAX = 3000
+  // #205: two automatic "same session, once" resumes inside settleWorkerRunInner, each with its own rollback
+  // switch in the plugin config (absent = on; `false` = the code path is not entered: no key written, no
+  // resume, no timeline line). Each is capped at 1 (not 3 like the idle nudge): a wrong verdict costs one round.
+  //  - prematureYieldNudge: the round changed something but its reply ends with the worker's own next step.
+  //  - testGateAutoFix: an AUTO topic's card whose test gate came back red gets the failures back once.
+  const PREMATURE_YIELD_NUDGE = config.prematureYieldNudge !== false
+  const TEST_GATE_AUTO_FIX = config.testGateAutoFix !== false
+  const MAX_YIELD_NUDGES = 1
+  const MAX_TEST_FIX_NUDGES = 1
+  // reviewFailAutoRetry (absent = on; `false` = the path is not entered: no key written, nothing dispatched, no
+  // timeline line): on an AUTO topic a review run that FAILED (the session ended abnormally: `review_failed`,
+  // nobody read the code) is dispatched again once per failure streak (evidence.reviewFailRetries). Before, the
+  // card went to the user's gate and the Chief was not run, so it waited until somebody came by (on a real
+  // board: 11 such stops, the longest 299 minutes). Not for a stopped review, a card with an open question, or
+  // a topic that is not AUTO. A second failure stops at the user's gate as before.
+  const REVIEW_FAIL_AUTO_RETRY = config.reviewFailAutoRetry !== false
+  const MAX_REVIEW_FAIL_RETRIES = 1
+  const TEST_FIX_FAILURE_NAMES = 5
 
   // #105: the idle count of a card goes back to 0 only here. `why`: 'output' (a productive round) or 'expired'
   // (the chain ended: the card failed as idle). Writes one timeline line when there was something to reset.
@@ -7103,7 +7201,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             configId: next.config.id,
             withPlan: todo.withPlan,
             forceNewSession: true,
-            extraMessage: `上一轮构建会话正常结束，但没有任何产出：${idleText}。工作树 ${todo.worktreePath} 里的文件与分支 HEAD 都和开工时一样。请检查该工作树，把 Todo #${todo.number}「${todo.title}」实际做完并提交；只读代码或只写计划不算完成。\n\n任务说明：\n${todo.spec || todo.title}`,
+            // #204: sent as a follow-up prompt, so the new session gets the full task prompt (specification,
+            // acceptance checklist, repository guidelines, memories) after this instruction.
+            instructionKind: 'idle_rerun',
+            extraMessage: `上一轮构建会话正常结束，但没有任何产出：${idleText}。工作树 ${todo.worktreePath} 里的文件与分支 HEAD 都和开工时一样。请检查该工作树，把 Todo #${todo.number}「${todo.title}」实际做完并提交；只读代码或只写计划不算完成。完整任务书（含验收清单与仓库规范）见下文「原任务书」。`,
           })
         } catch (err) {
           // The session was already cleared for the switch: without this the card would stay `building` with
@@ -7494,7 +7595,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           gateKind,
           reviewRunId: '',
           buildChat: updatedChat,
-          evidence: { reviewVerdict: verdict, reviewSummary: workerOutput.slice(0, 1200), reviewDrift: reviewDrift.slice(0, REVIEW_DRIFT_MAX) },
+          evidence: {
+            reviewVerdict: verdict,
+            reviewSummary: workerOutput.slice(0, 1200),
+            reviewDrift: reviewDrift.slice(0, REVIEW_DRIFT_MAX),
+            // A review that gave a verdict ends the failure streak: the one automatic redispatch is available again.
+            ...(REVIEW_FAIL_AUTO_RETRY && !noVerdict && Number(todo.evidence?.reviewFailRetries) > 0 ? { reviewFailRetries: 0 } : {}),
+          },
           lastError: failedReviewText,
         })
         if (verdict === 'review_failed') {
@@ -7507,8 +7614,31 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         if (reviewDrift) {
           db.appendTimeline(userId, profile, todo.id, `警告：审查期间工作树被改动（${reviewDrift.slice(0, REVIEW_DRIFT_MAX)}）。本次审查结论不能直接用于合并，请提交改动后重新派发审查`, 'system')
         }
+        // reviewFailAutoRetry: the card is at the user's gate now (written above, so a redispatch that cannot be
+        // sent leaves it exactly there). On an AUTO topic the failed run is dispatched again, once.
+        const reviewFailRetries = Number(todo.evidence?.reviewFailRetries) || 0
+        if (REVIEW_FAIL_AUTO_RETRY && verdict === 'review_failed' && !stopped && topic?.autopilot && !topic.archived
+          && !todo.question?.active && reviewFailRetries < MAX_REVIEW_FAIL_RETRIES) {
+          db.updateTodo(userId, profile, todo.id, { evidence: { reviewFailRetries: reviewFailRetries + 1 } })
+          db.appendTimeline(userId, profile, todo.id,
+            `审查运行失败属于运行异常、不是审查结论：已自动重派一次独立审查（${reviewFailRetries + 1}/${MAX_REVIEW_FAIL_RETRIES}，再失败则交用户处理）`, 'orchestrator')
+          settlingTodos.delete(todo.id)
+          try {
+            const again = await runIndependentReview(run, { todoId: todo.id, reviewerAgentId: todo.reviewerId || undefined })
+            if (again && again.phase === 'reviewing') return again
+            throw new Error('审查没有进入运行状态')
+          } catch (err) {
+            const reason = String(err?.message || err).replace(/\s+/g, ' ').trim().slice(0, 200)
+            // Nothing runs: the one automatic attempt is given back and the card stays at the user's gate.
+            db.updateTodo(userId, profile, todo.id, { evidence: { reviewFailRetries } })
+            db.appendTimeline(userId, profile, todo.id, `自动重派审查没有发出（${reason}），停在人工关口`, 'orchestrator')
+            settlingTodos.add(todo.id)
+          }
+        }
         const settled = db.getTodo(userId, profile, todo.id)
-        // The watching topic gets its progress notice either way; without a verdict the Chief is not run.
+        // Reached only when the card was not redispatched above (a redispatch that started has returned already,
+        // with no progress notice to the watching topic). Here the topic gets its notice; without a verdict the
+        // Chief is not run.
         await maybeWakeChief(run, userId, profile, settled, project, `review_${verdict}`, { skipRun: noVerdict })
         emitUpdated(run, `todo.review.settled:${todo.id}`)
         return settled
@@ -7568,7 +7698,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
               configId: next.config.id,
               withPlan: todo.withPlan,
               forceNewSession: true,
-              extraMessage: `The previous model configuration encountered a service error (${classified.label}). Inspect the current worktree at ${todo.worktreePath} and continue completing Todo #${todo.number}: "${todo.title}".\n\nSpecification:\n${todo.spec || todo.title}`,
+              // #204: as the idle rerun: the full task prompt follows the instruction.
+              instructionKind: 'failover',
+              extraMessage: `The previous model configuration encountered a service error (${classified.label}). Inspect the current worktree at ${todo.worktreePath} and continue completing Todo #${todo.number}: "${todo.title}". The full task prompt (specification, acceptance checklist, repository guidelines) follows below.`,
             })
           }
           // Nothing to switch to: the card fails, and says which model failed and that a fallback is missing.
@@ -7599,6 +7731,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       // gateSkippedWhy: the test command is not run without a snapshot (the directory may be gone).
       let gateSkippedWhy = ''
       let deliverableNote = ''
+      // #205: a round accepted as a text deliverable also ends a premature hand-back chain (yieldNudges back to 0).
+      // Nothing is written when the count is 0 or the switch is off.
+      const yieldResetOnDeliverable = settled => {
+        if (!PREMATURE_YIELD_NUDGE || !(Number(todo.evidence?.yieldNudges) > 0) || !settled || settled.phase === 'building') return settled
+        db.updateTodo(userId, profile, todo.id, { evidence: { yieldNudges: 0 } })
+        return db.getTodo(userId, profile, todo.id)
+      }
       if (outcome !== 'failed' && !todo.withPlan) {
         const roundBaseSha = String(todo.evidence?.roundBaseSha || '')
         const roundBaseTree = String(todo.evidence?.roundBaseTree || '')
@@ -7626,7 +7765,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             db.appendTimeline(userId, profile, todo.id, `本轮回复（${turnOutput.length} 字，工具调用 ${turnToolCalls} 次）不算交付：${delivery.hint}${todo.kind === 'deploy' ? '；部署未记为已执行，请补充证据' : ''}`, 'orchestrator')
           }
           if (!stopped && textKind && delivered && !branchChanged) {
-            return await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput })
+            return yieldResetOnDeliverable(await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput }))
           }
           if (!stopped && textKind && delivered && branchChanged) {
             db.appendTimeline(userId, profile, todo.id, '本轮没有新提交，但分支上已有之前各轮的改动：按普通构建结果送验收（含本轮文字报告）', 'orchestrator')
@@ -7639,7 +7778,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             const ownCommits = head && base && !head.startsWith(base) && !base.startsWith(head)
             return Boolean(ownCommits) && isCommitMergedInto(project.repoPath, head, project.defaultBranch || 'main')
           })()) {
-            return await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: 'merged' })
+            return yieldResetOnDeliverable(await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: 'merged' }))
           } else if (!stopped && !textKind && isSubstantiveReport(turnOutput, currentTurnToolCalls(hostMsgs))) {
             // 0.9.66: no commit, but a report with evidence (commands, commit ids, exit codes) rather than a plan.
             // Nudging it to "commit anything" would ask for a fake commit; the Chief / user decides instead.
@@ -7649,7 +7788,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             const unmerged = branchChanged
               || !(await isCommitMergedInto(project.repoPath, String(snap.headSha || ''), project.defaultBranch || 'main').catch(() => false))
             if (!unmerged) {
-              return await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: 'report' })
+              return yieldResetOnDeliverable(await settleTextDeliverable(run, userId, profile, todo, project, { snap, updatedChat, topic, text: turnOutput, handback: 'report' }))
             }
             db.appendTimeline(userId, profile, todo.id, `本轮没有新提交，执行方给出了带依据的说明（${turnOutput.length} 字）；分支上还有未合入 ${project.defaultBranch || 'main'} 的改动，按普通构建结果停在合并关口（不记为文字验收）`, 'orchestrator')
             deliverableNote = turnOutput
@@ -7662,6 +7801,40 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
               if (nudged) return nudged
             }
             return await settleIdleBuild(run, userId, profile, todo, project, { snap, updatedChat, stopped, turnOutput })
+          }
+        }
+      }
+
+      // #205: premature hand-back. The round DID change something (HEAD or tree moved off the baseline, so the
+      // idle branch above did not take it), but its full last reply ends with the worker's own next step
+      // ("接下来我去补测试。"): it stopped before doing what it announced. The same session is told once to finish;
+      // the test gate is not run on the half-done tree. Judged on the whole reply of the round
+      // (evidence.workerReport keeps only its first 3000 characters, the ending would be cut off). Not judged:
+      // failed / stopped rounds, planning rounds, deploy cards (an automatic "go on" must not repeat a
+      // deployment), a card with an open question (a real stop), no snapshot / no baseline.
+      if (PREMATURE_YIELD_NUDGE && outcome !== 'failed' && !stopped && !todo.withPlan && todo.kind !== 'deploy' && !todo.question?.active && snap) {
+        const baseSha = String(todo.evidence?.roundBaseSha || '')
+        const baseTree = String(todo.evidence?.roundBaseTree || '')
+        const moved = Boolean(baseSha && baseTree && snap.headSha && snap.worktreeTreeSha)
+          && (snap.headSha !== baseSha || snap.worktreeTreeSha !== baseTree)
+        const yields = Number(todo.evidence?.yieldNudges) || 0
+        const turnOutput = moved && yields < MAX_YIELD_NUDGES ? currentTurnOutput(hostMsgs) : ''
+        if (turnOutput && endsWithOwnIntent(turnOutput)) {
+          const tail = turnOutput.replace(/\s+/g, ' ').slice(-120)
+          db.updateTodo(userId, profile, todo.id, { buildChat: updatedChat, evidence: { yieldNudges: yields + 1 } })
+          db.appendTimeline(userId, profile, todo.id,
+            `本轮有改动，但回复以打算句收尾（「${turnOutput.length > 120 ? '…' : ''}${tail}」），说到的事还没做：已在同一会话让它做完再交回（${yields + 1}/${MAX_YIELD_NUDGES}，不再重复）`, 'orchestrator')
+          settlingTodos.delete(todo.id)
+          try {
+            return await startBuild(run, {
+              todoId: todo.id,
+              withPlan: false,
+              extraMessage: '[平台自动催促] 上一轮你已经有改动，但回复以「接下来 / 我会 / 让我…」这类打算句结束，说到的事还没有做就交回了。现在把你刚才说要做的事直接做完并 git commit，再交回；不要先复述计划，不要再以打算句结束回合。如果其实已经全部做完，就写明已完成的内容和依据（提交号、验证命令和退出码），不要为了提交而提交。',
+            })
+          } catch (err) {
+            const reason = String(err?.message || err).replace(/\s+/g, ' ').trim().slice(0, 200)
+            db.appendTimeline(userId, profile, todo.id, `催促没有发出（${reason}），按本轮结果继续结算`, 'orchestrator')
+            settlingTodos.add(todo.id)
           }
         }
       }
@@ -7704,6 +7877,51 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         if (settleSuperseded(userId, profile, todo)) return dropSettle()
         if (SETTLE_RESUME) writePending(userId, profile, { ...pendingRound, stage: 'finalize', note: `rc=${testGate.exitCode}` })
       }
+
+      // #205: red test gate on an AUTO topic. Before, the card went straight to the user's gate (testFailed makes
+      // mergeGateNeedsHuman true) although the worker that just wrote the code is the one who can fix it. Once per
+      // red streak the summary and the first failed test names go back into the same session and the card stays
+      // `building`; a second red result takes the path below unchanged (gateOwner 'human', count not raised).
+      // Not for deploy cards, stopped rounds, cards with an open question, or topics that are not AUTO.
+      const testFixNudges = Number(todo.evidence?.testFixNudges) || 0
+      if (TEST_GATE_AUTO_FIX && testGate && testGate.exitCode !== 0 && !stopped && topic?.autopilot && todo.kind !== 'deploy'
+        && !todo.question?.active && testFixNudges < MAX_TEST_FIX_NUDGES) {
+        const names = (Array.isArray(testGate.failures) ? testGate.failures : []).filter(Boolean).slice(0, TEST_FIX_FAILURE_NAMES)
+        const total = Number(testGate.failureCount) || names.length
+        const summary = String(testGate.summary || '').trim() || `rc=${testGate.exitCode}`
+        db.updateTodo(userId, profile, todo.id, { buildChat: updatedChat, evidence: { testFixNudges: testFixNudges + 1 } })
+        db.appendTimeline(userId, profile, todo.id,
+          `测试门禁未通过（rc=${testGate.exitCode}：${summary.slice(0, 200)}）：已把结果和失败用例发回同一会话修复（${testFixNudges + 1}/${MAX_TEST_FIX_NUDGES}，再不通过则交用户处理）`, 'orchestrator')
+        settlingTodos.delete(todo.id)
+        try {
+          return await startBuild(run, {
+            todoId: todo.id,
+            withPlan: false,
+            extraMessage: [
+              `[平台自动回流] 你上一轮提交的改动没有通过测试门禁（命令：${project.testCommand}，退出码 ${testGate.exitCode}）。`,
+              `测试结果：${summary}`,
+              names.length
+                ? `失败用例（前 ${names.length} 条${total > names.length ? `，共 ${total} 条` : ''}）：\n${names.map((n, i) => `${i + 1}. ${n}`).join('\n')}`
+                : '门禁没有给出失败用例名：请自己在工作树里运行上面的命令查看输出。',
+              '请在当前工作树里复现并修好再提交：先运行上面的测试命令确认失败，修改代码（或确属过时的测试），重新运行直到退出码为 0，然后 git commit。修好再提交，不要只解释原因；这是唯一一次自动回流，再不通过将交给用户处理。',
+            ].join('\n'),
+          })
+        } catch (err) {
+          const reason = String(err?.message || err).replace(/\s+/g, ' ').trim().slice(0, 200)
+          // Nothing was sent: the one automatic attempt is given back and the round settles as before.
+          db.updateTodo(userId, profile, todo.id, { evidence: { testFixNudges } })
+          db.appendTimeline(userId, profile, todo.id, `测试失败的回流没有发出（${reason}），按现有流程停在合并关口`, 'orchestrator')
+          settlingTodos.add(todo.id)
+        }
+      }
+      // #205: the counts go back to 0 when the round's output is accepted (it reaches the build gate below): the
+      // yield count always, the test-fix count only on a gate that passed (a red card at the user's gate keeps
+      // it, so the user's next instruction does not start another automatic loop). Written only when there is
+      // something to reset and the switch is on: with a switch off no key of it is ever written.
+      const nudgeCountsReset = () => ({
+        ...(PREMATURE_YIELD_NUDGE && Number(todo.evidence?.yieldNudges) > 0 ? { yieldNudges: 0 } : {}),
+        ...(TEST_GATE_AUTO_FIX && testFixNudges > 0 && testGate && testGate.exitCode === 0 ? { testFixNudges: 0 } : {}),
+      })
 
       const evidencePatch = {
         // 0.9.58: the worker's own final reply of this round travels with the card to the Chief's wake
@@ -7806,7 +8024,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         buildRunId: '',
         snapshotSha: snap?.snapshotSha || todo.snapshotSha,
         diffs: snap?.diffs || todo.diffs,
-        evidence: { ...evidencePatch, ...productiveReset() },
+        evidence: { ...evidencePatch, ...productiveReset(), ...nudgeCountsReset() },
         buildChat: updatedChat,
       })
       db.appendTimeline(
@@ -11751,6 +11969,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     repairTopicTodos,
     adoptOrphanTopics,
     chiefTodoScopeCheck,
+    confirmChiefCaller,
     topicManagesTodo,
     chiefTodoScopeViolation,
     chiefListScope,

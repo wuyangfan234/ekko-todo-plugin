@@ -123,8 +123,9 @@ function chiefScopeSection({ topic, ownProject, firstCardBinds }) {
   const readBeforeTakeOver = 'Before taking a card over, call get_todo_detail (todo_id of the card) to read its spec, timeline and what its previous topic said; never guess from the title.'
   const existingCardChain = `- When the user asks, in this topic, for work on an existing card instead of a new one, do three steps yourself: (1) bind this topic with set_topic_project first (to the project of that card); (2) if that card is managed by another topic (a tool answers TODO_TOPIC_NOT_MANAGER, or the card is shown with another managing topic) and the user did ask this topic to handle it, call watch_todos (topic_id ${id}, todo_id of the card, take_over: true); (3) then act on the card. ${readBeforeTakeOver}`
   const neverTakeOver = '- Never take a card over on your own: when the user only mentions the card and has not asked this topic to handle it, do not take it over, only say which topic manages it. Taking a card over makes its previous topic lose every progress notice of that card.'
-  // Tools take this topic as caller only when called by their own name (a tool_call wrapper hides the name).
-  const callerRetry = `- 工具回 CALLER_AMBIGUOUS（多总管会话并存）→ 原样重发带 caller_topic_id=${id}，按本名直呼（tool_call 包装里不采信 caller_topic_id）。`
+  // #201: a caller_topic_id is believed when the tool is open by its own name, or when the host confirms that this
+  // topic's Chief session is running; a refusal starts with [CODE] and is no tool error.
+  const callerRetry = `- 工具回 [CALLER_AMBIGUOUS]（多总管并存）→ 带 caller_topic_id=${id} 重发一次（按本名直呼，或宿主核实本话题总管在运行即采信）；仍被拒就别再试，按拒绝说明处理。`
   const lines = ownProject
     // #97: a topic handles cards of its own project only; the tools enforce it, this tells the Chief up front.
     ? [
@@ -383,7 +384,10 @@ export const FOLLOW_UP_REPORT_HEADING = '## 上一轮执行报告（摘要）'
 export const FOLLOW_UP_SPEC_HEADING = '## 原任务书（供对照）'
 const FOLLOW_UP_REPORT_MAX_CHARS = 3000
 // Which entry sent the instruction, by kind (todo_queue kinds).
-export const FOLLOW_UP_TRIGGERS = { message: 'message_todo', changes: 'request_changes', answer: 'answer_question', plan: 'confirm_plan' }
+// #204: `idle_rerun` / `failover` are the two reruns the orchestrator starts by itself on another model config
+// (a round that produced nothing; a model service error). They are not todo_queue kinds: an instruction of
+// these kinds that has to wait for a build slot is stored as `message`.
+export const FOLLOW_UP_TRIGGERS = { message: 'message_todo', changes: 'request_changes', answer: 'answer_question', plan: 'confirm_plan', idle_rerun: 'idle_rerun', failover: 'failover_rerun' }
 
 /**
  * #107: the prompt of a round that an instruction (message_todo / request_changes) starts on a card that had
@@ -483,7 +487,7 @@ function reviewDiffPreview(diffs) {
   return shown.join('\n\n')
 }
 
-export function buildReviewPrompt({ todo, project, memories = [], workerReport = '', workerReportSource = 'stored' }) {
+export function buildReviewPrompt({ todo, project, memories = [], workerReport = '', workerReportSource = 'stored', repoGuidelines = '' }) {
   const diffPreview = reviewDiffPreview(todo.diffs)
   const report = workerFinalReport(todo, workerReport)
   // A fresh session read is labelled as such only when it is what is quoted; anything else is a stored copy.
@@ -491,6 +495,21 @@ export function buildReviewPrompt({ todo, project, memories = [], workerReport =
     ? 'session'
     : workerReportSource === 'stored-read-failed' ? 'stored-read-failed' : 'stored'
   const memBlock = formatMemoryBlock(memories, 1200)
+  // #204: the reviewer checks the same checklist the Chief accepts the card against, and reads the same
+  // repository rules the worker was given. A card without a checklist gets neither heading nor checklist item.
+  const acceptance = acceptanceListOf(todo)
+  const acceptanceBlock = acceptance.length
+    ? `\nAcceptance Checklist (the card is accepted against every item; check each one yourself against the diff and the worktree, do not take the worker's word for it):\n${formatAcceptanceList(acceptance)}`
+    : ''
+  const checklist = [
+    'Functional correctness against specification & edge cases.',
+    'Regression risk, security boundaries, and test coverage.',
+    acceptance.length
+      ? `Acceptance Checklist: verify each of the ${acceptance.length} items above. If ANY item does not hold, the verdict is CHANGES_REQUESTED and your findings name the item number(s) that failed and why.`
+      : '',
+    'Do not commit, edit or leave files in the worktree: the merge takes exactly the commit this review started on, and a worktree that changed during the review cannot be merged on your verdict.',
+    'End your response with an explicit standalone verdict line. It counts only as the very last line, alone on that line: no backticks, quotes, code fence, list marker or added condition (a condition means CHANGES_REQUESTED):',
+  ].filter(Boolean).map((line, i) => `${i + 1}. ${line}`)
 
   return [
     `Perform an independent READ-ONLY code review for Todo #${todo.number}: "${todo.title}".`,
@@ -501,6 +520,8 @@ export function buildReviewPrompt({ todo, project, memories = [], workerReport =
     '',
     'Task Specification:',
     todo.spec || todo.title,
+    acceptanceBlock,
+    repoGuidelines ? `\nRepository Guidelines (AGENTS.md / CLAUDE.md):\n${repoGuidelines}` : '',
     memBlock ? `\nRelevant Project & Review Memories:\n${memBlock}` : '',
     '',
     "Worker's Final Report (the build agent's own account of this round — self-reported, verify it, do not trust it):",
@@ -513,10 +534,7 @@ export function buildReviewPrompt({ todo, project, memories = [], workerReport =
     diffPreview || '(No file diffs recorded; inspect the worktree directly if needed.)',
     '',
     'Review Checklist:',
-    '1. Functional correctness against specification & edge cases.',
-    '2. Regression risk, security boundaries, and test coverage.',
-    '3. Do not commit, edit or leave files in the worktree: the merge takes exactly the commit this review started on, and a worktree that changed during the review cannot be merged on your verdict.',
-    '4. End your response with an explicit standalone verdict line. It counts only as the very last line, alone on that line: no backticks, quotes, code fence, list marker or added condition (a condition means CHANGES_REQUESTED):',
+    ...checklist,
     '   VERDICT: APPROVED',
     '   or',
     '   VERDICT: CHANGES_REQUESTED',
@@ -595,6 +613,13 @@ export function buildAutomatedWakePrompt({ topic, todo, project, reason, recentD
     ? `This card has now failed ${failStreak} rounds in a row (last error above). Do NOT call run_build again unchanged: first read the build conversation (get_todo_conversation), then change what caused it (a valid model in configure_agent, a smaller or clearer spec, another agent), or ask the user.`
     : ''
 
+  // #204: the same card sent back by the independent review again and again: repeating the same kind of
+  // rework instruction is what did not work.
+  const reworkStreak = consecutiveReworkRounds(todo)
+  const reworkGuidance = todo.gateKind === 'changes' && reworkStreak >= REWORK_STREAK_THRESHOLD
+    ? `This card has now been sent back by the independent review ${reworkStreak} times in a row (已连续 ${reworkStreak} 次被审查退回). Do NOT just forward the findings as one more rework message of the same kind: pick a different route first — (1) 换切法: re-cut the task or the approach (update_todo the spec so it says what the rounds keep getting wrong); (2) 换 agent: dispatch it to another builder agent; (3) 换思考档: raise the reasoning effort or change the model of the agent (configure_agent); (4) 拆小: split it into smaller cards that can each pass review. Say in your reply which route you took and why.`
+    : ''
+
   return [
     digestBlock + 'Automated notice (not typed by the user): a watched todo changed state:',
     `- #${todo.number} "${todo.title}" (todo_id=${todo.id}, project=${project.name}): phase=${todo.phase}, gate=${todo.gateOwner}/${todo.gateKind}, reason=${reason}`,
@@ -619,6 +644,7 @@ export function buildAutomatedWakePrompt({ topic, todo, project, reason, recentD
     '',
     autopilotGuidance,
     streakGuidance,
+    reworkGuidance,
   ].filter(Boolean).join('\n')
 }
 
@@ -635,6 +661,29 @@ export function consecutiveFailedRounds(todo) {
     const ev = String(tl[i]?.event || '')
     if (/^(构建完成|成果已交付|部署已执行|已合并|实施方案已生成)/.test(ev)) break
     if (/^(构建失败|启动失败)/.test(ev)) n += 1
+  }
+  return n
+}
+
+// #204: from how many CHANGES_REQUESTED verdicts in a row the Chief is told to change route.
+export const REWORK_STREAK_THRESHOLD = 2
+
+/**
+ * #204: independent reviews in a row that ended in CHANGES_REQUESTED (timeline line `独立审查结论：需修改`,
+ * written by the review settle), counted from the end of the timeline. The count ends at an approved review
+ * (`独立审查结论：通过`), a merge (`已合并`) or a delivered text result (`成果已交付`). A `构建完成` that is newer
+ * than every verdict ends it too (count 0: that build has not been reviewed yet). A `构建完成` BETWEEN two
+ * rejections does not: it is the rework round itself, written by every round that commits, and stopping
+ * there would cap the count at 1.
+ */
+export function consecutiveReworkRounds(todo) {
+  const tl = Array.isArray(todo?.timeline) ? todo.timeline : []
+  let n = 0
+  for (let i = tl.length - 1; i >= 0; i -= 1) {
+    const ev = String(tl[i]?.event || '')
+    if (/^(独立审查结论：通过|已合并|成果已交付)/.test(ev)) break
+    if (/^构建完成/.test(ev) && n === 0) break
+    if (/^独立审查结论：需修改/.test(ev)) n += 1
   }
   return n
 }

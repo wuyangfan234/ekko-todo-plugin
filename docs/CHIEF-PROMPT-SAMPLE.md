@@ -4,6 +4,7 @@
 
 - 数据来源：2026-11-30 对插件库 `ekko-todo.sqlite` 做只读 `VACUUM INTO` 快照，在快照上渲染管理 #175 的话题（7 个项目、12 个 Agent、本话题 4 张在飞卡、8 条记忆）；快照用后即删，线上库未被写入。
 - 脱敏：协议段（ROLE 至 TOOLS）是原文，只把其中插入的话题 ID 与项目 ID 换成占位；DATA 段的数据全部换成中性占位：项目名与仓库名换成「示例应用 (demo-app)」这类示例名，项目 / Agent / 话题 / 卡的 ID 换成 `proj-00000001`、`agent-0000000d`、`topic-00000001`、`td-00000005` 这类保留格式的占位，卡号换成 `#001`…`#009`，Agent 名称与职责换成通用称呼，自建网关模型换成 `custom:<gateway>/<model>`，仓库路径换成 `/path/to/<名>`，GitHub 属主换成 `<owner>`，记忆正文只保留标题与字数（个人配置类标题改成通用描述）；宿主记忆摘录用占位句代替（线上取 `/api/hermes/memory` 前 1200 字）。字数等度量取自真实快照，未随占位重算。
+- #201 起 SCOPE 段的 CALLER_AMBIGUOUS 那一行改写如下（样例已同步）：拒绝不再是工具报错，返回 `ok: true` + `data.refused: true` + `data.code`，正文以 `[CALLER_AMBIGUOUS]` 这类「[代码] 原因」开头；总管带上本话题 caller_topic_id 后，除「按本名直呼」外，宿主核实本话题总管会话正在运行也会采信（声明 + 宿主核实）；宿主说没在运行、不答复或超时仍拒绝，不要重复重试。
 - 同一快照、同一输入下：#175 之前 18,178 字 / 98 行，#175 之后 14,717 字 / 144 行。数据段随看板变大，预算只在 `scripts/chief-prompt-report.mjs` 的固定桩上断言（见 `docs/CHIEF-PROMPT-MAP.md`）。
 
 分段字符（真实快照，脱敏前）：
@@ -78,7 +79,7 @@ brief 是账本不是日记：Goal=完成形态；Progress=已完成 + 证据；
 ## SCOPE
 PROJECT SCOPE: this topic belongs to project sample-tool (proj-00000003) and handles cards of that project only.
 - 带 todo_id 的工具拒绝他项目的卡（TOPIC_PROJECT_MISMATCH），并点名话题。
-- 工具回 CALLER_AMBIGUOUS（多总管会话并存）→ 原样重发带 caller_topic_id=topic-00000001，按本名直呼（tool_call 包装里不采信 caller_topic_id）。
+- 工具回 [CALLER_AMBIGUOUS]（多总管并存）→ 带 caller_topic_id=topic-00000001 重发一次（按本名直呼，或宿主核实本话题总管在运行即采信）；仍被拒就别再试，按拒绝说明处理。
 - 为别的项目建的卡挂到那个项目的话题：告诉用户，这里不跟进。
 - When the user says this topic actually belongs to another project, call set_topic_project (topic_id topic-00000001, project_id of that project, 按本名直呼) yourself; never send the user to the topic menu.
 - If refused (cards here cannot move with it), the answer says what to do.

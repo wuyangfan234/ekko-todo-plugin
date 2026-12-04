@@ -252,7 +252,7 @@ PLUGIN_LOCALES 是 Studio 与 SDK 共用的只读语言清单，当前包含 en/
 | previousProjectId | string | 调用前话题所属的项目 ID；话题原先没有项目时为空字符串 ''；成功时必有 |
 | changed | boolean | 本次调用是否改了话题的项目；目标项目与当前项目相同时为 false，此时不写任何行、不发系统消息；成功时必有 |
 
-被拒绝时 ok 为 false、不含 data，error 取值：CALLER_AMBIGUOUS（无法确定调用方：未带会话身份且不是「恰好一个总管会话按工具名开着本工具」）、NOT_TOPIC_CHIEF（调用方不是总管会话，或 topic_id 不是调用方自己所在的话题）、TOPIC_ARCHIVED（话题已归档）、PROJECT_NOT_FOUND（project_id 为空或不是已登记项目）、TOPIC_HAS_OTHER_CARDS（话题已有项目，且其中有不属于目标项目的卡片）。拒绝时不做任何写入，content 给出原因与下一步。输入：topic_id（必填，1–120 字符）、project_id（必填，至多 120 字符）、reason（可选，至多 500 字符，默认空，写进话题系统消息）。
+被拒绝时不做任何写入。身份与归档类拒绝（#201 起按「身份 / 作用域拒绝的返回形状」一节返回 ok: true、data 为 { refused: true, code }，不含上表字段）：CALLER_AMBIGUOUS（无法确定调用方：未带会话身份，既没有「恰好一个总管会话按工具名开着本工具」，也没有宿主核实 topic_id 所指话题的总管会话正在运行）、NOT_TOPIC_CHIEF（调用方不是总管会话，或 topic_id 不是调用方自己所在的话题）、TOPIC_ARCHIVED（话题已归档）。执行类失败仍是 ok 为 false、不含 data：PROJECT_NOT_FOUND（project_id 为空或不是已登记项目）、TOPIC_HAS_OTHER_CARDS（话题已有项目，且其中有不属于目标项目的卡片）。拒绝时不做任何写入，content 给出原因与下一步。输入：topic_id（必填，1–120 字符）、project_id（必填，至多 120 字符）、reason（可选，至多 500 字符，默认空，写进话题系统消息）。
 
 ### get_todo_detail 工具输出 data
 
@@ -280,7 +280,40 @@ PLUGIN_LOCALES 是 Studio 与 SDK 共用的只读语言清单，当前包含 en/
 | question? | object | 仅当卡片正在等用户答复时出现：{ title, why, options: [{ label, recommended }] }；否则省略，无默认值 |
 | lastError? | string | 仅当卡片有最近错误时出现；否则省略，无默认值 |
 
-边界：topicMessages 只含 todo_id 等于本卡的消息，话题里的普通聊天（todo_id 为空）和别的卡的消息一律不返回；接管之后，原话题里针对本卡的消息仍会返回（各自带 topicId）。被拒绝时 ok 为 false、不含 data，error 取值：TOPIC_PROJECT_MISMATCH（调用方总管的话题不属于卡片的项目，或话题没有项目）、CALLER_AMBIGUOUS（无法确定调用方）、NOT_FOUND（卡片不存在或 todo_id 为空）。同项目的任何话题都可以读，不要求是管理话题。content 是同一份内容的可读摘要（标题行、管理话题、任务书全文、时间线、针对本卡的对话），不是 JSON。
+边界：topicMessages 只含 todo_id 等于本卡的消息，话题里的普通聊天（todo_id 为空）和别的卡的消息一律不返回；接管之后，原话题里针对本卡的消息仍会返回（各自带 topicId）。被拒绝时不返回卡片内容：TOPIC_PROJECT_MISMATCH（调用方总管的话题不属于卡片的项目，或话题没有项目）与 CALLER_AMBIGUOUS（无法确定调用方）#201 起按「身份 / 作用域拒绝的返回形状」一节返回 ok: true、data 只有 { refused: true, code }；NOT_FOUND（卡片不存在或 todo_id 为空）仍是 ok 为 false、不含 data。同项目的任何话题都可以读，不要求是管理话题。content 是同一份内容的可读摘要（标题行、管理话题、任务书全文、时间线、针对本卡的对话），不是 JSON。
+
+### 身份 / 作用域拒绝的返回形状（#201）
+
+总管工具判定「调用方是谁、能不能动这张卡 / 这个话题」时的拒绝，不再算工具报错。宿主 MCP 桥（hermes-web-ui/bin/plugins.mjs）按 `isError: !result.ok` 标错，Hermes 对同一 MCP 服务连续 3 次报错会暂停整个服务约 60 秒（只读工具也被拒），所以这类拒绝改为 ok: true。适用的 code（loop-guard.mjs 的 POLICY_REFUSAL_CODES）：CALLER_AMBIGUOUS、NOT_TOPIC_CHIEF、TOPIC_ARCHIVED、TOPIC_PROJECT_MISMATCH、TODO_TOPIC_NOT_MANAGER。不新增存储字段，无迁移；回滚到 0.9.93 即恢复旧形状（ok: false + error，content 无方括号前缀）。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| ok | boolean | 恒为 true：调用被拒但不是工具故障；什么都没做 |
+| content | string | 以 `[<code>] ` 开头（方括号、大写 code、一个空格），后接原来的中文原因与下一步；必有 |
+| error | string | 与 data.code 相同，仅为兼容按 error 读的旧读者；是否失败以 ok 为准 |
+| data.refused | boolean | 恒为 true；只在拒绝时出现，正常结果不带这个字段 |
+| data.code | string | 上列 5 个 code 之一；必有 |
+| data.topicScopeReason | object | 仅 list_todos 对「有作用域原因的话题」的拒绝才带，结构同 stateSnapshot.topics[].topicScopeReason；可省略 |
+
+真正的执行失败不变：ok 为 false，error 为 NOT_FOUND、PROJECT_NOT_FOUND、TOPIC_HAS_OTHER_CARDS、COMPLETE_REFUSED、ACCEPTANCE_*、MERGE_* 等，或抛错。插件自己的重试守卫按同一前缀识别拒绝（policyRefusalTextOf：裸文本、Hermes 的 `{"result": "<text>"}`、外面再包一层 `<untrusted_tool_result …>` 都认；只有开头是上列 code 才算）：同一工具同一拒绝连续 3 次仍停轮（#173），同参数连续 2 次仍提示（#178）。
+
+### caller_topic_id 的采信条件（#108、#163、#201）
+
+caller_topic_id（可选字符串，至多 120 字符；list_todos 与所有带 todo_id 的工具都有；create_todo 没有）在调用未带会话身份时生效，带会话身份时忽略。两种证据之一成立才采信：
+
+- 按名（#108）：该话题的总管会话正按本工具的名字开着本工具（openToolCalls，120 秒内）。另一个会话按名开着本工具时，以按名证据为准，不再问宿主。
+- 声明 + 宿主核实（#201）：内存里的证据定不下来时，插件每次调用问一次宿主「该话题的总管会话此刻是否在运行」（sessions.connect → resumed.isWorking，700 ms 截止，再退到 sessions.get；同账号、Profile、会话的答复缓存 1500 ms，仅在内存）。只有宿主答「在运行」且话题同账号同 Profile、未归档、在插件里标记为运行中、chiefSessionId 正是被核实的会话时才采信（resolveChiefCaller 的 tier 为 host-confirmed）；包了一层 tool_call、或同时有多个总管在运行，都不影响。宿主答「没在运行」、不支持查询、超时、连接已结束（unknown）、话题不存在或不属于本账号 / Profile、话题没有总管会话：一律拒绝（CALLER_AMBIGUOUS），拒绝正文括号里写明宿主的答复。
+
+采信后照常检查项目归属与管理话题。残留限制：宿主只能确认「该话题的总管在运行」，不能确认「就是它在调用」；同账号同 Profile 下两个都在运行的总管互填对方话题 id 时，按被填的话题判定，只能动那个话题管理的卡。
+
+### 只读卡片查询不因调用方不明而拒绝（#202）
+
+适用 get_todo_detail、get_todo_diff、get_todo_conversation（带 todo_id 且只读的三个工具）。调用未带会话身份时：
+
+- 判定调用方不看 caller_topic_id：没有候选（不是总管调用）→ 放行；多个候选 → 只要有一个属于卡片所在项目就放行，都不属于时回 CALLER_AMBIGUOUS；只有一个候选 → 照常按项目归属判定（别的项目的话题回 TOPIC_PROJECT_MISMATCH）。
+- caller_topic_id 照收（默认 ''），不参与判定，也不问宿主；填的 id 不是本账号本 Profile 的话题（不存在、跨账号、跨 Profile）或是归档话题时仍拒（CALLER_AMBIGUOUS）。
+- 带会话身份时规则不变。写入、改状态的工具（message_todo、complete_todo、run_build、run_review、merge_build、update_todo、watch_todos 等）仍按上一节 fail-closed。
+- 没有新增字段与存储，无迁移；list_todos 的多项目歧义规则不变。
 
 ### 卡片上存储的提问 question（#134，0.9.85 起新增 askedFrom）
 
@@ -409,3 +442,14 @@ search-workspace 话题结果新增可选字段 messageSource（'hot' | 'cold'�
 - plugin.json configSchema topicSeqSelfHeal 布尔，默认 true：插件加载时，对「有 chief 行、最后一条 chief 之后还有 human 行（send_error 为空，冷表也算）、且最后 chief 之后多于 20 行」的话题，若按 (created_at, rowid) 排序会让最后一条 chief 后移，就按该顺序把整个话题（含冷表行）重排为 1..N，并追加一条 system 行「已修正消息顺序…」、写插件日志。其余话题（含已按时间排好、末尾只是一条没回答的问题）一行都不写；第二次加载也不写。false = 不做加载时自愈。
 - RPC audit-topic-seq（只读，输入 null）：输出 { checkedTopics, topics, selfHeal }。topics 为调用者 run.identity 下「最后 chief 之后还有 human」的话题，按 offset 从大到小：topicId、title（缺省 ''）、maxSeq、lastChiefSeq（≥1）、offset = maxSeq − lastChiefSeq、humansAfterLastChief（≥1）、buried（offset > 20）。selfHeal：enabled、healedTopics、writes（本次加载自愈写入行数，正常库为 0）。
 - 离线脚本 scripts/repair-topic-transcript.mjs：默认写空 host_message_id，按「种类 + 去空白归一化文本 + 10 分钟内」去重，早于话题最老热行的宿主行不处理。--trust-host-ids 才写宿主行号，且每条都须严格落在时间上前后两条话题行的数字宿主 id 之间，任一条不满足整批拒绝（退出码 1）。--json 输出计划/结果；运行结束打印话题尾部 5 行。脚本不触发自愈。
+
+过早交回催促与红门禁回流（#205）配置（plugin.json configSchema）。两个开关互相独立，都在编排器创建时读一次（改后要插件重载才生效）；只多两个可选的 todos.evidence 键，不加列、不改表、无需迁移、不升版本。判定条件、时间线文案、催促发不出去时的处理见 docs/CONTRACTS.md「Premature hand-back and red-gate return (#205…)」一段，这里不重复：
+- prematureYieldNudge 布尔，默认 true：构建轮有改动（HEAD 或工作树 tree 离开本轮基线）但最后一条回复以执行者自己的下一步打算收尾时，在测试门禁开跑前让同一会话把说到的事做完再交回，卡保持 building。false = 回滚：不评估这条规则、不写 yieldNudges、不发指令、不写时间线。
+- testGateAutoFix 布尔，默认 true：AUTO 话题里构建轮的测试门禁退出码非 0（非部署卡、本轮未被停止）时，把门禁摘要和前 5 个失败用例名发回同一构建会话修一次，卡保持 building；第二次红照旧停在用户的合并关口。false = 回滚：首次红直接进用户关口、不写 testFixNudges、不发指令、不写这条规则的时间线。
+- todos.evidence.yieldNudges 整数，可选，缺省 = 0，范围 0–1，单位「次」（上限固定为 1，不可配）：这张卡已催过几次过早交回。产出被接受（到达构建关口，或按文本交付结算）时清零；失败轮与空转轮不清零。
+- todos.evidence.testFixNudges 整数，可选，缺省 = 0，范围 0–1，单位「次」（上限固定为 1，不可配）：这张卡已把红门禁自动发回几次。只有门禁通过（退出码 0）的一轮才清零；红着停在用户关口的卡保持 1。
+- 开关关掉后，库里已有的值原样保留，不再参与判定。
+
+审查运行失败自动重派（AUTO 少人工干预）配置（plugin.json configSchema）。编排器创建时读一次；只多一个可选的 todos.evidence 键，不加列、不改表、无需迁移：
+- reviewFailAutoRetry 布尔，默认 true：AUTO 话题里独立审查的运行失败（会话异常结束，结论为 review_failed，没有人读过代码；被停止的审查、卡上有未答复问题时不算）时，平台自动重派一次独立审查，卡回到 reviewing，不唤醒总管。连续第二次失败照旧停在用户关口（gateKind review_failed）。重派发不出去时把这一次机会还回去，卡停在用户关口并写一条时间线。false = 回滚：首次失败直接进用户关口、不写 reviewFailRetries、不派发、不写这条规则的时间线。
+- todos.evidence.reviewFailRetries 整数，可选，缺省 = 0，范围 0–1，单位「次」（上限固定为 1，不可配）：这张卡在当前这串连续失败里已自动重派过几次审查。审查给出结论（通过或需修改）时清零；连续失败停在用户关口的卡保持 1，之后人工或总管重派的审查再失败不会再自动重派。

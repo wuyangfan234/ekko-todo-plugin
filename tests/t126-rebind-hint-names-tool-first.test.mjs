@@ -299,7 +299,7 @@ test('#126 control: the kept texts are still what is said (adopted topic, tool w
     // set_topic_project from a session that is no Chief.
     const stranger = await call('set_topic_project', { topic_id: topicA.id, project_id: beta.id }, runFrom('sess-nobody'))
     assert.equal(stranger.error, 'NOT_TOPIC_CHIEF', stranger.content || stranger.thrown)
-    assert.equal(stranger.content, '未做任何改动：话题的项目归属只能由该话题自己的总管会话修改，本次调用方不是任何话题的总管会话。用户本人可在话题菜单「改挂项目」操作。')
+    assert.equal(stranger.content, '[NOT_TOPIC_CHIEF] 未做任何改动：话题的项目归属只能由该话题自己的总管会话修改，本次调用方不是任何话题的总管会话。用户本人可在话题菜单「改挂项目」操作。')
     // TOPIC_HAS_OTHER_CARDS: a card of the topic's own project is in the way.
     const own = await mk(alpha, topicA, '甲卡')
     const held = await call('set_topic_project', { topic_id: topicA.id, project_id: beta.id }, runFrom('sess-alpha'))

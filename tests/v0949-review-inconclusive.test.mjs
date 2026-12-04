@@ -19,12 +19,12 @@ const parse = text => orchestratorModule.parseReviewVerdict?.(text)
 
 // ---- harness ---------------------------------------------------------------------------------------------
 
-function setup() {
+function setup({ config = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ekko-inconclusive-'))
   const dataDir = join(root, 'data')
   const db = createDatabase(dataDir, {})
   const log = { warn() {}, info() {}, error() {} }
-  const orch = createOrchestrator({ db, dataDir, config: {}, log, settleDelaysMs: [0, 0, 0, 0], clock: () => Date.now() })
+  const orch = createOrchestrator({ db, dataDir, config, log, settleDelaysMs: [0, 0, 0, 0], clock: () => Date.now() })
   let seq = 0
   const sessions = new Map()
   // runs: every sessions.run call, in order ({ id, input }). runError: the next sessions.run throws it.
@@ -484,7 +484,8 @@ test('#47: when the request for the verdict cannot be sent, the card goes to the
 // ---- 3. a failed review run -------------------------------------------------------------------------------
 
 test('#47: a review run that failed is review_failed, worded differently from a rejection, and is not rerun', async () => {
-  const ctx = setup()
+  // reviewFailAutoRetry off = the settle as it was in 0.9.93 (the redispatch on AUTO topics: auto-hands-off.test.mjs).
+  const ctx = setup({ config: { reviewFailAutoRetry: false } })
   try {
     const card = await reviewingCard(ctx)
     const { todo } = card

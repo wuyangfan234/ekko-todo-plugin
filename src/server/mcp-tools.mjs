@@ -1,5 +1,23 @@
 import { formatScheduleRuleLabel } from './schedule-engine.mjs'
 import { normalizeAcceptance } from './acceptance.mjs'
+import { formatPolicyRefusal, isPolicyRefusalCode } from '../shared/loop-guard.mjs'
+
+/**
+ * #201: the answer of an identity / scope refusal (POLICY_REFUSAL_CODES in loop-guard.mjs). ok: true, because the
+ * host MCP bridge turns every ok: false into an MCP isError and Hermes counts those towards the server's circuit
+ * breaker (3 in a row pause the whole ekko-todo server for about 60 s). Nothing ran: data.refused is true,
+ * data.code the code, content `[<code>] <reason>`; `error` repeats the code for readers keyed on it (whether a
+ * call failed is decided by ok). A failure of the tool itself stays ok: false + error.
+ */
+export function refusedToolResult(code, text, extra = {}) {
+  return { ok: true, content: formatPolicyRefusal(code, text), error: code, data: { ...extra, refused: true, code } }
+}
+
+/** #201: a coded refusal as refusedToolResult, any other code as the tool error it was (ok: false). */
+export function codedToolResult(code, text, extra = {}) {
+  if (isPolicyRefusalCode(code)) return refusedToolResult(code, text, extra)
+  return { ok: false, content: text, error: code, ...(Object.keys(extra).length ? { data: extra } : {}) }
+}
 
 /**
  * Registers 34 MCP tools on the dedicated `ekko-todo` MCP server:
@@ -169,11 +187,16 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
   // #117: and only on cards its own topic manages (todos.topic_id); a Chief of another topic of the project
   // is refused with TODO_TOPIC_NOT_MANAGER. get_todo_conversation, get_todo_diff, get_todo_detail (read only)
   // and watch_todos (which decides itself, see there) stay open to every Chief topic of the project.
+  // #202: the three read-only ones (readOnly: true) are not refused because the caller is unknown either: with
+  // several possible callers they pass when one of them is a topic of the card's project, and their
+  // caller_topic_id is accepted but takes no part (no host query; only an id that is no topic of this account and
+  // profile, or an archived one, is refused). See readOnlyTodoScopeCheck in orchestrator.mjs. Everything below
+  // about CALLER_AMBIGUOUS applies to the tools that write.
   // The caller is identified by its session; when the call carries none and several Chief sessions may be
   // making it, the call is refused (CALLER_AMBIGUOUS) until the Chief names its own topic in caller_topic_id.
   // #108: the named topic is believed only when it is one of the candidates and its Chief session has this
   // tool open under its own name (a tool_call wrapper is no evidence); any other value is refused with CALLER_AMBIGUOUS.
-  const CALLER_TOPIC_ID = { type: 'string', maxLength: 120, description: 'Only when a call was refused with CALLER_AMBIGUOUS: the id of the topic you are the Chief of (topic_id of "Current Topic" in your instructions). Leave it out otherwise. It is accepted only when that topic is one of the possible callers and its Chief session has this tool open under its own name (call the tool directly: a call made through a tool_call wrapper is never accepted); the id of any other topic, or a value that cannot be verified, is refused with CALLER_AMBIGUOUS.' }
+  const CALLER_TOPIC_ID = { type: 'string', maxLength: 120, description: 'Only when a call was refused with CALLER_AMBIGUOUS: the id of the topic you are the Chief of (topic_id of "Current Topic" in your instructions). Leave it out otherwise. It is accepted when that topic is one of the possible callers and its Chief session has this tool open under its own name, or (#201) when the host confirms that this topic\'s Chief session is running right now (same account and profile, topic not archived and running; also through a tool_call wrapper). A value the host does not confirm (not running, no answer, timeout), the id of another account or profile, or of an archived topic is refused with CALLER_AMBIGUOUS; do not resend the same call then. A refusal answers ok: true with data.refused: true, data.code and a content starting with [CODE]. #202: get_todo_detail, get_todo_diff and get_todo_conversation only read; they accept it but ignore it (no host query) and are not refused because the caller is unknown; only an id that is no topic of this account and profile, or an archived one, is refused there.' }
   const reg = def => {
     if (!def.inputSchema?.properties?.todo_id) {
       disposers.push(ctx.extensions.tools.register(def))
@@ -182,11 +205,17 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     const inputSchema = { ...def.inputSchema, properties: { ...def.inputSchema.properties, caller_topic_id: CALLER_TOPIC_ID } }
     const execute = async (input, run) => {
       const { caller_topic_id: callerTopicId = '', ...rest } = input || {}
-      const refusal = rest.todo_id && typeof orchestrator.chiefTodoScopeCheck === 'function'
-        ? orchestrator.chiefTodoScopeCheck(run, def.name, rest.todo_id, callerTopicId)
+      // #201: a declared caller without session id is checked against the host once per call; the same answer
+      // decides the guard below and the tool's own caller checks (watch_todos).
+      // #202: a read-only tool ignores the declaration, so the host is not asked for it.
+      const caller = rest.todo_id && callerTopicId && !def.readOnly && typeof orchestrator.confirmChiefCaller === 'function'
+        ? await orchestrator.confirmChiefCaller(run, def.name, callerTopicId)
         : null
-      if (refusal) return { ok: false, content: refusal.text, error: refusal.code }
-      return def.execute(rest, run, { callerTopicId })
+      const refusal = rest.todo_id && typeof orchestrator.chiefTodoScopeCheck === 'function'
+        ? orchestrator.chiefTodoScopeCheck(run, def.name, rest.todo_id, callerTopicId, caller ? { caller } : {})
+        : null
+      if (refusal) return codedToolResult(refusal.code, refusal.text)
+      return def.execute(rest, run, { callerTopicId, ...(caller ? { caller } : {}) })
     }
     disposers.push(ctx.extensions.tools.register({ ...def, inputSchema, execute }))
   }
@@ -291,11 +320,15 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     },
     async execute(input, run) {
       const wanted = { projectId: input?.project_id || '', topicId: input?.topic_id || '', phase: input?.phase || '', allProjects: Boolean(input?.all_projects), callerTopicId: input?.caller_topic_id || '' }
+      // #201: a declared caller without session id is checked against the host once (see confirmChiefCaller).
+      const caller = wanted.callerTopicId && typeof orchestrator.confirmChiefCaller === 'function'
+        ? await orchestrator.confirmChiefCaller(run, 'list_todos', wanted.callerTopicId)
+        : null
       const scope = typeof orchestrator.chiefListScope === 'function'
-        ? orchestrator.chiefListScope(run, 'list_todos', wanted)
+        ? orchestrator.chiefListScope(run, 'list_todos', { ...wanted, ...(caller ? { caller } : {}) })
         : { filter: wanted }
       // A refusal and an empty list always say why: data.topicScopeReason is the structured reason of the topic.
-      if (scope.error) return { ok: false, content: scope.error, error: scope.code || 'TOPIC_PROJECT_MISMATCH', ...(scope.topicScopeReason ? { data: { topicScopeReason: scope.topicScopeReason } } : {}) }
+      if (scope.error) return codedToolResult(scope.code || 'TOPIC_PROJECT_MISMATCH', scope.error, scope.topicScopeReason ? { topicScopeReason: scope.topicScopeReason } : {})
       const scopeNote = scope.chief && scope.topicScopeReason ? `\n（${scope.topicScopeReason.message}）` : ''
       const rows = db.listTodosLight(run.identity.userId, run.identity.profile, {
         projectId: scope.filter.projectId || undefined,
@@ -761,9 +794,11 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       // #97: a card is watched only from a topic of its own project. #117: only from its managing topic.
       let res
       try {
-        res = orchestrator.watchTodoFromTopic(run, { topicId: input.topic_id, todoId: input.todo_id, reason: input.reason || 'Watched by chief', takeOver: input.take_over === true, callerTopicId: meta.callerTopicId || '' })
+        res = orchestrator.watchTodoFromTopic(run, { topicId: input.topic_id, todoId: input.todo_id, reason: input.reason || 'Watched by chief', takeOver: input.take_over === true, callerTopicId: meta.callerTopicId || '', ...(meta.caller ? { caller: meta.caller } : {}) })
       } catch (err) {
-        return { ok: false, content: err?.message || String(err), error: err?.code || 'TOPIC_PROJECT_MISMATCH' }
+        // #201: a coded identity / scope refusal answers as a refusal; an uncoded error (unknown card or topic) stays ok: false.
+        if (err?.code) return codedToolResult(err.code, err.message)
+        return { ok: false, content: err?.message || String(err), error: 'TOPIC_PROJECT_MISMATCH' }
       }
       if (res?.tookOver) {
         return { ok: true, content: `Topic ${res.topicId} now manages ${input.todo_id} (taken over from ${res.fromTopicId || 'no topic'}) and watches it. The previous topic no longer receives its progress.`, data: { topicId: res.topicId, todoId: res.todoId, tookOver: true, fromTopicId: res.fromTopicId } }
@@ -921,7 +956,9 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       try {
         done = await orchestrator.setTopicProject(run, { topicId: input.topic_id, projectId: input.project_id, reason: input.reason })
       } catch (err) {
-        if (err?.code) return { ok: false, content: err.message, error: err.code }
+        // #201: CALLER_AMBIGUOUS / NOT_TOPIC_CHIEF / TOPIC_ARCHIVED answer as a refusal; PROJECT_NOT_FOUND and
+        // TOPIC_HAS_OTHER_CARDS stay ok: false.
+        if (err?.code) return codedToolResult(err.code, err.message)
         throw err
       }
       const { topic, project, previousProjectId, previousName, changed, foreignTodoCount } = done

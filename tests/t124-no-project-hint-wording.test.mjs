@@ -111,7 +111,7 @@ test('#124 a tool that names a card, from a topic without a project: the first t
       assert.ok(check.text.indexOf('set_topic_project') < check.text.indexOf('请到项目 alpha 的话题'), check.text)
       const res = await call('run_build', { todo_id: card.id }, runFrom(session))
       assert.equal(res.error, MISMATCH, res.content || res.thrown)
-      assert.ok(res.content.startsWith(lead), res.content)
+      assert.ok(res.content.startsWith(`[${MISMATCH}] ${lead}`), res.content)
       for (const old of OLD) assert.doesNotMatch(res.content, old, session)
       // What #121 and #123 wrote at the end is still there, word for word.
       assert.ok(res.content.includes(`也可以直接调用 set_topic_project（topic_id ${topic.id}，project_id ${alpha.id}）把本话题绑定到项目 alpha`), res.content)
@@ -146,11 +146,11 @@ test('#124 list_todos from a topic without a project: one instruction, not two t
     const { call, runFrom, fresh, detached, topicOf } = ctx
     for (const [session, topic] of [['sess-fresh', fresh], ['sess-detached', detached]]) {
       const res = await call('list_todos', {}, runFrom(session))
-      assert.equal(res.ok, false)
+      assert.equal(res.ok, true)
       assert.equal(res.error, MISMATCH, res.content || res.thrown)
       assert.equal(
         res.content,
-        `${HINT}：话题「${topic.title}」未归属任何项目，看不到任何项目的卡片；请调用 set_topic_project 把本话题绑定到一个项目（topic_id ${topic.id}，project_id 见 list_projects 或项目清单），不必让用户去操作。`,
+        `[${MISMATCH}] ${HINT}：话题「${topic.title}」未归属任何项目，看不到任何项目的卡片；请调用 set_topic_project 把本话题绑定到一个项目（topic_id ${topic.id}，project_id 见 list_projects 或项目清单），不必让用户去操作。`,
       )
       // Neither half of the old pair is left: "use the menu first" and "no need for the menu".
       for (const old of OLD) assert.doesNotMatch(res.content, old, session)

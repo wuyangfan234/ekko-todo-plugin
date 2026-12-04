@@ -122,17 +122,17 @@ test('#138 A-2: CLI identity + own active run declaring another topic (idle, cro
     // topicA is active; topicB is idle -> declaring topicB is refused
     await hostEvent('chat.run.started', 'sess-cli-a')
     const otherIdle = await call('set_topic_project', { topic_id: topicB.id, project_id: alpha.id })
-    assert.equal(otherIdle.ok, false)
+    assert.equal(otherIdle.ok, true)
     assert.equal(otherIdle.error, 'CALLER_AMBIGUOUS')
     assert.equal(topicOf(topicB.id).projectId, '')
     // Cross-user impersonation (userId=2 trying to bind userId=1's active topicA) -> refused
     const crossUser = await call('set_topic_project', { topic_id: topicA.id, project_id: alpha.id }, makeRun({ userId: 2, profile: 'default', surface: 'mcp' }))
-    assert.equal(crossUser.ok, false)
+    assert.equal(crossUser.ok, true)
     assert.equal(crossUser.error, 'CALLER_AMBIGUOUS')
     assert.equal(topicOf(topicA.id).projectId, '')
     // Cross-profile impersonation (profile='other' trying to bind default's active topicA) -> refused
     const crossProfile = await call('set_topic_project', { topic_id: topicA.id, project_id: alpha.id }, makeRun({ userId: 1, profile: 'other', surface: 'mcp' }))
-    assert.equal(crossProfile.ok, false)
+    assert.equal(crossProfile.ok, true)
     assert.equal(crossProfile.error, 'CALLER_AMBIGUOUS')
     assert.equal(topicOf(topicA.id).projectId, '')
   } finally { ctx.cleanup() }
@@ -160,7 +160,7 @@ test('#138 A-4: bare declaration with no active Chief run -> refused', async () 
   try {
     const { call, alpha, topicA, topicOf } = ctx
     const bare = await call('set_topic_project', { topic_id: topicA.id, project_id: alpha.id })
-    assert.equal(bare.ok, false)
+    assert.equal(bare.ok, true)
     assert.equal(bare.error, 'CALLER_AMBIGUOUS')
     assert.equal(topicOf(topicA.id).projectId, '')
   } finally { ctx.cleanup() }

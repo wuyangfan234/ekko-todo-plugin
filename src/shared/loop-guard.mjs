@@ -126,8 +126,13 @@ export function detectChiefLoop(messages) {
 /** This many refusals in a row of one tool, with no other tool in between, stop the run. */
 export const REFUSED_TOOL_STREAK_LIMIT = 3
 
-/** The refusal message of a tool result that is exactly `{"error": "<non-empty string>"}`, else ''. */
+/**
+ * The refusal message of a tool result, else ''. Two shapes: exactly `{"error": "<non-empty string>"}` (a host
+ * block, #173), and #201's identity / scope refusal of an ekko-todo tool (see policyRefusalTextOf).
+ */
 export function refusalTextOf(content) {
+  const policy = policyRefusalTextOf(content)
+  if (policy) return policy
   const text = textOf(content).trim()
   if (!text.startsWith('{')) return ''
   try {
@@ -139,6 +144,53 @@ export function refusalTextOf(content) {
   } catch {
     return ''
   }
+}
+
+// ── #201 identity / scope refusals that are no tool error ──────────────────────────────────────────────
+// The host MCP bridge marks a plugin tool result isError exactly when `ok` is false, and Hermes counts every
+// isError result towards the MCP server's circuit breaker (3 in a row pause the whole server for about 60 s,
+// read-only tools included). A refusal of the caller's identity or scope is a policy answer, not a failure of
+// the server, so these tools answer it as ok: true, data: { refused: true, code } and a content that starts
+// with `[<code>] `. The model reads the same text; this file still counts it as a refusal (refused-tool streak,
+// repeat-failed hint), so the plugin's own retry guard keeps stopping a run that sends the refused call again.
+
+/** Error codes that are answered as a refusal (ok: true, data.refused) instead of a tool error. */
+export const POLICY_REFUSAL_CODES = Object.freeze(['CALLER_AMBIGUOUS', 'NOT_TOPIC_CHIEF', 'TOPIC_ARCHIVED', 'TOPIC_PROJECT_MISMATCH', 'TODO_TOPIC_NOT_MANAGER'])
+
+const POLICY_REFUSAL_HEAD = new RegExp(`^\\[(${POLICY_REFUSAL_CODES.join('|')})\\] \\S`)
+
+/** Whether `code` is answered as a refusal. */
+export function isPolicyRefusalCode(code) {
+  return POLICY_REFUSAL_CODES.includes(String(code || ''))
+}
+
+/** The content of a refusal: `[<code>] <text>` (the text keeps its own words). */
+export function formatPolicyRefusal(code, text) {
+  return `[${code}] ${String(text || '').trim()}`
+}
+
+/** The code of a content written by formatPolicyRefusal, else ''. */
+export function policyRefusalCodeOf(text) {
+  const m = POLICY_REFUSAL_HEAD.exec(String(text || '').trim())
+  return m ? m[1] : ''
+}
+
+/**
+ * The refusal text of a tool row's content written by formatPolicyRefusal, else ''. Read as the host stores it:
+ * the bare text, or Hermes' MCP success body `{"result": "<text>"}`, both also inside the
+ * `<untrusted_tool_result …>` wrapper. Only a text that starts with one of POLICY_REFUSAL_CODES in brackets counts.
+ */
+export function policyRefusalTextOf(content) {
+  const raw = (content && typeof content === 'object' && !Array.isArray(content) ? JSON.stringify(content) : textOf(content)).trim()
+  if (!raw) return ''
+  if (policyRefusalCodeOf(raw)) return raw
+  const body = toolResultBody(raw).trim()
+  if (policyRefusalCodeOf(body)) return body
+  for (const o of topLevelJsonObjects(body)) {
+    if (typeof o.result === 'string' && policyRefusalCodeOf(o.result)) return o.result.trim()
+    if (typeof o.content === 'string' && policyRefusalCodeOf(o.content)) return o.content.trim()
+  }
+  return ''
 }
 
 /**
@@ -269,6 +321,9 @@ function topLevelJsonObjects(text) {
 export function toolFailureTextOf(row) {
   const content = row?.content
   const raw = (content && typeof content === 'object' && !Array.isArray(content) ? JSON.stringify(content) : textOf(content)).trim()
+  // #201: an identity / scope refusal (ok: true, data.refused) still is a call that did not run.
+  const refused = policyRefusalTextOf(content)
+  if (refused) return refused
   const objects = topLevelJsonObjects(toolResultBody(raw))
   for (const o of objects) {
     if (typeof o.error === 'string' && o.error.trim()) return o.error.trim()

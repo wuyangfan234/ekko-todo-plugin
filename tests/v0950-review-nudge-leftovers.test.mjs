@@ -27,7 +27,9 @@ function setup() {
   const dataDir = join(root, 'data')
   const db = createDatabase(dataDir, {})
   const log = { warn() {}, info() {}, error() {} }
-  const orch = createOrchestrator({ db, dataDir, config: {}, log, settleDelaysMs: [0, 0, 0, 0], clock: () => Date.now() })
+  // reviewFailAutoRetry off: these cases pin how a failed review run is CLASSIFIED and written (review_failed at
+  // the user's gate). The one automatic redispatch on an AUTO topic has its own file (auto-hands-off.test.mjs).
+  const orch = createOrchestrator({ db, dataDir, config: { reviewFailAutoRetry: false }, log, settleDelaysMs: [0, 0, 0, 0], clock: () => Date.now() })
   let seq = 0
   const sessions = new Map()
   const calls = { create: 0, run: 0, runs: [] }

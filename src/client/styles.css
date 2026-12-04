@@ -5312,3 +5312,86 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   .ot-shell[data-host-immersive="nav"] .ot-composer-wrap.is-expanded > .ot-queue-tray,
   .ot-shell[data-host-immersive="nav"] .ot-composer-wrap.is-expanded > .ot-composer-context { margin-left: max(2px, calc(var(--ot-host-nav-inset, 56px) - 14px)); }
 }
+
+/* ---------- Hands-off polish layer: AUTO line, folded attention lane, quieter finished cards ----------
+   Colour only through the existing --ek-* / --ot-* tokens (no literal colour in this section).
+   - Calm tone (teal): "AUTO is watching, nothing waits for you". Not the brand blue (actions / selection) and not
+     the done green (finished work), so the one state the user reads most often has a colour of its own.
+   - A finished card is the quietest thing on the board: no status stripe, ring only, secondary ink. Stripes are
+     kept for cards that are moving or that need somebody (doing / reviewing / human / chief / failed). */
+:root {
+  --ot-calm-fg: var(--ek-teal);
+  --ot-calm-bg: color-mix(in srgb, var(--ek-teal) 9%, var(--ot-canvas));
+  --ot-calm-border: color-mix(in srgb, var(--ek-teal) 28%, var(--ot-canvas));
+  /* Lanes: a well with a faint brand cast instead of a flat grey step. */
+  --ot-well: color-mix(in srgb, var(--ot-bg-1) 96%, var(--ek-brand));
+  --ot-card-done-bg: color-mix(in srgb, var(--ot-bg-2) 45%, var(--ot-bg-1));
+}
+
+/* AUTO line in the board head */
+.ot-auto-watch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 0 10px 0 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: var(--ot-fs-xs);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+  transition: background var(--ot-dur-fade) ease, border-color var(--ot-dur-fade) ease;
+}
+.ot-auto-watch-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.ot-auto-watch-detail { font-weight: 400; color: var(--ot-text-2); padding-left: 7px; border-left: 1px solid var(--ot-line-strong); }
+.ot-auto-watch.is-calm { color: var(--ot-calm-fg); background: var(--ot-calm-bg); border-color: var(--ot-calm-border); }
+@media (prefers-reduced-motion: no-preference) {
+  .ot-auto-watch.is-calm .ot-auto-watch-dot { animation: otAutoWatchBreath 2.8s ease-in-out infinite; }
+}
+.ot-auto-watch.is-manual { color: var(--ot-text-2); background: var(--ot-bg-2); border-color: var(--ot-line); }
+.ot-auto-watch.is-manual .ot-auto-watch-dot { background: var(--ot-dot-todo); }
+.ot-auto-watch.is-attention { color: var(--ot-amber-fg); background: var(--ot-amber-bg); border-color: var(--ot-amber-border); cursor: pointer; }
+.ot-auto-watch.is-attention:hover { border-color: var(--ot-dot-confirm); }
+.ot-auto-watch.is-attention:focus-visible { outline: none; box-shadow: var(--ot-focus-ring); }
+@keyframes otAutoWatchBreath {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+/* Lanes */
+.ot-board-grid .ot-lane { background: var(--ot-well); }
+.ot-board-grid .ot-lane .ot-lane-head { background: var(--ot-well); }
+/* A folded lane that holds something for the user: an amber well (dot + count only, no vertical text). The count
+   stays the lane total in its plain style; how many wait for the user is in its title / aria-label. */
+.ot-board-grid .ot-lane--collapsed[data-attention="true"] { background: var(--ot-amber-bg); border-color: var(--ot-amber-border); }
+
+/* Finished cards */
+.ot-board-grid .ot-card.is-done { border-left-color: transparent; background: var(--ot-card-done-bg); box-shadow: var(--ek-ring); }
+.ot-board-grid .ot-card.is-done:hover { background: var(--ot-bg-3); box-shadow: var(--ek-elev-2); }
+.ot-board-grid .ot-card.is-done .ot-card-title { color: var(--ot-text-2); }
+.ot-board-grid .ot-card.is-done .ot-state-pill { background: transparent; padding-left: 0; color: var(--ot-meta); font-weight: 500; }
+.ot-board-grid .ot-card.is-done .ot-state-pill svg { color: var(--ot-done-fg); }
+.ot-board-grid .ot-card.is-done .ot-tag { background: var(--ot-bg-3); color: var(--ot-meta); }
+
+/* A one-line title no longer reserves a second line (it left a hole above the tag row). */
+.ot-board-grid .ot-card { min-height: 0; }
+.ot-board-grid .ot-card-row1 { min-height: 0; }
+/* The lane fades out at its lower edge: a card cut by the fold reads as "more below", not as a clipped box. */
+.ot-board-grid .ot-lane:not(.ot-lane--collapsed) .ot-lane-body {
+  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 18px), transparent);
+  mask-image: linear-gradient(to bottom, black calc(100% - 18px), transparent);
+  padding-bottom: 18px;
+}
+
+/* Text that wraps in a narrow column: balanced lines instead of a stranded last word. */
+.ot-empty-center, .ot-lane-empty, .ot-lane-window-note { text-wrap: pretty; }
+.ot-empty-center > p, .ot-empty-center > div > p { text-wrap: balance; }
+
+/* Desktop sidebar: the list fades out at its lower edge instead of being cut by the pinned block. */
+.ot-left--desk .ot-left-scroll {
+  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to bottom, black calc(100% - 22px), transparent);
+  padding-bottom: 14px;
+}

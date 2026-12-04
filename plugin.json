@@ -1,7 +1,7 @@
 {
   "id": "ekko-todo",
   "name": "Ekko ToDo",
-  "version": "0.9.93",
+  "version": "0.9.94",
   "repository": "https://github.com/wuyangfan234/ekko-todo-plugin",
   "apiVersion": 1,
   "icon": "assets/logo.png",
@@ -265,6 +265,21 @@
         "default": 3,
         "minimum": 2,
         "maximum": 20
+      },
+      "prematureYieldNudge": {
+        "type": "boolean",
+        "description": "#205: when a build round changed something (HEAD or worktree tree moved off the round baseline) but its last reply ends with the worker's own next step, tell the same session once to finish before the test gate runs (todos.evidence.yieldNudges, at most 1 until the output is accepted). false = rollback: the rule is not evaluated, the key is never written, nothing is sent and no timeline line is added.",
+        "default": true
+      },
+      "testGateAutoFix": {
+        "type": "boolean",
+        "description": "#205: on an AUTO topic, when the test gate of a build round comes back with a non-zero exit code (not a deploy card, round not stopped), send the gate summary and the first 5 failed test names back into the same build session once and keep the card building (todos.evidence.testFixNudges, at most 1 until a gate passes). A second red result stops at the user's merge gate as before. false = rollback: the first red result goes to the user's gate, the key is never written and nothing is sent.",
+        "default": true
+      },
+      "reviewFailAutoRetry": {
+        "type": "boolean",
+        "description": "AUTO hands-off: on an AUTO topic, when an independent review run FAILS (the session ended abnormally: verdict review_failed, nobody read the code; not a stopped review, no open question on the card), dispatch the review again once and keep the card reviewing (todos.evidence.reviewFailRetries, at most 1 until a review gives a verdict). A second failure in a row stops at the user's gate as before. false = rollback: the first failure goes to the user's gate, the key is never written and nothing is dispatched.",
+        "default": true
       },
       "chiefWakeRetry": {
         "type": "boolean",

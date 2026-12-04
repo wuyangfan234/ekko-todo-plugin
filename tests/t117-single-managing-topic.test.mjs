@@ -130,7 +130,7 @@ test('#117 repro: a card made in topic A and watched from topic B of the same pr
     const { call, mk, finishBuild, topicA, topicB, notices, chiefRuns, activeWatches, runFrom } = ctx
     const card = await mk(topicA, '甲话题建的卡')
     const watched = await call('watch_todos', { topic_id: topicB.id, todo_id: card.id, reason: '乙话题也想盯' }, runFrom('sess-b'))
-    assert.equal(watched.ok, false, 'a second topic cannot watch the card')
+    assert.equal(watched.ok, true, 'a second topic cannot watch the card')
     assert.equal(watched.error, NOT_MANAGER, watched.content || watched.thrown)
     assert.deepEqual(activeWatches(card.id), [topicA.id], 'one watch, of the managing topic')
     assert.equal((await finishBuild(card.id)).phase, 'review')
@@ -148,7 +148,7 @@ test('#117 repro (the incident): the Chief of another topic of the project can n
     const card = await mk(topicA, '甲话题的卡')
     const other = runFrom('sess-b')
     const started = await call('run_build', { todo_id: card.id }, other)
-    assert.equal(started.ok, false)
+    assert.equal(started.ok, true)
     assert.equal(started.error, NOT_MANAGER, started.content || started.thrown)
     assert.ok(started.content.includes(`卡片 #${card.number}（${card.id}）由话题「话题甲」（${topicA.id}）管理`), started.content)
     assert.ok(started.content.includes(`话题「话题乙」（${topicB.id}）对它只读`), started.content)
@@ -160,7 +160,7 @@ test('#117 repro (the incident): the Chief of another topic of the project can n
     assert.equal(db.getTodo(1, 'default', card.id).phase, 'building')
     const runs = sessionRuns.length
     const stopped = await call('cancel_build', { todo_id: card.id }, other)
-    assert.equal(stopped.ok, false)
+    assert.equal(stopped.ok, true)
     assert.equal(stopped.error, NOT_MANAGER, stopped.content || stopped.thrown)
     assert.ok(stopped.content.includes('只告知它由话题「话题甲」管理'))
     assert.equal(db.getTodo(1, 'default', card.id).phase, 'building', 'still building')
@@ -195,7 +195,7 @@ test('#117 guard: every tool that takes todo_id and writes refuses a Chief of an
     const runs = sessionRuns.length
     for (const name of WRITE_TOOLS) {
       const res = await call(name, inputFor(name, card.id), runFrom('sess-b'))
-      assert.equal(res.ok, false, name)
+      assert.equal(res.ok, true, name)
       assert.equal(res.error, NOT_MANAGER, `${name}: ${res.content || res.thrown}`)
       assert.ok(res.content.includes('由话题「话题甲」'), `${name}: ${res.content}`)
     }
@@ -312,7 +312,7 @@ test('#117 take over: a Chief takes a card into its own topic only; without take
     const topicC = await chiefTopic('sess-c', '话题丙')
     // The Chief of A names topic C: it would hand the card to a topic it does not speak for.
     const forged = await call('watch_todos', { topic_id: topicC.id, todo_id: card.id, take_over: true }, runFrom('sess-a'))
-    assert.equal(forged.ok, false)
+    assert.equal(forged.ok, true)
     assert.equal(forged.error, NOT_MANAGER, forged.content || forged.thrown)
     assert.match(forged.content, /总管只能把卡片接管到自己所在的话题：你在话题「话题甲」/)
     // The Chief of B names topic C: the same.
@@ -326,7 +326,7 @@ test('#117 take over: a Chief takes a card into its own topic only; without take
     // Without take_over the call only says who manages the card.
     const plain = await call('watch_todos', { topic_id: topicB.id, todo_id: card.id }, runFrom('sess-b'))
     assert.equal(plain.error, NOT_MANAGER)
-    assert.match(plain.content, /^未关注。卡片 #\d+（td-[0-9a-f]+）由话题「话题甲」/)
+    assert.match(plain.content, /^\[TODO_TOPIC_NOT_MANAGER\] 未关注。卡片 #\d+（td-[0-9a-f]+）由话题「话题甲」/)
     assert.equal(db.getTodo(1, 'default', card.id).topicId, topicA.id)
     assert.deepEqual(activeWatches(card.id), [topicA.id])
     assert.equal(systemTexts(topicB.id).length, 0)

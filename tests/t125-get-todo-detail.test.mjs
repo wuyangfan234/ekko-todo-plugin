@@ -192,11 +192,11 @@ test('#125 G1 a Chief of another project is refused with TOPIC_PROJECT_MISMATCH 
     const card = await seeded(ctx)
     const before = fingerprint()
     const res = await call('get_todo_detail', { todo_id: card.id }, runFrom('sess-c'))
-    assert.equal(res.ok, false)
+    assert.equal(res.ok, true)
     assert.equal(res.error, 'TOPIC_PROJECT_MISMATCH', res.content || res.thrown)
     assert.ok(res.content.includes(`话题「话题丙」属于项目 beta`), res.content)
     assert.ok(res.content.includes(`不能操作项目 alpha 的卡片 #${card.number}（${card.id}）`), res.content)
-    assert.equal(res.data, undefined, 'no data')
+    assert.deepEqual(res.data, { refused: true, code: 'TOPIC_PROJECT_MISMATCH' }, 'no card data, only the refusal mark')
     assert.equal(res.content.includes('200ms'), false, 'neither the spec nor a message leaks into the refusal')
     assert.equal(fingerprint(), before, 'nothing written')
     // The same wording as the other read tools of the card (the existing text is reused).
