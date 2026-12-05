@@ -41,9 +41,55 @@ import {
 import { PHONE_MAX_WIDTH, agentSectionsDefaultOpen } from '../layout.js'
 import { copyWithNotice, dangerCopy } from '../interaction.js'
 import { useConfirm } from './ConfirmDialog.jsx'
-import { DEFAULT_AGENT_TURNS, MAX_AGENT_TURNS, TURN_PRESETS, clampAgentTurns, turnBudgetNote, turnPresetLabel, turnSummary } from '../../shared/turn-budget.mjs'
+import { DEFAULT_AGENT_TURNS, MAX_AGENT_TURNS, TURN_PRESETS, clampAgentTurns, turnBudgetDetails, turnBudgetHint, turnPresetLabel, turnSummary } from '../../shared/turn-budget.mjs'
+import { FieldHint, UInfoTip } from './UInfoTip.jsx'
+import { formatShanghaiTime } from '../../shared/shanghai-time.mjs'
 
 const MAX_CONFIGS = 8
+// #212/#214: per-agent cooldowns in minutes: failure (agents.model_cooldown_minutes, default 60) and quota
+// (agents.quota_cooldown_minutes, default 10080 = 7 days, 0 = the failure window); both 0..43200 (30 days).
+const DEFAULT_COOLDOWN_MINUTES = 60
+const DEFAULT_QUOTA_COOLDOWN_MINUTES = 10080
+const MAX_COOLDOWN_MINUTES = 43200
+function clampCooldownMinutes(raw, fallback = DEFAULT_COOLDOWN_MINUTES) {
+  if (raw === '' || raw === undefined || raw === null) return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) ? Math.max(0, Math.min(MAX_COOLDOWN_MINUTES, Math.round(n))) : fallback
+}
+/** 10080 -> 「7 天」, 90 -> 「1 小时 30 分钟」 (shown next to a cooldown input). */
+function minutesSpanLabel(minutes) {
+  const m = Math.max(0, Math.round(Number(minutes) || 0))
+  const d = Math.floor(m / 1440)
+  const h = Math.floor((m % 1440) / 60)
+  const r = m % 60
+  return [d ? `${d} 天` : '', h ? `${h} 小时` : '', r ? `${r} 分钟` : ''].filter(Boolean).join(' ') || '0 分钟'
+}
+/** Todo 217: the value chip next to a cooldown hint: 「当前 1 小时」, or the word for 0. */
+function cooldownChip(minutes, zeroText) {
+  return minutes === 0 ? `当前${zeroText}` : `当前 ${minutesSpanLabel(minutes)}`
+}
+// Todo 217: one short help line per cooldown field; range, scope and the release path live in the ⓘ.
+const COOLDOWN_HINT = '失败后跳过该模型，0 = 不跳过'
+const COOLDOWN_TIP = {
+  title: '失败冷却',
+  lines: [
+    '限流、报错等失败后，该套配置进入冷却；冷却期内新任务直接从下一套起跑。',
+    '构建、审查与总管起跑都按此跳过。',
+    `范围 0–${MAX_COOLDOWN_MINUTES} 分钟（30 天），0 = 不冷却。到期自动恢复。`,
+  ],
+}
+const QUOTA_COOLDOWN_HINT = '额度耗尽后冻结，0 = 沿用上行'
+const QUOTA_COOLDOWN_TIP = {
+  title: '额度耗尽冷却',
+  lines: [
+    '配额、周额度等用尽（报错含 quota / usage limit / plan limit）时，该套配置按此时长冻结。',
+    `范围 0–${MAX_COOLDOWN_MINUTES} 分钟（30 天），0 = 沿用失败冷却。`,
+    '用重置卡恢复额度后，可在下方逐套「解除」。',
+  ],
+}
+// A timer cannot wait longer than 2^31-1 ms; the board re-checks at least hourly.
+const HOUR_MS = 60 * 60 * 1000
+const COOLDOWN_RECHECK_MAX_MS = HOUR_MS
 
 function makeEmptyConfig(engine = 'hermes', label = '备选配置') {
   return {
@@ -121,7 +167,9 @@ export function AmSection({ id, phone, open, onToggle, icon, phoneTitle, summary
  */
 export function TurnBudgetPresets({ value, budget, onPick }) {
   const current = clampAgentTurns(value)
-  const note = turnBudgetNote(budget)
+  // Todo 217: one resident line (宿主上限 N 轮); every other fact sits in the ⓘ, one line per entry.
+  const hint = turnBudgetHint(budget)
+  const details = turnBudgetDetails(budget)
   return (
     <>
       <div className="ot-turns-preset-row" data-testid="agent-max-turns-presets">
@@ -138,17 +186,10 @@ export function TurnBudgetPresets({ value, budget, onPick }) {
           </button>
         ))}
       </div>
-      <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}>
-        0 为不限，范围 1–{MAX_AGENT_TURNS}。
+      <div className="ot-field-hint-row">
+        {hint ? <span className="ot-field-hint" title={hint} data-testid="agent-host-turn-budget">{hint}</span> : null}
+        <UInfoTip content={{ title: '轮次上限', lines: details.map(d => d.text) }} testId="tip-agent-turn-budget" />
       </div>
-      {note && (
-        <div
-          style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}
-          data-testid="agent-host-turn-budget"
-        >
-          {note}
-        </div>
-      )}
     </>
   )
 }
@@ -191,6 +232,17 @@ export function AgentManager({
   const phone = useIsPhone()
   const [openSections, setOpenSections] = useState(() => agentSectionsDefaultOpen({ phone, isNew: false }))
   const toggleSection = id => setOpenSections(prev => ({ ...prev, [id]: !prev[id] }))
+  // #214: a cooldown ends by itself: the board re-renders when the nearest one is over (at least hourly).
+  const [cooldownNow, setCooldownNow] = useState(() => Date.now())
+  const nextCooldownEnd = useMemo(() => {
+    const ends = agents.flatMap(a => (a.cooldowns || []).map(cd => Number(cd.untilMs) || 0)).filter(t => t > cooldownNow)
+    return ends.length ? Math.min(...ends) : 0
+  }, [agents, cooldownNow])
+  useEffect(() => {
+    if (!nextCooldownEnd) return undefined
+    const timer = setTimeout(() => setCooldownNow(Date.now()), Math.max(1000, Math.min(nextCooldownEnd - Date.now() + 500, COOLDOWN_RECHECK_MAX_MS)))
+    return () => clearTimeout(timer)
+  }, [nextCooldownEnd])
 
   // Phone: when opening chief-create-agent inside the detail view, reset scroll so the input starts in the first viewport.
   useEffect(() => {
@@ -280,6 +332,8 @@ export function AgentManager({
       sandboxMode: 'workspace-write',
       memoryEnabled: true,
       maxTurns: DEFAULT_AGENT_TURNS,
+      modelCooldownMinutes: DEFAULT_COOLDOWN_MINUTES,
+      quotaCooldownMinutes: DEFAULT_QUOTA_COOLDOWN_MINUTES,
       systemPrompt: '',
       readOnly: false,
       cooldowns: [],
@@ -403,6 +457,8 @@ export function AgentManager({
       sandboxMode: draft.sandboxMode,
       memoryEnabled: draft.memoryEnabled !== false,
       maxTurns: draft.maxTurns,
+      modelCooldownMinutes: clampCooldownMinutes(draft.modelCooldownMinutes),
+      quotaCooldownMinutes: clampCooldownMinutes(draft.quotaCooldownMinutes, DEFAULT_QUOTA_COOLDOWN_MINUTES),
       systemPrompt: promptVal,
       readOnly: Boolean(draft.readOnly),
     }
@@ -421,7 +477,11 @@ export function AgentManager({
   }
 
   const isChief = Boolean(draft?.id && draft.id === state.settings?.chiefAgentId)
-  const activeCooldowns = (draft?.cooldowns || []).filter(cd => (Date.now() - Number(cd.failedAt || 0)) < 3600000)
+  // #214: the records of the saved agent (live props, not the draft copy: a release does not change updatedAt);
+  // each carries its end (untilMs) as the server computed it (failure or quota window).
+  const savedAgent = draft?.id ? agents.find(a => a.id === draft.id) : null
+  const activeCooldowns = (savedAgent?.cooldowns || []).filter(cd => Number(cd.untilMs) > cooldownNow)
+  const latestCooldownEnd = activeCooldowns.reduce((max, cd) => Math.max(max, Number(cd.untilMs) || 0), 0)
   const primaryCfg = draft?.modelConfigs?.[0]
   const primarySummary = primaryCfg
     ? [ENGINE_LABEL[primaryCfg.engine] || primaryCfg.engine, formatModelShort(primaryCfg.model, primaryCfg.provider)].filter(Boolean).join(' · ')
@@ -798,14 +858,61 @@ export function AgentManager({
                 按顺序执行，限流或异常时自动切换下一套。
               </div>
 
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+                <label className="ot-field-label" style={{ flex: '1 1 220px', maxWidth: 300 }}>
+                  <span>失败冷却（分钟）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={MAX_COOLDOWN_MINUTES}
+                    step={1}
+                    inputMode="numeric"
+                    className="ot-input ot-input--sm"
+                    value={draft.modelCooldownMinutes ?? DEFAULT_COOLDOWN_MINUTES}
+                    data-testid="agent-cooldown-minutes"
+                    onChange={e => setDraft({ ...draft, modelCooldownMinutes: e.target.value === '' ? '' : clampCooldownMinutes(e.target.value) })}
+                    onBlur={() => setDraft({ ...draft, modelCooldownMinutes: clampCooldownMinutes(draft.modelCooldownMinutes) })}
+                  />
+                  <FieldHint
+                    text={COOLDOWN_HINT}
+                    chip={cooldownChip(clampCooldownMinutes(draft.modelCooldownMinutes), '不冷却')}
+                    chipTestId="agent-cooldown-current"
+                    tip={COOLDOWN_TIP}
+                    tipTestId="tip-agent-cooldown"
+                  />
+                </label>
+                <label className="ot-field-label" style={{ flex: '1 1 220px', maxWidth: 300 }}>
+                  <span>额度耗尽冷却（分钟）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={MAX_COOLDOWN_MINUTES}
+                    step={1}
+                    inputMode="numeric"
+                    className="ot-input ot-input--sm"
+                    value={draft.quotaCooldownMinutes ?? DEFAULT_QUOTA_COOLDOWN_MINUTES}
+                    data-testid="agent-quota-cooldown-minutes"
+                    onChange={e => setDraft({ ...draft, quotaCooldownMinutes: e.target.value === '' ? '' : clampCooldownMinutes(e.target.value, DEFAULT_QUOTA_COOLDOWN_MINUTES) })}
+                    onBlur={() => setDraft({ ...draft, quotaCooldownMinutes: clampCooldownMinutes(draft.quotaCooldownMinutes, DEFAULT_QUOTA_COOLDOWN_MINUTES) })}
+                  />
+                  <FieldHint
+                    text={QUOTA_COOLDOWN_HINT}
+                    chip={cooldownChip(clampCooldownMinutes(draft.quotaCooldownMinutes, DEFAULT_QUOTA_COOLDOWN_MINUTES), '沿用上行')}
+                    chipTestId="agent-quota-cooldown-current"
+                    tip={QUOTA_COOLDOWN_TIP}
+                    tipTestId="tip-agent-quota-cooldown"
+                  />
+                </label>
+              </div>
+
               {activeCooldowns.length > 0 && draft.id && (
-                <div className="ot-cooldown-banner">
+                <div className="ot-cooldown-banner" data-testid="agent-cooldown-banner">
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <WarningCircle size={13} />
-                    <span>当前有 {activeCooldowns.length} 套配置处于 1 小时故障冷却期</span>
+                    <span>当前有 {activeCooldowns.length} 套配置在冷却中，最晚冷却至 {formatShanghaiTime(latestCooldownEnd)}（北京时间），到期自动恢复</span>
                   </span>
-                  <button type="button" className="ot-btn ot-btn--sm" onClick={() => onClearCooldowns?.(draft.id)}>
-                    清除冷却
+                  <button type="button" className="ot-btn ot-btn--sm" data-testid="btn-release-all-cooldowns" onClick={() => onClearCooldowns?.(draft.id)}>
+                    全部解除
                   </button>
                 </div>
               )}
@@ -838,7 +945,26 @@ export function AgentManager({
                               <span>{effort.short}</span>
                             </span>
                             <span className="ot-pill-soft">{MODE_LABEL[cfg.mode] || cfg.mode}</span>
-                            {cooling && <span className="ot-tag ot-tag--bug">冷却中</span>}
+                            {cooling && <span className="ot-tag ot-tag--bug">{cooling.category === 'quota_spent' ? '额度冷却' : '冷却中'}</span>}
+                            {cooling && (
+                              <span
+                                className="ot-pill-soft"
+                                data-testid={`cooldown-until-${idx}`}
+                                title={`剩余约 ${Math.max(1, Math.ceil((Number(cooling.untilMs) - cooldownNow) / HOUR_MS))} 小时（北京时间）`}
+                              >
+                                冷却至 {formatShanghaiTime(cooling.untilMs)}
+                              </span>
+                            )}
+                            {cooling && draft.id && (
+                              <button
+                                type="button"
+                                className="ot-btn ot-btn--sm"
+                                data-testid={`btn-release-cooldown-${idx}`}
+                                onClick={() => onClearCooldowns?.(draft.id, cfg.id)}
+                              >
+                                解除
+                              </button>
+                            )}
                           </span>
                         </div>
 

@@ -56,6 +56,7 @@ import { checkModelInCatalog, normalizeModelRef } from '../shared/model-ref.mjs'
 import { DEFAULT_AGENT_TURNS, hostTurnBudget, turnRunOptions } from '../shared/turn-budget.mjs'
 import { MAX_DELIVERABLE_CHARS, hasTextDeliverable, inferTodoKind, isNoCodeKind, isSubstantiveReport } from '../shared/todo-kind.mjs'
 import { endsWithOwnIntent, judgeTextDeliverable } from './text-deliverable.mjs'
+import { effectiveDocumentBaseDir, pickDocumentBaseDir } from './document-base.mjs'
 import { acceptanceTimelineLine, cardAcceptance, judgeAcceptanceResults, normalizeAcceptance } from './acceptance.mjs'
 import { CHIEF_IDLE_BREAK_AT, CHIEF_IDLE_HINT_AT, classifyChiefRound, formatChiefIdleBreak, formatChiefIdleHint, formatChiefReadOnlyNudge, formatChiefResumeExhausted } from '../shared/chief-guard.mjs'
 import { CHIEF_MAX_ANNOUNCE_NUDGES, baseToolName, capReasoningEffort, createChiefTurnTracker, detectEkkoToolsMissing, formatChiefAnnounceNotice, formatChiefAnnounceNudge, formatChiefGuardNotice, formatEkkoToolsMissingNotice, isCommandInspectableTool, isHostEmptyPlaceholder, observeChiefTool } from '../shared/chief-guard.mjs'
@@ -64,6 +65,10 @@ import {
   classifyModelFailure,
   resolveActiveConfig,
   selectNextFallbackConfig,
+  pickStartConfig,
+  agentCooldownMs,
+  annotateCooldowns,
+  describeStartPick,
   formatConfigLabel,
   clampModelConfigForView,
 } from './failover.mjs'
@@ -1690,6 +1695,64 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return mismatch ? { ...out, topicProjectMismatch: mismatch } : out
   }
 
+  // #215: library. Every text an agent wrote for a card is copied into the documents table, one row per card and
+  // kind (updated in place): plan (planning round), deliverable (text deliverable / round report sent to acceptance),
+  // report (closing report of a code round, as capped on the card), review (verdict + full review text), draft (an
+  // idle / failed round that still left a substantial text). Called after the card itself was written; a failure is
+  // logged and never reaches the settle. Title = card title + the kind's suffix; agentName from agentId.
+  const DOCUMENT_TITLE_SUFFIX = { plan: '（方案）', deliverable: '', report: '（收尾报告）', review: '（审查）', draft: '（草稿）' }
+  function archiveDocument({ userId, profile, todo, kind, text, agentId }) {
+    try {
+      const body = String(text || '')
+      if (!todo?.id || !body.trim()) return null
+      const who = agentId === undefined ? (todo.agentId || '') : String(agentId || '')
+      const agent = who ? db.getAgent(userId, profile, who) : null
+      const base = String(todo.title || '').trim() || `#${todo.number || ''}`
+      // Relative image paths are resolved against the repository (or the directory of the .md the text names).
+      const project = todo.projectId ? db.getProject(userId, profile, todo.projectId) : null
+      const baseDir = pickDocumentBaseDir({ text: body, repoPath: project?.repoPath || '', worktreePath: todo.worktreePath || '' })
+      return db.upsertDocument(userId, profile, {
+        baseDir,
+        todoId: todo.id,
+        projectId: todo.projectId || '',
+        agentId: who,
+        agentName: agent?.name || '',
+        kind,
+        title: `${base}${DOCUMENT_TITLE_SUFFIX[kind] ?? ''}`,
+        text: body,
+      })
+    } catch (err) {
+      log?.warn?.('Library archive failed (the card is not affected)', { todoId: todo?.id, kind, error: err?.message || String(err) })
+      return null
+    }
+  }
+  // #215 draft: a round that delivered nothing still keeps a text that reads like a report and has at least this
+  // many non-blank characters.
+  const DRAFT_MIN_CHARS = 200
+
+  function listDocuments(run, input = {}) {
+    const { userId, profile } = run.identity
+    return db.listDocumentsPage(userId, profile, input || {})
+  }
+
+  function getDocumentView(run, { id }) {
+    const { userId, profile } = run.identity
+    const document = db.getDocument(userId, profile, id)
+    if (!document) throw new Error(`Document not found: ${id}`)
+    const todo = document.todoId ? db.getTodo(userId, profile, document.todoId) : null
+    // Before the merge a document's directory may exist only in the card's worktree.
+    if (document.baseDir && todo?.worktreePath) {
+      const project = todo.projectId ? db.getProject(userId, profile, todo.projectId) : null
+      document.baseDir = effectiveDocumentBaseDir({ baseDir: document.baseDir, repoPath: project?.repoPath || '', worktreePath: todo.worktreePath })
+    }
+    return { document, card: todo ? { exists: true, phase: todo.phase, title: todo.title || '' } : { exists: false } }
+  }
+
+  function deleteDocumentEntry(run, { id }) {
+    const { userId, profile } = run.identity
+    return { deleted: db.deleteDocument(userId, profile, id) }
+  }
+
   function buildTerminalTodoSummaryView(td, userId, profile, topicProjectIds) {
     const scalar = buildTodoScalarViewForStub(td, userId, profile, topicProjectIds)
     scalar.createdBy = td.createdBy || 'chief'
@@ -1801,7 +1864,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   function buildAgentsView(userId, profile, liveEngines) {
     return db.ensureDefaultAgents(userId, profile, liveEngines).map(a => {
-      const view = { ...a, cooldowns: db.listAgentCooldowns(a.id) }
+      // #214: every record carries the window that applies to it (windowMs) and its end (untilMs), so the board
+      // does not repeat the rule.
+      const view = { ...a, cooldowns: annotateCooldowns(db.listAgentCooldowns(a.id), a) }
       // Older rows may hold an over-long id or system prompt: shorten them in the view only.
       if (String(a.id || '').length > MAX_AGENT_REF_CHARS) {
         view.id = clampText(a.id, MAX_AGENT_REF_CHARS)
@@ -2374,11 +2439,73 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return { agent, state: await getSnapshot(run) }
   }
 
-  async function clearAgentCooldowns(run, agentId) {
+  /**
+   * #214: removes the cooldown records of an agent: every config, or only `configId`. Returns the agent and the
+   * released records ({ configId, label, category, untilMs, wasCooling }) for receipts; nothing to release = [].
+   */
+  function releaseAgentCooldowns(run, agentId, configId = '') {
     const { userId, profile } = run.identity
-    db.clearAgentCooldowns(agentId, userId, profile)
-    emitUpdated(run, `agent.cooldowns_cleared:${agentId}`)
+    const storedId = db.resolveAgentId(userId, profile, agentId)
+    const agent = storedId ? db.getAgent(userId, profile, storedId) : null
+    if (!agent) {
+      // As before #214: an unknown id removes whatever rows carry it and reports nothing.
+      if (configId) db.clearConfigCooldown(agentId, configId, userId, profile)
+      else db.clearAgentCooldowns(agentId, userId, profile)
+      emitUpdated(run, `agent.cooldowns_cleared:${agentId}`)
+      return { agent: null, released: [] }
+    }
+    const now = Date.now()
+    const records = annotateCooldowns(db.listAgentCooldowns(agent.id), agent)
+      .filter(cd => !configId || cd.configId === configId)
+    if (configId) db.clearConfigCooldown(agent.id, configId, userId, profile)
+    else db.clearAgentCooldowns(agent.id, userId, profile)
+    const { configs } = resolveActiveConfig(agent)
+    const released = records.map(cd => {
+      const index = configs.findIndex(c => c.id === cd.configId)
+      return {
+        configId: cd.configId,
+        label: index >= 0 ? formatConfigLabel(configs[index], index) : cd.configId,
+        category: cd.category || '',
+        untilMs: cd.untilMs,
+        wasCooling: cd.untilMs > now,
+      }
+    })
+    if (released.length) {
+      log?.info?.(`已解除 Agent「${agent.name}」的冷却记录：${released.map(r => r.label).join('、')}`, { agentId: agent.id, configId: configId || '' })
+    }
+    emitUpdated(run, configId ? `agent.cooldown_cleared:${agent.id}:${configId}` : `agent.cooldowns_cleared:${agent.id}`)
+    return { agent, released }
+  }
+
+  async function clearAgentCooldowns(run, agentId, configId = '') {
+    releaseAgentCooldowns(run, agentId, configId)
     return getSnapshot(run)
+  }
+
+  /**
+   * #214: a run of `configId` just succeeded (a build round with output, a review verdict, a Chief turn with a
+   * reply): the model is usable again, so its own cooldown record goes (a long quota freeze must not outlive a
+   * reset the user did not tell the board about). Other configs keep theirs. Writes one line to the card
+   * timeline (`todoId`) or the topic (`topicId`) only when a record was removed. Never throws.
+   */
+  function releaseCooldownOnSuccess(userId, profile, { agentId = '', configId = '', todoId = '', topicId = '', prefix = '' } = {}) {
+    try {
+      if (!agentId || !configId) return false
+      const agent = db.getAgent(userId, profile, agentId)
+      if (!agent) return false
+      if (!db.listAgentCooldowns(agent.id).some(cd => cd.configId === configId)) return false
+      if (!db.clearConfigCooldown(agent.id, configId, userId, profile)) return false
+      const { configs } = resolveActiveConfig(agent)
+      const index = configs.findIndex(c => c.id === configId)
+      const label = index >= 0 ? formatConfigLabel(configs[index], index) : configId
+      const line = `${prefix}本轮 ${label} 成功，解除其冷却记录`
+      if (todoId) db.appendTimeline(userId, profile, todoId, line, 'failover')
+      if (topicId) db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: line, progressNotice: line })
+      return true
+    } catch (err) {
+      log?.warn?.('Releasing the cooldown of a successful config failed', { agentId, configId, error: err?.message || String(err) })
+      return false
+    }
   }
 
   async function removeAgent(run, agentId) {
@@ -2567,6 +2694,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       || input.reasoningEffort !== undefined
       || input.modelConfigs !== undefined
       || input.autoFallback !== undefined
+      || input.modelCooldownMinutes !== undefined
+      || input.quotaCooldownMinutes !== undefined
       || input.memoryEnabled !== undefined
       || input.systemPrompt !== undefined
     const agentInputFor = chief => {
@@ -2583,6 +2712,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
         ...(input.modelConfigs !== undefined ? { modelConfigs: input.modelConfigs } : {}),
         ...(input.autoFallback !== undefined ? { autoFallback: Boolean(input.autoFallback) } : {}),
+        ...(input.modelCooldownMinutes !== undefined ? { modelCooldownMinutes: input.modelCooldownMinutes } : {}),
+        ...(input.quotaCooldownMinutes !== undefined ? { quotaCooldownMinutes: input.quotaCooldownMinutes } : {}),
         ...(input.memoryEnabled !== undefined ? { memoryEnabled: Boolean(input.memoryEnabled) } : {}),
         ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
       }
@@ -3114,9 +3245,28 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       await snapshotProjectFingerprintsForAudit(userId, profile, topic.id)
     }
 
-    let { config: activeCfg, index: cfgIdx } = resolveActiveConfig(chiefAgent, topic.activeConfigId)
+    // #212: the turn starts on the first config not in failure cooldown. topic.activeConfigId is only a record of
+    // the last config used (nothing lets a user pick it), so it is a preference, not an explicit choice.
+    const chiefCooldownMs = agentCooldownMs(chiefAgent)
+    const chiefPick = pickStartConfig({
+      agent: chiefAgent,
+      preferredConfigId: topic.activeConfigId,
+      cooldowns: db.listAgentCooldowns(chiefAgent.id),
+      cooldownMs: chiefCooldownMs,
+    })
+    let { config: activeCfg, index: cfgIdx } = chiefPick
     let sessionId = topic.chiefSessionId
     let needFreshSession = forceNewSession
+    // #213: only a skip is told on the topic; every config cooling says nothing (it would repeat every turn).
+    if (chiefPick.reason === 'skipped') {
+      const notice = describeStartPick(chiefPick, chiefCooldownMs)
+      db.addTopicMessage(userId, profile, topic.id, { kind: 'system', text: notice, progressNotice: notice })
+      // A session opened on the cooling config is not reused for another one (same as a failover switch).
+      if (topic.chiefSessionId && topic.activeConfigId && topic.activeConfigId !== activeCfg.id) {
+        sessionId = ''
+        needFreshSession = true
+      }
+    }
     // Strict orchestration also caps how hard the Chief thinks: routing work does not need max effort,
     // and long deliberation is exactly where it starts doing the Worker's job itself.
     const capChiefCfg = cfg => (settings.chiefStrictOrchestration !== false && settings.chiefEffortCap
@@ -3202,6 +3352,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           agent: chiefAgent,
           failedConfigId: activeCfg.id,
           cooldowns: db.listAgentCooldowns(chiefAgent.id),
+          cooldownMs: agentCooldownMs(chiefAgent),
         })
         if (!next) {
           const readable = readableLaunchFailure(errText)
@@ -3884,6 +4035,16 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       return !hasCalls && isHostEmptyPlaceholder(last.content)
     }
     return false
+  }
+
+  /** #214: the turn's last message is an assistant reply with text (a transcript that cannot be read: false). */
+  async function chiefTurnReplied(run, sessionId) {
+    const res = await safeHostSessionCall(run?.host, 'messages', [sessionId, { limit: 6 }], null)
+    const list = extractHostList(res, ['messages', 'items', 'data'])
+    const last = list[list.length - 1]
+    if (last?.role !== 'assistant') return false
+    const text = typeof last.content === 'string' ? last.content : extractTextFromContent(last.content)
+    return Boolean(String(text || '').trim()) && !isHostEmptyPlaceholder(last.content)
   }
 
   async function handleChiefBusyPoll(run, matchedTopic, sessionId, turnStartedAt) {
@@ -5797,6 +5958,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         agent: chiefAgent,
         failedConfigId: failedCfg.id,
         cooldowns: db.listAgentCooldowns(chiefAgent.id),
+        cooldownMs: agentCooldownMs(chiefAgent),
       })
       if (next) {
         const lastHuman = [...topic.messages].reverse().find(m => m.kind === 'human')
@@ -6275,7 +6437,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return Boolean(held) && clock() - Number(held.acquiredAt || 0) < TODO_WRITE_LOCK_TTL_MS
   }
 
-  async function startBuild(run, { todoId, agentId, configId, withPlan, extraMessage, instructionKind = '', fresh = false, forceNewSession = false, idleNudge = false }) {
+  // #213: `explicitConfig` is true only for a dispatch where the caller itself named `configId` for the user
+  // (run_build / todo-action config_id). The card's activeConfigId, a queued card's config and the config a
+  // failover / idle rerun picked are preferences: a cooling one is skipped.
+  async function startBuild(run, { todoId, agentId, configId, explicitConfig = false, withPlan, extraMessage, instructionKind = '', fresh = false, forceNewSession = false, idleNudge = false }) {
     const { userId, profile } = run.identity
     let todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
@@ -6295,7 +6460,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     startingTodos.add(todoId)
     const launchStartedAt = Date.now()
     try {
-      return await startBuildInner(run, { userId, profile, todo, agentId, configId, withPlan, extraMessage, instructionKind, fresh, forceNewSession, writeLock, idleNudge })
+      return await startBuildInner(run, { userId, profile, todo, agentId, configId, explicitConfig, withPlan, extraMessage, instructionKind, fresh, forceNewSession, writeLock, idleNudge })
     } finally {
       startingTodos.delete(todoId)
       dropTodoWriteLock(todoId, writeLock)
@@ -6312,7 +6477,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
    * `changes` instruction to a card that is not `building` is sent as buildFollowUpPrompt (instruction + report
    * of the round before + full task prompt), not as the bare text.
    */
-  async function startBuildInner(run, { userId, profile, todo, agentId, configId, withPlan, extraMessage, instructionKind = '', fresh = false, forceNewSession = false, writeLock, idleNudge = false }) {
+  async function startBuildInner(run, { userId, profile, todo, agentId, configId, explicitConfig = false, withPlan, extraMessage, instructionKind = '', fresh = false, forceNewSession = false, writeLock, idleNudge = false }) {
     const project = db.getProject(userId, profile, todo.projectId)
     if (!project) throw new Error(`Project not found: ${todo.projectId}`)
 
@@ -6440,7 +6605,18 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     })
 
     const effectiveWithPlan = withPlan !== undefined ? Boolean(withPlan) : Boolean(todo.withPlan)
-    let { config: activeCfg, index: cfgIdx } = resolveActiveConfig(assignedAgent, configId || todo.activeConfigId)
+    // #212/#213: start on the first config not in failure cooldown. Only a config this call was explicitly given
+    // (explicitConfig + configId: run_build config_id) is kept while cooling, with one timeline line; the card's
+    // activeConfigId (a record of the last round) and queued / failover configs are preferences and are skipped.
+    const buildCooldownMs = agentCooldownMs(assignedAgent)
+    const buildPick = pickStartConfig({
+      agent: assignedAgent,
+      preferredConfigId: configId || todo.activeConfigId,
+      explicit: Boolean(explicitConfig && configId),
+      cooldowns: db.listAgentCooldowns(assignedAgent.id),
+      cooldownMs: buildCooldownMs,
+    })
+    let { config: activeCfg, index: cfgIdx } = buildPick
     let needFreshSession = forceNewSession || fresh || (todo.engine && todo.engine !== activeCfg.engine)
 
     // 0.9.47: where the worktree stands as this round starts (HEAD + the tree of the files on disk). The
@@ -6513,6 +6689,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       },
     })
     if (!roundBase) db.appendTimeline(userId, profile, todo.id, '本轮无法确定基线，跳过产出校验', 'orchestrator')
+    // #213: every config cooling is not written (it would repeat on every round).
+    if (buildPick.reason && buildPick.reason !== 'all-cooling') db.appendTimeline(userId, profile, todo.id, describeStartPick(buildPick, buildCooldownMs), 'failover')
 
     const memories = assignedAgent.memoryEnabled
       ? collectRelevantMemories(userId, profile, { projectId: project.id, agentId: assignedAgent.id })
@@ -6604,6 +6782,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           agent: assignedAgent,
           failedConfigId: activeCfg.id,
           cooldowns: db.listAgentCooldowns(assignedAgent.id),
+          cooldownMs: agentCooldownMs(assignedAgent),
         })
         if (!next) {
           db.updateTodo(userId, profile, todo.id, { phase: 'failed', gateOwner: 'human', gateKind: 'failed', lastError: `主备模型均失败：${errText}` })
@@ -6788,7 +6967,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       || agents.find(a => a.id !== fresh.agentId)
       || agents[0]
 
-    const { config: revCfg } = resolveActiveConfig(reviewer)
+    // #212: the review starts on the reviewer's first config not in failure cooldown (all cooling -> primary).
+    const reviewCooldownMs = agentCooldownMs(reviewer)
+    const reviewPick = pickStartConfig({ agent: reviewer, cooldowns: db.listAgentCooldowns(reviewer.id), cooldownMs: reviewCooldownMs })
+    const revCfg = reviewPick.config
+    if (reviewPick.reason) db.appendTimeline(userId, profile, todo.id, `审查：${describeStartPick(reviewPick, reviewCooldownMs)}`, 'failover')
     const sessionId = await ensureSessionForConfig(run, {
       existingSessionId: fresh.reviewSessionId,
       title: `[Ekko ToDo 审查 #${fresh.number}] ${fresh.title}`,
@@ -7125,6 +7308,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         ...(handback ? { workerReport: text.slice(0, WORKER_REPORT_MAX) } : {}),
       },
     })
+    // #215: the full report (not the card's truncated copy) goes to the library.
+    archiveDocument({ userId, profile, todo, kind: 'deliverable', text })
+    // #214: the round delivered: the config it ran on is usable, its cooldown record goes.
+    releaseCooldownOnSuccess(userId, profile, { agentId: todo.agentId, configId: todo.activeConfigId, todoId: todo.id })
     if (handback) {
       db.appendTimeline(userId, profile, todo.id, handback === 'merged'
         ? `分支已合并进 ${project.defaultBranch || 'main'}，本轮是回答问题，不需要新提交（回复 ${text.length} 字），交验收`
@@ -7162,6 +7349,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       const preview = turnOutput.replace(/\s+/g, ' ').slice(0, 160)
       db.appendTimeline(userId, profile, todo.id, `本轮未改代码，但留下了 ${turnOutput.length} 字文字输出（「${preview}${turnOutput.length > 160 ? '…' : ''}」，全文见执行对话）。如果这张卡本来就是调研/方案，请把类型改为「调研 / 方案」(kind=question) 后重派，文字成果会直接交付验收`, 'failover')
     }
+    // #215: the text is not lost either: a substantial one goes to the library as an undelivered draft (before
+    // the automatic rerun below, which returns early).
+    if (hasTextDeliverable(turnOutput) && String(turnOutput).replace(/\s+/g, '').length >= DRAFT_MIN_CHARS) {
+      archiveDocument({ userId, profile, todo, kind: 'draft', text: turnOutput })
+    }
     let failText = idleText
     let rerunNotStarted = false
     if (!stopped && assignedAgent && assignedAgent.autoFallback && retries < MAX_IDLE_RETRIES) {
@@ -7170,6 +7362,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         agent: assignedAgent,
         failedConfigId: idleCfg.id,
         cooldowns: db.listAgentCooldowns(assignedAgent.id),
+        cooldownMs: agentCooldownMs(assignedAgent),
       })
       if (next) {
         // The cooldown is recorded only when the card really switches: a lone config that idled once stays
@@ -7514,7 +7707,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           // kept). The card stays `reviewing`; the settle of that run decides.
           try {
             const reviewer = todo.reviewerId ? db.getAgent(userId, profile, todo.reviewerId) : null
-            const revCfg = reviewer ? resolveActiveConfig(reviewer).config : null
+            // #212: the same config the review started on (first one not in cooldown).
+            const revCfg = reviewer ? pickStartConfig({ agent: reviewer, cooldowns: db.listAgentCooldowns(reviewer.id) }).config : null
             const launched = await launchSessionRun(run, sessionId, REVIEW_VERDICT_NUDGE, {
               wait: false,
               workspace: todo.worktreePath || project.repoPath,
@@ -7604,12 +7798,24 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           },
           lastError: failedReviewText,
         })
+        // #215: the verdict and the reviewer's full text go to the library (agent = the reviewer).
+        if (workerOutput) {
+          const verdictLabel = { approved: '通过', changes_requested: '需修改', inconclusive: '未给出结论', review_failed: '审查运行失败' }[verdict] || verdict
+          archiveDocument({ userId, profile, todo, kind: 'review', agentId: todo.reviewerId || '', text: `**审查结论：${verdictLabel}**\n\n${workerOutput}` })
+        }
         if (verdict === 'review_failed') {
           db.appendTimeline(userId, profile, todo.id, `审查运行失败：${clipWorkerError(failedReviewText)}（没有审查结论，需要人工判断或重派审查）`, 'system')
         } else if (verdict === 'inconclusive') {
           db.appendTimeline(userId, profile, todo.id, inconclusiveLine, 'system')
         } else {
           db.appendTimeline(userId, profile, todo.id, `独立审查结论：${verdict === 'approved' ? '通过' : '需修改'}`, 'reviewer')
+          // #214: a verdict (approved or changes) proves the reviewer's config works: its cooldown record goes.
+          // The config is the one the review started on (same pick as the verdict nudge above).
+          const verdictReviewer = todo.reviewerId ? db.getAgent(userId, profile, todo.reviewerId) : null
+          if (verdictReviewer) {
+            const usedCfg = pickStartConfig({ agent: verdictReviewer, cooldowns: db.listAgentCooldowns(verdictReviewer.id) }).config
+            releaseCooldownOnSuccess(userId, profile, { agentId: verdictReviewer.id, configId: usedCfg?.id, todoId: todo.id, prefix: '审查：' })
+          }
         }
         if (reviewDrift) {
           db.appendTimeline(userId, profile, todo.id, `警告：审查期间工作树被改动（${reviewDrift.slice(0, REVIEW_DRIFT_MAX)}）。本次审查结论不能直接用于合并，请提交改动后重新派发审查`, 'system')
@@ -7672,6 +7878,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             agent: assignedAgent,
             failedConfigId: failedCfg.id,
             cooldowns: db.listAgentCooldowns(assignedAgent.id),
+            cooldownMs: agentCooldownMs(assignedAgent),
           })
           if (next) {
             const hist = [...(todo.fallbackHistory || []), {
@@ -8008,6 +8215,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           evidence: { ...evidencePatch, ...productiveReset() },
         })
         db.appendTimeline(userId, profile, todo.id, '实施方案已生成，等待确认', 'builder')
+        // #215: the plan of this round goes to the library (kind plan, the same row on a later plan round).
+        if (workerOutput) archiveDocument({ userId, profile, todo, kind: 'plan', text: workerOutput })
+        // #214: the round produced a plan: the config it ran on is usable, its cooldown record goes.
+        releaseCooldownOnSuccess(userId, profile, { agentId: todo.agentId, configId: todo.activeConfigId, todoId: todo.id })
         const settled = db.getTodo(userId, profile, todo.id)
         await maybeWakeChief(run, userId, profile, settled, project, 'plan_ready')
         emitUpdated(run, `todo.plan.ready:${todo.id}`)
@@ -8034,6 +8245,22 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         `构建完成（${snap ? `${snap.filesChanged} 文件 +${snap.additions}/-${snap.deletions}` : '无变更'}${testGate ? ` · 测试 rc=${testGate.exitCode}` : ''}）`,
         'gate',
       )
+      // #215: the round's text report that travelled with the build result goes to the library too.
+      if (deliverableNote) archiveDocument({ userId, profile, todo, kind: 'deliverable', text: deliverableNote })
+      // #215: the closing report of this code round (the copy on the card, capped at WORKER_REPORT_MAX).
+      if (evidencePatch.workerReport) archiveDocument({ userId, profile, todo, kind: 'report', text: evidencePatch.workerReport })
+      // #214: only a round with output proves the model works: HEAD or the worktree moved off this round's
+      // baseline, or the round's report went to acceptance. A round settled without snapshot / baseline is not
+      // judged and keeps the record.
+      {
+        const baseSha = String(todo.evidence?.roundBaseSha || '')
+        const baseTree = String(todo.evidence?.roundBaseTree || '')
+        const moved = Boolean(snap && baseSha && baseTree && snap.headSha && snap.worktreeTreeSha)
+          && (snap.headSha !== baseSha || snap.worktreeTreeSha !== baseTree)
+        if (moved || deliverableNote) {
+          releaseCooldownOnSuccess(userId, profile, { agentId: todo.agentId, configId: todo.activeConfigId, todoId: todo.id })
+        }
+      }
       const settled = db.getTodo(userId, profile, todo.id)
       await maybeWakeChief(run, userId, profile, settled, project, 'build_completed')
       emitUpdated(run, `todo.build.settled:${todo.id}`)
@@ -10537,8 +10764,16 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           if (await chiefTurnEndedWithoutReply(run, sessionId)) {
             const msg = `${CHIEF_EMPTY_REPLY_PREFIX}${job.model ? `（${job.model}）` : ''}，本轮没有结论。可发「继续」重试，或在设置里换总管模型。`
             db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: msg, progressNotice: msg })
-          } else if (!idle.broken) {
-            await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict)
+          } else {
+            // #214: the turn ended with a reply: the Chief config it ran on (topic.activeConfigId) is usable, its
+            // cooldown record goes.
+            const endedTopic = db.getTopic(userId, profile, topicId)
+            const chiefId = db.getSettings(userId, profile, config).chiefAgentId
+              || db.listAgents(userId, profile).find(a => a.role === 'chief')?.id || ''
+            if (endedTopic?.activeConfigId && chiefId && await chiefTurnReplied(run, sessionId)) {
+              releaseCooldownOnSuccess(userId, profile, { agentId: chiefId, configId: endedTopic.activeConfigId, topicId })
+            }
+            if (!idle.broken) await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict)
           }
         }
         emitUpdated(run, `chief.settled:${topicId}`)
@@ -11938,10 +12173,14 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     getTodoDiffs,
     getTodoDetail,
     listArchivedTodos,
+    listDocuments,
+    getDocumentView,
+    deleteDocumentEntry,
     listTopicMessages,
     searchWorkspace,
     saveAgent,
     clearAgentCooldowns,
+    releaseAgentCooldowns,
     removeAgent,
     saveSettings,
     quickConfigureChief,

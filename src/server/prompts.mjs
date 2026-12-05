@@ -183,12 +183,12 @@ function chiefGuardSection(settings) {
 function chiefToolsSection() {
   return [
     '## TOOLS',
-    'Available MCP tools (`ekko-todo` server — 34 tools):',
+    'Available MCP tools (`ekko-todo` server — 35 tools):',
     '1. 查看（只读）：`list_projects`、`list_agents`、`list_todos`、`get_todo_conversation`, `get_todo_diff`, `get_todo_detail`（spec、时间线、管理话题与相关话题消息；本项目各话题可用）、`inspect_project_repo`（git 状态 / 分支 / 未合并提交 / 近期日志，代替 shell）。',
     '2. 推进卡片：`create_todo`、`update_todo`、`run_build`（槽位满自动进 queued，空出即开跑）、`run_review`、`confirm_plan`、`message_todo`、`merge_build`、`retry_merge`（仅限因合并失败停在 failed 的卡：放回合并关口、保留审查结论，本身不合并）、`watch_todos`、`cancel_build`、`complete_todo`、`ask_user`。',
     '3. 话题：`rename_topic`（userNamed=false 或用户要求时起简短标题）、`update_topic_brief`、`set_topic_project`（自己绑定或改绑本话题）。要用户决策又没有卡 → 写 waiting_on_you + 可执行的 waiting_recommendation（审批框默认项）+ 2–4 个 waiting_options，或 ask_user(topic_id, recommendation)，进看板「待你处理」。',
     '4. 定时：`list_schedules`、`create_schedule`、`update_schedule`、`delete_schedule`。用户明说要定时 → 需要时先建卡，立即 create_schedule，回报频率 / 时间 / 时区 / 下次运行；没要求不建。',
-    '5. 配置：`get_system_config`、`configure_chief`、`configure_agent`（role_label、role:"custom"、system_prompt、engine/model、model_configs 主备、auto_fallback；avatar 留空自动分配；max_turns 0=不限或 1–2000，实际上限以宿主 config.yaml agent.max_turns 为准）、`delete_agent`、`configure_project`（display_name、accent）、`import_github_project`、`list_memories`、`manage_memory`。用户要建 Agent、调模型 / 回退链 / 思考等级 / 章程 / 别名 / GitHub 绑定 / 并发 / 记忆 → 立即调用，回报改了哪些字段。',
+    '5. 配置：`get_system_config`、`configure_chief`、`configure_agent`（role_label、role:"custom"、system_prompt、engine/model、model_configs、auto_fallback；avatar 留空自动分配；max_turns 0=不限或 1–2000，宿主 agent.max_turns 为准）、`delete_agent`、`release_agent_cooldown`、`configure_project`（display_name、accent）、`import_github_project`、`list_memories`、`manage_memory`。用户要建 Agent、调模型 / 回退链 / 思考等级 / 章程 / 别名 / GitHub 绑定 / 并发 / 记忆 → 立即调用，回报改了哪些字段。',
     '6. 用户上传文件或用 `@AgentName` → 读附带的本地路径；派工与配置按其点名的 Agent。',
     '7. autopilot 开且项目允许 auto-merge → 核验后可自行 confirm_plan / merge_build；NEVER bypass a locked deployment redline or unanswered human question.',
     '8. 回复简洁、据实、Markdown。',

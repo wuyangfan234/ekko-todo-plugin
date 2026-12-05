@@ -16,6 +16,7 @@ import { BrandLogo } from './components/BrandLogo.jsx'
 import { ProjectWorkspace } from './components/ProjectWorkspace.jsx'
 import { QuotaHub } from './components/QuotaHub.jsx'
 import { SessionTraceView } from './components/SessionTraceView.jsx'
+import { LibraryView } from './components/LibraryView.jsx'
 import { AgentsView } from './components/AgentsView.jsx'
 import { HomeQuotaStrip } from './components/HomeQuotaStrip.jsx'
 import { SchedulesView, ScheduleModal } from './components/SchedulesView.jsx'
@@ -23,6 +24,7 @@ import { ShortcutsDialog } from './components/ShortcutsDialog.jsx'
 import { useConfirm } from './components/ConfirmDialog.jsx'
 import { LocalFilePreview } from './components/LocalFilePreview.jsx'
 import { computeStateFingerprint } from './state-fingerprint.js'
+import { diffMemoryUpdates, memoryNoticeTitle, saveMemoryPayload } from './memory-notice.js'
 import { createVisibilityPoller, isDocumentVisible } from './state-poller.js'
 import {
   mergeArchivedTodos,
@@ -202,13 +204,18 @@ export function App({ ctx }) {
     })
   }
   const [askConfirm, confirmNode, confirmOpen] = useConfirm()
-  const [activeView, setActiveView] = useState('workbench') // 'workbench' | 'project' | 'hub' | 'schedules' | 'trace' | 'agents'
+  const [activeView, setActiveView] = useState('workbench') // 'workbench' | 'project' | 'hub' | 'schedules' | 'trace' | 'agents' | 'library'
   const [agentsFocus, setAgentsFocus] = useState({ id: '', create: 0, key: 0 })
   const [traceSessionId, setTraceSessionId] = useState('')
   const openTrace = useCallback((sid = '') => {
     setTraceSessionId(sid || '')
     setSelectedTodoId('')
     setActiveView('trace')
+  }, [])
+  // #215: 档案 (library). A full-screen view like 运行记录; nothing of it is shown on the workbench.
+  const openLibrary = useCallback(() => {
+    setSelectedTodoId('')
+    setActiveView('library')
   }, [])
   // selectedProjectId = which repository page is open (sidebar / ⌘K). boardProjectId = the board's own project
   // filter, changed only from the board's filter menu. v0.9.13: opening a repo no longer filters the board, so a
@@ -238,6 +245,11 @@ export function App({ ctx }) {
   const [boardExpanded, setBoardExpanded] = useState(false)
   const [boardHidden, setBoardHidden] = useState(false)
   const [chatWidth, setChatWidth] = useState(readSavedChatWidth)
+  // Todo 225: divider drag in progress, the live drag width (null when idle) and the drag's listener teardown.
+  const [splitDragging, setSplitDragging] = useState(false)
+  const dragWidthRef = useRef(null)
+  const dragCleanupRef = useRef(null)
+  const workbenchRef = useRef(null)
   const [isNarrow, setIsNarrow] = useState(() => (typeof window !== 'undefined' ? window.innerWidth <= 980 : false))
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState('projects')
@@ -255,6 +267,12 @@ export function App({ ctx }) {
   const [schedulePreselectTodo, setSchedulePreselectTodo] = useState(null)
   const [schedulePreselectProjectId, setSchedulePreselectProjectId] = useState('')
   const [notifyPopups, setNotifyPopups] = useState([])
+  // #215: 「记忆已更新」. memoriesSeenRef = memories of the last real snapshot (null until the first one; the boot
+  // cache is never compared); localMemoryWriteRef = save / delete started from this page (pending count + last
+  // time) so its own snapshot is not announced; recentMemoryUpdates = { memoryId: ms } for the settings badge.
+  const memoriesSeenRef = useRef(null)
+  const localMemoryWriteRef = useRef({ pending: 0, at: 0 })
+  const [recentMemoryUpdates, setRecentMemoryUpdates] = useState({})
   const [mobilePane, setMobilePane] = useState('chat')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [composerFocusSeq, setComposerFocusSeq] = useState(0)
@@ -433,6 +451,22 @@ export function App({ ctx }) {
       }
     }
     prevLiveStateRef.current = next
+    if (Array.isArray(next.memories)) {
+      const now = Date.now()
+      const local = localMemoryWriteRef.current
+      const { changed } = diffMemoryUpdates(memoriesSeenRef.current, next.memories, { now, localWriteAt: local.pending > 0 ? now : local.at })
+      memoriesSeenRef.current = next.memories
+      if (changed.length > 0) {
+        setRecentMemoryUpdates(prevMap => {
+          const out = { ...prevMap }
+          for (const m of changed) out[m.id] = now
+          return out
+        })
+        if (!isSettingsSlot && next.settings?.notifyPopup !== false) {
+          pushNotificationPopup({ id: `memory-${now}`, tone: 'success', title: memoryNoticeTitle(changed), memory: true })
+        }
+      }
+    }
     // #154: write every full snapshot's topic messages back into the history cache (the cache is the
     // source of truth for the open topic; a topic going idle must not take its newest replies with it).
     setTopicHistoryCache(prevCache => reconcileTopicHistoryCache(prevCache, next))
@@ -1275,27 +1309,51 @@ export function App({ ctx }) {
     setNewTaskOpen(true)
   }, [contextProjectId])
 
-  // Resizable vertical divider drag handler between Chief Chat and Kanban Board
+  // Resizable vertical divider between Chief Chat and Kanban Board (Todo 225). While the pointer is down the width
+  // goes straight into the workbench's grid template, once per animation frame, without a React render; the board
+  // gets `measurePaused` so its lane folds and head pills hold still. Release commits the width to state and to
+  // localStorage exactly once.
   const startSplitResize = e => {
     e.preventDefault()
+    dragCleanupRef.current?.()
+    const wb = workbenchRef.current
     const startX = e.clientX
     const startW = chatWidth
-    const onMove = ev => {
-      const next = Math.max(320, Math.min(640, startW + (ev.clientX - startX)))
-      setChatWidth(next)
+    let next = startW
+    let raf = 0
+    dragWidthRef.current = startW
+    const apply = () => {
+      raf = 0
+      if (wb) wb.style.gridTemplateColumns = `${sidebarTrack} ${next}px 6px minmax(0, 1fr)`
     }
-    const onUp = () => {
+    const onMove = ev => {
+      next = Math.max(320, Math.min(640, startW + (ev.clientX - startX)))
+      dragWidthRef.current = next
+      if (!raf) raf = requestAnimationFrame(apply)
+    }
+    const detach = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
-      try { localStorage.setItem('ekko_todo_chat_width', String(chatWidth)) } catch {}
+      window.removeEventListener('pointercancel', onUp)
+      if (raf) cancelAnimationFrame(raf)
+      raf = 0
+      dragCleanupRef.current = null
+    }
+    function onUp() {
+      detach()
+      apply()
+      dragWidthRef.current = null
+      setChatWidth(next)
+      setSplitDragging(false)
+      try { localStorage.setItem('ekko_todo_chat_width', String(next)) } catch {}
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    dragCleanupRef.current = detach
+    setSplitDragging(true)
   }
-
-  useEffect(() => {
-    try { localStorage.setItem('ekko_todo_chat_width', String(chatWidth)) } catch {}
-  }, [chatWidth])
+  useEffect(() => () => dragCleanupRef.current?.(), [])
 
   // A send the server now holds (as a message or a queued follow-up) leaves the unconfirmed list.
   useEffect(() => {
@@ -1420,6 +1478,17 @@ export function App({ ctx }) {
     await callRpc('send-topic-message', { topicId: targetTopicId, text: prompt })
   }
 
+  // #215: a memory write from this page; its snapshot (and the board.updated refresh right after it) is not
+  // announced as 「记忆已更新」 again.
+  const localMemoryWrite = async run => {
+    localMemoryWriteRef.current = { pending: localMemoryWriteRef.current.pending + 1, at: Date.now() }
+    try {
+      return await run()
+    } finally {
+      localMemoryWriteRef.current = { pending: Math.max(0, localMemoryWriteRef.current.pending - 1), at: Date.now() }
+    }
+  }
+
   const settingsProps = {
     ctx,
     state,
@@ -1430,11 +1499,14 @@ export function App({ ctx }) {
     onDeleteProject: id => callRpc('delete-project', { id }, '已移除项目'),
     onSaveAgent: input => callRpc('save-agent', input, 'Agent 配置已保存'),
     onDeleteAgent: id => callRpc('delete-agent', { id }, 'Agent 已删除'),
-    onClearAgentCooldowns: id => callQuickRpc('clear-agent-cooldowns', { id }, '已清除故障冷却记录'),
+    // #214: with a configId only that config is released; without, every config of the Agent.
+    onClearAgentCooldowns: (id, configId) => callQuickRpc('clear-agent-cooldowns', configId ? { id, configId } : { id }, configId ? '已解除该配置的冷却' : '已解除全部冷却'),
     onSaveSettings: input => callQuickRpc('save-settings', input, '设置已保存'),
     onQuickConfigureChief: input => callQuickRpc('quick-configure-chief', input, '总管配置已更新'),
-    onSaveMemory: input => callQuickRpc('save-memory', input, '记忆已保存'),
-    onDeleteMemory: id => callRpc('delete-memory', { id }, '记忆已删除'),
+    onSaveMemory: input => localMemoryWrite(() => callQuickRpc('save-memory', saveMemoryPayload(input), '记忆已保存')),
+    onDeleteMemory: id => localMemoryWrite(() => callRpc('delete-memory', { id }, '记忆已删除')),
+    recentMemoryUpdates,
+    onClearMemoryBadge: () => setRecentMemoryUpdates({}),
     onFetchModelCatalog: fetchModelCatalog,
     onFetchHostMemory: fetchHostMemory,
     onFetchHostCapabilities: fetchHostCapabilities,
@@ -1554,7 +1626,7 @@ export function App({ ctx }) {
   const wbStyle = isFullMainView
     ? (!isNarrow ? { ...sidebarVars, gridTemplateColumns: `${sidebarTrack} minmax(0, 1fr)` } : undefined)
     : (!isNarrow && !boardExpanded && !boardHidden
-      ? { ...sidebarVars, gridTemplateColumns: `${sidebarTrack} ${chatWidth}px 6px minmax(0, 1fr)` }
+      ? { ...sidebarVars, gridTemplateColumns: `${sidebarTrack} ${dragWidthRef.current ?? chatWidth}px 6px minmax(0, 1fr)` }
       : undefined)
 
   return (
@@ -1565,6 +1637,7 @@ export function App({ ctx }) {
             className="ot-shell"
             data-testid="ekko-todo-app"
             data-host-immersive={immersive.status === 'on' ? (immersive.hostNav ? 'nav' : 'on') : undefined}
+            data-split-dragging={splitDragging ? '' : undefined}
             style={shellImmersiveStyle}
           >
             <div className="ot-mobile-bar" data-testid="mobile-switcher">
@@ -1621,6 +1694,7 @@ export function App({ ctx }) {
             )}
 
             <div
+              ref={workbenchRef}
               className={wbClasses.join(' ')}
               style={wbStyle}
               data-mobile-pane={mobilePane}
@@ -1654,6 +1728,7 @@ export function App({ ctx }) {
                 onOpenQuotaHub={() => setActiveView('hub')}
                 onOpenSchedules={() => setActiveView('schedules')}
                 onOpenTrace={() => openTrace('')}
+                onOpenLibrary={openLibrary}
                 onOpenAgents={() => openAgents()}
                 onOpenShortcuts={() => setShortcutsOpen(true)}
                 onOpenSettings={openSettingsWithTab}
@@ -1702,6 +1777,13 @@ export function App({ ctx }) {
                   onClearCooldowns={settingsProps.onClearAgentCooldowns}
                   onFetchModelCatalog={fetchModelCatalog}
                   onAskChiefCreateAgent={handleAskChiefCreateAgent}
+                />
+              ) : activeView === 'library' ? (
+                <LibraryView
+                  ctx={ctx}
+                  projects={state.projects}
+                  onBack={() => setActiveView('workbench')}
+                  onOpenTodo={tid => { if (tid) setSelectedTodoId(tid) }}
                 />
               ) : activeView === 'trace' ? (
                 <SessionTraceView
@@ -1801,6 +1883,7 @@ export function App({ ctx }) {
                   )}
 
                   <KanbanBoard
+                    measurePaused={splitDragging}
                     onSearch={searchWorkspace}
                     projects={state.projects}
                     agents={state.agents}
@@ -1845,6 +1928,7 @@ export function App({ ctx }) {
                     onClick={() => {
                       if (pop.todoId) setSelectedTodoId(pop.todoId)
                       else if (pop.topicId) openTopicInChat(pop.topicId)
+                      else if (pop.memory) openSettingsWithTab('chief')
                       setNotifyPopups(prev => prev.filter(x => x.id !== pop.id))
                     }}
                   >
@@ -1985,6 +2069,7 @@ export function App({ ctx }) {
                     onOpenQuotaHub={() => { setMobileNavOpen(false); setActiveView('hub') }}
                     onOpenSchedules={() => { setMobileNavOpen(false); setActiveView('schedules') }}
                     onOpenTrace={() => { setMobileNavOpen(false); openTrace('') }}
+                    onOpenLibrary={() => { setMobileNavOpen(false); openLibrary() }}
                     onOpenAgents={() => openAgents()}
                     onOpenShortcuts={() => { setMobileNavOpen(false); setShortcutsOpen(true) }}
                     onOpenSettings={t => { setMobileNavOpen(false); openSettingsWithTab(t) }}

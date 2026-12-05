@@ -215,6 +215,73 @@ PLUGIN_LOCALES 是 Studio 与 SDK 共用的只读语言清单，当前包含 en/
 
 以上各节是 Studio 维护的 SDK 手册；本节只登记本插件自己的工具输出字段，完整行为见 docs/CONTRACTS.md。
 
+### Agent 冷却分级 modelCooldownMinutes / quotaCooldownMinutes（#212、#214）
+
+两列：`agents.model_cooldown_minutes INTEGER NOT NULL DEFAULT 60`（#212）与 `agents.quota_cooldown_minutes INTEGER NOT NULL DEFAULT 10080`（#214）。都由 `ensureColumn` 增列：已有行分别取 60（原先固定的 1 小时）与 10080（7 天）。回滚到 #214 之前的版本时 `quota_cooldown_minutes` 被忽略，额度失败回到按普通冷却计时；回滚到 #212 之前两列都被忽略、恢复固定 1 小时。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| modelCooldownMinutes | integer | 普通失败冷却，单位分钟，范围 0–43200（30 天；#214 之前上限 1440），0 = 不冷却，默认 60。作用于 `config_cooldowns.category` 不是 `quota_spent` 的记录（限流、认证、模型下线、上游 5xx、网络、参数不兼容、空响应）。 |
+| quotaCooldownMinutes | integer | 额度耗尽冷却，单位分钟，范围 0–43200，默认 10080（7 天）；0 = 沿用 modelCooldownMinutes。只作用于 `quota_spent` 记录（配额 / usage limit / plan limit / spending limit / billing / balance / credit exhausted，例如周额度打满）。 |
+
+两者共同的规则：某套模型配置真实失败并发生切换（`recordConfigFailure` 写入 `config_cooldowns`）后，按这条记录的类别取窗口，在窗口内：①构建、审查、总管话题起跑都从第一套不在冷却中的配置起跑，并写一行 `failover` 时间线（总管写进话题系统消息；额度记录写「处于额度耗尽冷却期（N 分钟）」，其余写「处于故障冷却期（N 分钟）」）；②故障切换（`selectNextFallbackConfig`）跳过它。全部配置都在冷却时按原顺序从首选起跑，不阻塞、不判失败。只有本次 run_build 调用传入的 config_id 算显式（#213），冷却中也照用并留一行提示；卡上与话题上的 activeConfigId 只是上次所用配置的记录。读出时缺省或非数字分别按 60 / 10080；写入时四舍五入并夹到 0–43200；新建缺省 60 / 10080，更新时不传则保持原值。入口：save-agent / quick-configure-chief RPC 的 `modelCooldownMinutes` / `quotaCooldownMinutes`，MCP `configure_agent` / `configure_chief` 的 `model_cooldown_minutes` / `quota_cooldown_minutes`（回执带「失败冷却=N分钟 · 额度冷却=M分钟」）。
+
+快照 `agents[].cooldowns[]`（只读，服务端算好，界面不再复刻规则）：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| configId | string | 模型配置 id（`modelConfigs[].id`） |
+| failedAt | integer | 记录失败的时刻，epoch 毫秒 |
+| category | string | 失败类别（`classifyModelFailure`），`quota_spent` 用额度窗口 |
+| errorText | string | 失败原文，最多 500 字 |
+| windowMs | integer | #214：这条记录适用的窗口，毫秒（额度或普通冷却；0 = 不冷却） |
+| untilMs | integer | #214：冷却到期时刻 = failedAt + windowMs，epoch 毫秒；不晚于当前时间即不在冷却中 |
+
+解除（#214）：
+
+- 手动：RPC `clear-agent-cooldowns` 输入 `clearAgentCooldownsInput`：`id`（必填，Agent id）+ `configId`（可选）。传 configId 只删这一套的记录、其余照旧冷却；不传 = 删该 Agent 全部记录（#214 之前的行为）。没有记录的 configId 什么都不删。返回 stateSnapshot。MCP `release_agent_cooldown`：`agent`（必填，id 或准确名称）+ `config_id`（可选，不传 = 全部），需要 `canConfigureAgents`；回执列出解除的每一套（标签、config_id、原冷却至 MM-DD HH:mm），`data.released[]` = `{ configId, label, category, untilMs, wasCooling }`；找不到 Agent 或该 Agent 没有这个 config_id 回 `ok:false`、`data.code: 'NOT_FOUND'`。`list_agents` 每个 Agent 下多出每套配置一行：`config_id`、首选 / 备选序号、模型，冷却中时加「额度耗尽冷却至 / 失败冷却至 MM-DD HH:mm」。
+- 成功即解冻：某套配置真实跑出成功时只删它自己的记录，并留一行「本轮 <配置> 成功，解除其冷却记录」：构建一轮有产出（HEAD 或工作树相对本轮基线有变化、文字交付送验收、方案轮给出方案）用卡上的 `activeConfigId`，写卡时间线；审查给出结论（通过或需修改；无结论与审查失败不算）用审查起跑时选中的审查者配置，时间线行带「审查：」前缀；总管话题回合以一条有文字的助手回复结束，用话题 `activeConfigId`，写话题系统消息。失败轮、空转轮、取不到快照或基线的轮次不解冻。
+
+界面：Agent 设置里两个输入框「失败冷却（分钟）」「额度耗尽冷却（分钟）」（0–43200，额度那一格写明 0 = 沿用普通冷却）；每套冷却中的配置在「冷却中 / 额度冷却」标签旁显示「冷却至 MM-DD HH:mm」并带「解除」按钮（只清这一套）；横幅「当前有 N 套配置在冷却中，最晚冷却至 MM-DD HH:mm（北京时间），到期自动恢复」带「全部解除」。时间一律 Asia/Shanghai、24 小时制（`src/shared/shanghai-time.mjs`）；是否冷却按服务端给的 `untilMs` 判断，到期后页面自动重绘（定时器按最近的到期时刻，至少每小时一次），无需操作。
+
+### 档案 documents 与三个 RPC（#215）
+
+> 名称说明：#215 引入时界面名为「文库」，#224 起统一改名为「档案」；路由 key、RPC 名、`documents` 表与 `data-testid` 均未改。
+
+只增不改：新表 `documents` 与 RPC `list-documents` / `get-document` / `delete-document`，不进 get-state 快照、不参与保留期清理，旧库启动时自动建空表，无迁移、不升版本。
+
+表字段（按 run.identity 的 user_id + profile 分区）：
+
+| 字段 | 类型 | 必填 / 默认 | 含义 |
+|---|---|---|---|
+| id | string | 必填 | `doc-…`，主键 |
+| todoId（todo_id） | string | 默认 `''` | 来源任务卡；同卡同 kind 只有一行（部分唯一索引，仅 todo_id 非空时），再次产生时原位更新 |
+| projectId（project_id） | string | 默认 `''` | 归档时卡片所属项目；项目删除后保留原值 |
+| agentId / agentName | string | 默认 `''` | 归档时执行 Agent 的 id 与名称 |
+| kind | string | 必填 | `plan` 方案轮的实施方案；`deliverable` 文字交付 / 随构建结果送验收的文字报告（全文）；`report` 代码轮收尾报告（卡上那份，上限 3000 字）；`review` 审查结论行 + 审查意见全文；`draft` 空转 / 失败轮留下的实质文字（像报告且去空白 ≥ 200 字），界面标「未交付草稿」。其他值被拒（`Unknown document kind`） |
+| status | string | 派生，不存列 | `draft`（kind 为 draft）或 `final`（其余） |
+| title | string | 必填 | 卡片标题 + 后缀：方案「（方案）」、收尾报告「（收尾报告）」、审查「（审查）」、草稿「（草稿）」，交付无后缀；最多 300 字 |
+| text | string | 默认 `''` | 正文（Markdown），最多 200,000 字符；只在 get-document 返回 |
+| chars | integer | 默认 0 | 完整正文的字符数（UTF-16 单位），截断时也是原长 |
+| truncated | boolean（库里 0/1） | 默认 false | 原文超过 200,000 字符、只存了前 200,000 时为 true |
+| baseDir（base_dir） | string | 默认 `''` | 相对图片路径的基准目录（绝对路径）。归档时取正文点名且在工作树或仓库里存在的第一个 `.md` 所在目录（写成 `project.repoPath` 下的路径），否则 `project.repoPath`；无项目为 `''`。只在 get-document 返回；卡未合并、该目录只在工作树里时返回工作树里的同一目录 |
+| createdAt / updatedAt | integer | 必填 | epoch 毫秒；原位更新时 createdAt 保持首次归档时间、updatedAt 刷新，列表按 updatedAt 倒序 |
+
+- 写入点（统一走 `archiveDocument`，全部 try/catch，失败只记日志 `Library archive failed`，不影响卡片结算）：①文字交付结算（完整回复，不是卡上截到 20000 字的 `evidence.deliverable`）②随构建结果送验收的文字报告 ③方案轮方案 ④代码轮收尾报告 `workerReport`（3000 字上限）⑤审查结论（Agent 记为审查者）⑥空转 / 失败轮的草稿（自动重跑之前写入）。
+- 删除：只有 `delete-document` 单条删除；删卡、删项目、保留期清理都不删档案行（此时 get-document 的 `card.exists` 为 false）。
+
+相对图片路径：阅读面板渲染前用 `rewriteDocImages(html, baseDir)`（`src/shared/doc-image-path.mjs`，逐个调用 `resolveMarkdownImageSrc(src, baseDir)`）归一化一次：`http(s)://`、`data:` 原样；`/` 开头的绝对路径原样；`file://` 去前缀；`./x.png`、`x.png` 拼 baseDir 后规范化，结果必须仍在 baseDir 内（`../../etc/passwd`、上一级、同前缀兄弟目录一律拒绝），拒绝或无 baseDir 时显示占位「图片无法显示：原路径（原因）」。解析成功的图片写成 `data-local-src`，经 `read-local-file`（照旧受允许 / 拒绝目录策略约束）加载，内联图与灯箱读同一个 `data-local-path`，不再二次拼接。
+
+RPC：
+
+- `list-documents` 输入 `documentsListInput`（全部可选，null / 省略 = 第一页全部）：`query`（≤200 字，服务端对 title 或 text 做参数化 LIKE，`%` `_` `\` 按字面匹配）、`kind`（`all` 默认 / `plan` / `deliverable` / `report` / `review` / `draft`）、`projectId`（`''` = 全部）、`before` + `beforeId`（上一页返回的 `nextBefore` / `nextBeforeId`，keyset，不用 OFFSET）、`limit`（默认 50，范围 1–200，越界被契约拒绝）。输出 `documentsListOutput`：`items`（只含上表除 text 外的字段，模型 `additionalProperties: false`）、`total`（同一筛选条件的总数，与翻到第几页无关）、`nextBefore` / `nextBeforeId`（仅还有更早的行时出现）。
+- `get-document` 输入 `{ id }`，输出 `{ document: {…含 text}, card: { exists, phase?, title? } }`；id 不存在或属于别的用户 / profile 时报 `Document not found: <id>`。
+- `delete-document` 输入 `{ id }`，输出 `{ deleted }`：删掉一行为 true，id 不存在为 false（什么都不改）。
+
+界面：侧栏「运行记录」下方「档案」小图标（`btn-open-library`），进入全屏视图；类型筛选 全部 / 方案 / 交付 / 收尾报告 / 审查 / 草稿；阅读面板走 `renderChatMarkdown`（DOMPurify 净化）渲染到 `.ot-doc-md`（`.ot-lib-doc` 作用域内，与聊天的 `.ot-md` 规则分开）（h1 1.35rem / h2 1.15rem / h3 1rem、引用竖线浅底、表头底色与斑马纹、任务列表对齐、行高 1.7、桌面 76ch 居中、手机 100%），每个代码块右上角「复制」（1.5 秒内显示「已复制」），代码不换行可横向滚动；正文去空白 ≥ 3000 字时按 h1–h3 生成目录（宽屏右侧一栏，手机或 ≤1100px 收进「目录」按钮弹出的底部面板）；打开文档滚动回顶部，Esc 关闭；按北京时间日界分组 今天 / 昨天 / 本周（周一起）/ 本月 / 更早，时间 `MM-DD HH:mm`（24 小时制）。手机端阅读面板全屏，左上角返回列表。
+
+记忆已更新提示（仅页面）：相邻两次真实快照的记忆签名（`id:updatedAt:enabled`）变化，且不是本页刚发起的保存 / 删除（进行中及结束后 2 秒内）时，弹「记忆已更新：<标题>（<范围>）」，多条合并为「记忆已更新：N 条」；只删除不提示；遵守 `settings.notifyPopup`。最近 10 分钟内被更新的记忆在「持久记忆库」标题旁显示「记忆已更新」徽标、该行显示「刚更新」，点击徽标或看过该页签后离开即清除。
+
 ### create_todo 工具输出 data
 
 | 字段 | 类型 | 含义 |

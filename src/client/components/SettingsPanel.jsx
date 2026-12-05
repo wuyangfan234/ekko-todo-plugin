@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Tabs from '@radix-ui/react-tabs'
+import { recentMemoryIds } from '../memory-notice.js'
 import * as Switch from '@radix-ui/react-switch'
 import * as Slider from '@radix-ui/react-slider'
 import * as Collapsible from '@radix-ui/react-collapsible'
@@ -46,6 +47,7 @@ import { EFFORT_CAP_OPTIONS, SETTING_EFFECT, chiefEffortView, effortLabel, valid
 import { dangerCopy, loadErrorText } from '../interaction.js'
 import { useConfirm } from './ConfirmDialog.jsx'
 import { LoadError } from './LoadError.jsx'
+import { FieldHint } from './UInfoTip.jsx'
 import {
   ENGINE_LABEL,
   MEMORY_SCOPE_LABEL,
@@ -58,6 +60,19 @@ import {
 } from '../utils.js'
 import { matchesQuery, normalizeSearchQuery } from '../../shared/search-text.mjs'
 import { retentionView } from '../retention-view.js'
+
+// Todo 217: one short help line per setting; the full explanation sits in the ⓘ next to it.
+const CHIEF_STRICT_HINT = '总管只派工验收；越界改动仅提醒，不中止本轮'
+const CHIEF_STRICT_TIP = {
+  title: '总管不直接改代码',
+  lines: [
+    '职责：理解需求、写任务书、派工与验收。',
+    '读项目资料不限次数。',
+    '自行改文件、跑命令或开子代理时，对话里出现提醒，本轮不中止。',
+  ],
+}
+const STALL_HINT = '无事件先提示，超阈值自动退回（保留工作树）'
+const STALL_TIP = '构建或审查长时间没有任何事件时先提示；超过退回阈值自动退回，保留工作树与分支。'
 
 const COMPAT_STATUS_LABEL = {
   available: '可用',
@@ -324,8 +339,25 @@ export function SettingsContent({
   onSyncSessionIsolation,
   onTestNotification,
   onOpenShortcuts,
+  recentMemoryUpdates = {},
+  onClearMemoryBadge,
 }) {
   const [tab, setTab] = useState(initialTab)
+  // #215: memories changed outside this page in the last 10 minutes. The badge clears when it is clicked, or
+  // once the tab that shows it (总管与章程) has been seen and is left / the panel is closed.
+  const recentIds = recentMemoryIds(recentMemoryUpdates)
+  const recentIdSet = new Set(recentIds)
+  const memBadgeSeenRef = useRef(false)
+  const clearBadgeRef = useRef(onClearMemoryBadge)
+  clearBadgeRef.current = onClearMemoryBadge
+  useEffect(() => {
+    if (tab === 'chief' && recentIds.length > 0) memBadgeSeenRef.current = true
+    else if (tab !== 'chief' && memBadgeSeenRef.current) {
+      memBadgeSeenRef.current = false
+      clearBadgeRef.current?.()
+    }
+  }, [tab, recentIds.length])
+  useEffect(() => () => { if (memBadgeSeenRef.current) clearBadgeRef.current?.() }, [])
   const [chiefCatalog, setChiefCatalog] = useState(null)
   const [charterDraft, setCharterDraft] = useState(state.settings?.charter || '')
   const [concurrencyDraft, setConcurrencyDraft] = useState(Number(state.settings?.maxConcurrentBuilds) || 2)
@@ -950,9 +982,7 @@ export function SettingsContent({
                 <LockSimple size={15} weight="duotone" style={{ color: 'var(--ot-dot-confirm)' }} />
                 <strong style={{ fontSize: 'var(--ot-fs-sm)' }}>总管不直接改代码</strong>
               </div>
-              <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-text-2)' }}>
-                总管只理解需求、写任务书、派工和验收，读项目资料不限次数。它若自己改文件、跑命令或开子代理，会在对话里提醒你，但不会中止这一轮。
-              </div>
+              <FieldHint text={CHIEF_STRICT_HINT} tip={CHIEF_STRICT_TIP} tipTestId="tip-chief-strict" testId="chief-strict-hint" />
             </div>
             <Switch.Root
               className="ot-switch"
@@ -1049,6 +1079,17 @@ export function SettingsContent({
             <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
               <BookmarkSimple size={15} weight="duotone" />
               <strong style={{ fontSize: 'var(--ot-fs-sm)' }}>持久记忆库（{(state.memories || []).length} 条）</strong>
+              {recentIds.length > 0 && (
+                <button
+                  type="button"
+                  className="ot-mem-updated-badge"
+                  title="最近 10 分钟有记忆被总管或其他窗口新增 / 修改，点击清除提示"
+                  onClick={() => { memBadgeSeenRef.current = false; onClearMemoryBadge?.() }}
+                  data-testid="memory-updated-badge"
+                >
+                  记忆已更新
+                </button>
+              )}
             </div>
             <button
               type="button"
@@ -1197,6 +1238,7 @@ export function SettingsContent({
                     <span className="ot-pill-soft">{MEMORY_SCOPE_LABEL[mem.scope] || mem.scope}</span>
                     <span className="ot-pill-soft">{MEMORY_CATEGORY_LABEL[mem.category] || mem.category}</span>
                     {mem.source === 'chief' && <span className="ot-pill-mono">总管沉淀</span>}
+                    {recentIdSet.has(mem.id) && <span className="ot-mem-updated-tag" data-testid={`memory-updated-${mem.id}`}>刚更新</span>}
                   </div>
                   <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-text-2)', marginTop: 3, whiteSpace: 'pre-wrap' }}>
                     {mem.content}
@@ -1628,9 +1670,7 @@ export function SettingsContent({
               <WarningCircle size={16} weight="duotone" style={{ color: 'var(--ot-auto-fg)' }} />
               <div>
                 <div style={{ fontSize: 'var(--ot-fs-sm)', fontWeight: 600 }}>卡住自愈</div>
-                <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}>
-                  构建/审查长时间没有任何事件时先提示，超过上限自动退回（保留工作树与分支）
-                </div>
+                <FieldHint text={STALL_HINT} tip={STALL_TIP} tipTestId="tip-stall-watchdog" testId="stall-watchdog-hint" />
               </div>
             </div>
             <Switch.Root

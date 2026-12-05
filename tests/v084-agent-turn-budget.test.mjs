@@ -156,7 +156,9 @@ test('Agent editor presets render: 不限 without the host default folded in, 20
   assert.match(html, /data-testid="btn-max-turns-0">不限<\/button>/)
   assert.doesNotMatch(html, /不限（默认/)
   assert.match(html, /class="ot-role-chip is-active"[^>]*data-testid="btn-max-turns-0"/)
-  assert.match(html, /data-testid="agent-host-turn-budget">宿主实际生效上限：500 轮/)
+  // Todo 217 replaced the resident four-sentence note with one line + an ⓘ (facts locked in t217-settings-copy).
+  assert.match(html, /data-testid="agent-host-turn-budget">宿主上限 500 轮</)
+  assert.match(html, /data-testid="tip-agent-turn-budget"/)
   const noBudget = await renderPresets({ value: 2000 })
   assert.match(noBudget, /class="ot-role-chip is-active"[^>]*data-testid="btn-max-turns-2000"/)
   assert.doesNotMatch(noBudget, /agent-host-turn-budget/)

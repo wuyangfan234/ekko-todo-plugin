@@ -16,7 +16,7 @@
 | 4 | RECORD | 不碰宿主 memory（#133）；brief 账本语义与更新时机；记录落点表与降级链（#171，`CHIEF_MEMORY_FALLBACK` 单源） | ≤900 |
 | 5 | SCOPE | 项目范围三分支（有项目 / 未定项目首卡定 / 已摘除），短句清单；CALLER_AMBIGUOUS 重试、`set_topic_project` 自绑、接管需用户明说 | ≤800（有项目分支） |
 | 6 | GUARD | IRON LAW：读的自由 / 写的边界 / 何时停手；`settings.chiefStrictOrchestration === false` 时换成一句宽松版 | ≤900 |
-| 7 | TOOLS | 34 个工具分组路由表（1–9）+ 被锁的编号规则 10–13（延迟工具、只说不做、Worker 提问 `QUESTION_GATE_RULE`、禁 clarify） | ≤2,950 |
+| 7 | TOOLS | 35 个工具分组路由表（1–9）+ 被锁的编号规则 10–13（延迟工具、只说不做、Worker 提问 `QUESTION_GATE_RULE`、禁 clarify） | ≤2,950 |
 | 8 | DATA | 当前话题、权限、Topic Brief、Projects、Agents、Active Todos、Memories、Host Memory，顺序不变 | 随看板变化，不设上限 |
 
 ## 硬预算（会让测试转红）
@@ -69,5 +69,5 @@ node --test tests/t175-chief-prompt-architecture.test.mjs
 | RECORD | t133（宿主 memory 禁令四句）、t171（落点表五行、降级链、记录落点在编号规则 10 之前） |
 | SCOPE | t118 / t121 / t123 / t125（三分支首句、三步接管链同一行、`topic_id <本话题>`、`never guess from the title`） |
 | GUARD | t138（五条 ≤25 字的短句各占一行）、v0954 C（`YOU ARE A DISPATCHER, NOT A WORKER`、Dispatch rule、`Keep reasoning short`）、v0955（`kind="question"`） |
-| TOOLS | v0948 / t121 / t125（`server — 34 tools)`、三个只读工具相邻、话题工具同一行）、chief-loop-guard（规则 10）、v0962（规则 11 与工具全名）、v091（`NEVER busy-wait`、`END your turn`）、t164（`QUESTION_GATE_RULE` 六个关键词）、t171（编号 10–13 顺序） |
+| TOOLS | v0948 / t121 / t125（`server — 35 tools)`、三个只读工具相邻、话题工具同一行）、chief-loop-guard（规则 10）、v0962（规则 11 与工具全名）、v091（`NEVER busy-wait`、`END your turn`）、t164（`QUESTION_GATE_RULE` 六个关键词）、t171（编号 10–13 顺序） |
 | DATA | t117 / t123（`Current Active Todos` 表头一整行）、t133 / t171（`Host Memory Excerpt (read-only reference):` 紧跟正文、`injectHostMemory` 只有一处判断） |

@@ -65,6 +65,8 @@ import {
 import { QuickChiefPopover } from './QuickChiefPopover.jsx'
 import { BrandLogo } from './BrandLogo.jsx'
 import { AgentAvatar } from './AvatarKit.jsx'
+import { ChiefAurora } from './ChiefAurora.jsx'
+import { chatRoleOfMessage, chiefAvatarFlags } from '../chief-avatar-group.mjs'
 import { briefStartsCollapsed, pickBriefSummaryRow, PHONE_MAX_WIDTH } from '../layout.js'
 import {
   formatDuration,
@@ -360,7 +362,24 @@ function TopicBriefCard({ topic, busy, onClearWaiting, onOpenDecision }) {
   )
 }
 
-const ChiefMessage = memo(function ChiefMessage({ message, chiefAgent, topicTitle, todos, onOpenTodo, onAnswerQuestion, busy }) {
+// Todo #220: only the first row of a run of Chief rows shows the avatar; later rows keep an avatar-sized
+// placeholder with a thin thread line so the text's left edge stays put (rule: chief-avatar-group.mjs).
+function ChiefRowAvatar({ chiefAgent, showAvatar = true }) {
+  if (!showAvatar) {
+    return (
+      <div className="ot-msg-chief-avatar is-continued" aria-hidden="true">
+        <span className="ot-msg-chief-thread" />
+      </div>
+    )
+  }
+  return (
+    <div className="ot-msg-chief-avatar">
+      <AgentAvatar agent={chiefAgent} role="chief" size={26} />
+    </div>
+  )
+}
+
+const ChiefMessage = memo(function ChiefMessage({ message, chiefAgent, topicTitle, todos, onOpenTodo, onAnswerQuestion, busy, showAvatar = true }) {
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
   const [exported, setExported] = useState(false)
@@ -428,9 +447,7 @@ const ChiefMessage = memo(function ChiefMessage({ message, chiefAgent, topicTitl
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.16, ease: 'easeOut' }}
     >
-      <div className="ot-msg-chief-avatar">
-        <AgentAvatar agent={chiefAgent} role="chief" size={26} />
-      </div>
+      <ChiefRowAvatar chiefAgent={chiefAgent} showAvatar={showAvatar} />
       <div className="ot-msg-chief" data-testid="msg-chief" data-msg-id={message.id}>
         <div className={`ot-md-wrap ${isLong && !expanded ? 'is-clamped' : ''}`}>
           <LocalAwareHtml className="ot-md" html={html} />
@@ -501,7 +518,7 @@ const ChiefMessage = memo(function ChiefMessage({ message, chiefAgent, topicTitl
 // actions: keep as local record of this topic, or refresh the conversation.
 // `sync`: result of the last manual sync { state: 'saving' | 'saved' | 'still-unsaved' | 'failed', reason }.
 // 'saved' is shown briefly as a slim note after the held copy is gone (the answer is in the list by then).
-function HeldReplyBlock({ held, sync, onRetry, onKeepLocal, onRefresh, chiefAgent }) {
+function HeldReplyBlock({ held, sync, onRetry, onKeepLocal, onRefresh, chiefAgent, showAvatar = true }) {
   const html = useMemo(() => (held?.text ? renderMarkdown(held.text) : ''), [held?.text])
   const syncState = sync?.state || ''
   if (!html) {
@@ -532,9 +549,7 @@ function HeldReplyBlock({ held, sync, onRetry, onKeepLocal, onRefresh, chiefAgen
   const showUnmatchedError = unmatched && syncState === 'failed' && sync?.reason
   return (
     <div className="ot-msg-chief-row">
-      <div className="ot-msg-chief-avatar">
-        <AgentAvatar agent={chiefAgent} role="chief" size={26} />
-      </div>
+      <ChiefRowAvatar chiefAgent={chiefAgent} showAvatar={showAvatar} />
       <div
         className={`ot-msg-chief ot-live-block ot-held-reply${unmatched ? ' is-unmatched' : ''}`}
         data-testid="held-reply"
@@ -605,7 +620,7 @@ function usePrefersReducedMotion() {
   return reduced
 }
 
-function LiveStreamBlock({ liveStream, isRunning, chiefAgent }) {
+function LiveStreamBlock({ liveStream, isRunning, chiefAgent, showAvatar = true }) {
   const [thinkingOpen, setThinkingOpen] = useState(false)
   const [elapsedMs, setElapsedMs] = useState(0)
   const thinkingContentId = useId()
@@ -637,9 +652,7 @@ function LiveStreamBlock({ liveStream, isRunning, chiefAgent }) {
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.16 }}
     >
-      <div className="ot-msg-chief-avatar">
-        <AgentAvatar agent={chiefAgent} role="chief" size={26} />
-      </div>
+      <ChiefRowAvatar chiefAgent={chiefAgent} showAvatar={showAvatar} />
       <div className="ot-msg-chief ot-live-block" data-testid="live-stream-block">
         {hasReasoning && (
           <Collapsible.Root
@@ -1391,8 +1404,12 @@ export function ChatPane({
           ? `运行中 · 已完成 ${liveToolCount} 次工具调用`
           : '大总管运行中…'
 
+  // Todo #220: aurora background state. 'wait' reads the same topic.brief.waitingOnYou the TopicBriefCard shows.
+  const auroraState = topic?.brief?.waitingOnYou ? 'wait' : chiefRunning ? 'run' : 'idle'
+
   return (
     <section className="ot-chat" data-testid="todos-chat">
+      <ChiefAurora state={auroraState} />
       <header className="ot-col-bar">
         <div className="ot-chat-head-left">
           {showSidebarTrigger && (
@@ -1719,6 +1736,27 @@ export function ChatPane({
               const heldBeforeIdx = (showHeld && heldReply?.text && anchorTs > 0)
                 ? timelineMessages.findIndex(m => m?.pending || (Number(m?.createdAt || 0) > anchorTs))
                 : -1
+              // Todo #220: the stream's rows in render order (held reply, time dividers, messages, live block,
+              // queued messages) so each Chief row knows whether it starts a run and shows the avatar.
+              const heldRole = heldReply?.text ? 'chief' : 'system'
+              const timeDividers = timelineMessages.map((msg, idx) => {
+                const prevMsg = idx > 0 ? timelineMessages[idx - 1] : null
+                const showTime = msg.kind !== 'system' && shouldShowTimeDivider(prevMsg?.createdAt, msg.createdAt)
+                return showTime ? formatMessageTimeDivider(msg.createdAt) : ''
+              })
+              const streamRoles = []
+              const msgPos = []
+              let heldPos = -1
+              timelineMessages.forEach((msg, idx) => {
+                if (showHeld && idx === heldBeforeIdx) { heldPos = streamRoles.length; streamRoles.push(heldRole) }
+                if (timeDividers[idx]) streamRoles.push('divider')
+                msgPos[idx] = streamRoles.length
+                streamRoles.push(chatRoleOfMessage(msg))
+              })
+              if (showHeld && heldBeforeIdx < 0) { heldPos = streamRoles.length; streamRoles.push(heldRole) }
+              const livePos = isStreaming ? streamRoles.length : -1
+              if (isStreaming) streamRoles.push('chief')
+              const avatarFlags = chiefAvatarFlags(streamRoles)
               const heldNode = showHeld ? (
                 <HeldReplyBlock
                   key="held-reply-block"
@@ -1728,6 +1766,7 @@ export function ChatPane({
                   onKeepLocal={onKeepHeldReply}
                   onRefresh={onRefreshHeldReply}
                   chiefAgent={chiefAgent}
+                  showAvatar={heldPos < 0 || avatarFlags[heldPos]}
                 />
               ) : null
               const renderHumanRow = (msg, timeDividerText, beforeHeld = null) => {
@@ -1789,9 +1828,7 @@ export function ChatPane({
               return (
                 <>
                   {timelineMessages.map((msg, idx) => {
-                    const prevMsg = idx > 0 ? timelineMessages[idx - 1] : null
-                    const showTime = msg.kind !== 'system' && shouldShowTimeDivider(prevMsg?.createdAt, msg.createdAt)
-                    const timeDividerText = showTime ? formatMessageTimeDivider(msg.createdAt) : ''
+                    const timeDividerText = timeDividers[idx]
                     const beforeHeld = idx === heldBeforeIdx ? heldNode : null
                     if (msg.kind === 'human') return renderHumanRow(msg, timeDividerText, beforeHeld)
                     return (
@@ -1810,13 +1847,14 @@ export function ChatPane({
                           onOpenTodo={onOpenTodo}
                           onAnswerQuestion={onAnswerQuestion}
                           busy={busy}
+                          showAvatar={avatarFlags[msgPos[idx]]}
                         />
                       </React.Fragment>
                     )
                   })}
                   {heldBeforeIdx < 0 && heldNode}
                   {isStreaming && (
-                    <LiveStreamBlock liveStream={liveStream} isRunning={chiefRunning} chiefAgent={chiefAgent} />
+                    <LiveStreamBlock liveStream={liveStream} isRunning={chiefRunning} chiefAgent={chiefAgent} showAvatar={livePos < 0 || avatarFlags[livePos]} />
                   )}
                   {queuedMessages.map(msg => renderHumanRow(msg, '', null))}
                 </>

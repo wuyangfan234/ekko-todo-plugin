@@ -173,8 +173,12 @@ test('#143 (2): settled, live stream, and held reply share identical row alignme
   // All three states sit inside .ot-msg-chief-row with .ot-msg-chief-avatar beside .ot-msg-chief
   const rowCount = (html.match(/class="ot-msg-chief-row"/g) || []).length
   const avatarCount = (html.match(/class="ot-msg-chief-avatar"/g) || []).length
+  const continuedCount = (html.match(/class="ot-msg-chief-avatar is-continued"/g) || []).length
   assert.equal(rowCount, 3, 'all three Chief states (settled / held / live) render inside .ot-msg-chief-row')
-  assert.equal(avatarCount, 3, 'all three Chief states render .ot-msg-chief-avatar so horizontal position never jumps')
+  // Todo 220: in one run of Chief rows only the first shows the avatar; the rest keep an avatar-wide placeholder,
+  // so every row still has an .ot-msg-chief-avatar column and the horizontal position never jumps.
+  assert.equal(avatarCount, 1, 'the first Chief row of the run shows the avatar')
+  assert.equal(continuedCount, 2, 'the held and live rows keep the avatar column as a placeholder')
 
   assert.match(html, /class="ot-msg-chief"[^>]*data-testid="msg-chief"|data-testid="msg-chief"[^>]*class="ot-msg-chief"/, 'settled state uses .ot-msg-chief')
   assert.match(html, /class="ot-msg-chief ot-live-block ot-held-reply"[^>]*data-testid="held-reply"/, 'held state uses .ot-msg-chief')

@@ -1,0 +1,191 @@
+/* 大总管区块视觉方案 · 仿真预览图层（Todo #216，设计稿，不进插件构建）
+   规则：只用 src/client/styles.css 已有 token；动画只动 transform / opacity；所有图层 pointer-events:none。 */
+
+/* ---------- 预览舞台（非方案内容） ---------- */
+html, body { height: 100%; }
+body { overflow: hidden; }
+.pv-stage { display: flex; flex-direction: column; width: var(--pv-w, 620px); height: var(--pv-h, 820px); background: var(--ot-canvas); }
+.pv-stage > .ot-chat { flex: 1; min-height: 0; }
+.pv-caption {
+  flex: none; height: 24px; line-height: 24px; display: block; padding: 0 12px;
+  font-size: var(--ot-fs-xs); color: var(--ot-muted); border-top: 1px solid var(--ot-line);
+  background: var(--ot-surface-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.pv-caption b { color: var(--ot-text-2); font-weight: 600; }
+.pv-brand { display: inline-flex; flex: none; }
+.pv-brand-bg { fill: var(--ek-brand-solid); }
+.pv-brand-ck { stroke: var(--ek-on-solid); }
+.pv-head-meta { font-size: var(--ot-fs-xs); color: var(--ot-muted); white-space: nowrap; }
+.pv-head-meta.is-run { color: var(--ot-dot-doing); }
+.pv-head-meta.is-wait { color: var(--ot-amber-fg); }
+.pv-tool { width: 26px; height: 26px; border-radius: 7px; background: var(--ot-subtle); display: inline-block; }
+.pv-send { width: 28px; height: 28px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; background: var(--ot-ink-primary); color: var(--ot-ink-on-primary); }
+.ot-composer textarea { border: 0 !important; background: transparent !important; }
+.pv-avatar { width: 26px; height: 26px; background-color: color-mix(in srgb, var(--ek-wisteria) 18%, var(--ot-canvas)); }
+.pv-chief-name { font-size: var(--ot-fs-xs); color: var(--ot-muted); }
+.pv-live-dot-run { background: var(--ot-dot-doing) !important; animation: otPulse 1.6s ease-in-out infinite; }
+.pv-live-dot-wait { background: var(--ot-dot-confirm) !important; }
+
+/* ---------- 公共图层骨架 ---------- */
+.ot-chat { position: relative; isolation: isolate; }
+.ot-chat > .ot-col-bar, .ot-chat > .ot-chat-stream, .ot-chat > .ot-composer-wrap { position: relative; z-index: 2; }
+.fx-layer, .fx-vignette { position: absolute; inset: 0; pointer-events: none; overflow: hidden; contain: strict; }
+.fx-layer { z-index: 0; }
+.fx-vignette { z-index: 1; display: none; }
+.fx-layer > * { position: absolute; pointer-events: none; }
+
+/* ---------- 头像策略 ---------- */
+/* ③ 仅连续段首条：后续条目保留 26px 占位，正文左缘不跳 */
+.pv-av-spacer { width: 26px; height: 26px; display: block; }
+.pv-thread { width: 26px; height: 26px; display: flex; justify-content: center; padding-top: 4px; }
+.pv-thread::before { content: ''; width: 1px; height: 18px; background: var(--ot-line-strong); border-radius: 1px; }
+/* 手机端头像被真实样式压到 22px，占位同步缩小，正文左缘不错位 */
+@media (max-width: 780px) { .pv-thread, .pv-av-spacer, .pv-mark-bars, .pv-mark-nodes, .pv-mark-nodes svg { width: 22px !important; } }
+/* ② 相位标记：3 根短竖线（B） */
+.pv-mark-bars { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; gap: 2px; }
+.pv-mark-bars i { width: 2px; border-radius: 1px; background: color-mix(in srgb, var(--ot-muted) 80%, transparent); transform-origin: 50% 50%; }
+.pv-mark-bars i:nth-child(1) { height: 6px; }
+.pv-mark-bars i:nth-child(2) { height: 12px; }
+.pv-mark-bars i:nth-child(3) { height: 8px; }
+.is-live .pv-mark-bars i { background: var(--ot-dot-doing); animation: fxBar 1.2s ease-in-out infinite; }
+.is-live .pv-mark-bars i:nth-child(2) { animation-delay: -0.4s; }
+.is-live .pv-mark-bars i:nth-child(3) { animation-delay: -0.8s; }
+.is-wait-msg .pv-mark-bars i { background: var(--ot-dot-confirm); }
+@keyframes fxBar { 0%, 100% { transform: scaleY(0.55); } 50% { transform: scaleY(1); } }
+/* ② 相位标记：三点星座（D） */
+.pv-mark-nodes { width: 26px; height: 26px; display: inline-flex; }
+.pv-mark-nodes svg { width: 26px; height: 26px; }
+.pv-mark-nodes line { stroke: var(--ot-line-strong); stroke-width: 1; }
+.pv-mark-nodes circle { fill: var(--ot-muted); }
+.is-live .pv-mark-nodes circle { fill: var(--ot-dot-doing); }
+.is-wait-msg .pv-mark-nodes circle { fill: var(--ot-dot-confirm); }
+
+/* =========================================================
+   A 呼吸点阵：两层 CSS 点阵（radial-gradient 背景 + 静态 mask），只做 opacity 动画
+   ========================================================= */
+.fx-A .a-dots, .fx-A .a-hi {
+  inset: -9px;
+  background-image: radial-gradient(circle at center, var(--fx-dot) 0 1.25px, transparent 1.8px);
+  background-size: 18px 18px;
+}
+.fx-A .a-dots {
+  --fx-dot: color-mix(in srgb, var(--ot-text) 24%, transparent);
+  -webkit-mask-image: radial-gradient(ellipse 62% 58% at 50% 46%, black 0%, rgba(0,0,0,.7) 60%, transparent 100%);
+          mask-image: radial-gradient(ellipse 62% 58% at 50% 46%, black 0%, rgba(0,0,0,.7) 60%, transparent 100%);
+}
+:root[data-scheme="dark"] .fx-A .a-dots { --fx-dot: color-mix(in srgb, var(--ot-text) 24%, transparent); }
+.fx-A .a-hi { opacity: 0; --fx-dot: color-mix(in srgb, var(--ot-dot-doing) 85%, transparent); }
+/* 内圈与外圈错相 0.5s，读起来是一次从中心向外的「心跳」 */
+.fx-A .a-hi.in  { -webkit-mask-image: radial-gradient(ellipse 34% 30% at 50% 62%, black 0%, transparent 100%); mask-image: radial-gradient(ellipse 34% 30% at 50% 62%, black 0%, transparent 100%); }
+.fx-A .a-hi.out { -webkit-mask-image: radial-gradient(ellipse 70% 62% at 50% 62%, transparent 38%, black 62%, transparent 100%); mask-image: radial-gradient(ellipse 70% 62% at 50% 62%, transparent 38%, black 62%, transparent 100%); }
+[data-state="run"].fx-A .a-hi { animation: fxHeart 3.2s cubic-bezier(.4,0,.2,1) infinite; }
+[data-state="run"].fx-A .a-hi.out { animation-delay: .5s; }
+[data-state="wait"].fx-A .a-hi { --fx-dot: color-mix(in srgb, var(--ot-dot-confirm) 85%, transparent); }
+[data-state="wait"].fx-A .a-hi.in { -webkit-mask-image: radial-gradient(ellipse 75% 32% at 50% 78%, black 0%, transparent 100%); mask-image: radial-gradient(ellipse 75% 32% at 50% 78%, black 0%, transparent 100%); animation: fxBreath 6s ease-in-out infinite; }
+[data-state="wait"].fx-A .a-hi.out { display: none; }
+@keyframes fxHeart { 0% { opacity: 0; } 14% { opacity: .9; } 28% { opacity: .25; } 42% { opacity: .7; } 70%, 100% { opacity: 0; } }
+@keyframes fxBreath { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+@container ot-chat (max-width: 420px) {
+  .fx-A .a-dots, .fx-A .a-hi { background-size: 22px 22px; }
+  .fx-A .a-hi.out { display: none; }
+}
+
+/* =========================================================
+   B 声波脊线：SVG 双波形，transform 平移 + scaleY 控幅度
+   ========================================================= */
+/* 脊线取代头部 1px 底边：图层抬到头部之上，以头部底边为中线、上下各 12px 的窄带；头部高度桌面 52px / 窄视口 48px，由 --fx-hdr 传入 */
+.fx-B > .fx-layer { z-index: 3; bottom: auto; height: calc(var(--fx-hdr, 52px) + 24px); }
+.fx-B > .ot-col-bar { border-bottom-color: transparent; }
+.fx-B .b-ridge { left: 0; right: 0; top: calc(var(--fx-hdr, 52px) - 12px); height: 24px; }
+/* 脊线下方 20px 由画布色淡到透明：滚上来的正文先淡出，再碰到波形 */
+.fx-B .b-fade { left: 0; right: 0; top: var(--fx-hdr, 52px); height: 20px; background: linear-gradient(to bottom, var(--ot-canvas) 50%, transparent); }
+.fx-B .b-flat { left: 0; right: 0; top: calc(var(--fx-hdr, 52px) - .5px); height: 1px; background: var(--b-flat, var(--ot-line)); transition: opacity 320ms var(--ek-ease); }
+.fx-B .b-amp { position: absolute; inset: 0; opacity: 0; transform-origin: 50% 50%; transform: scaleY(var(--b-amp, .14)); transition: transform 320ms var(--ek-ease), opacity 320ms var(--ek-ease); }
+.fx-B .b-track { position: absolute; top: 0; left: 0; width: 200%; height: 100%; will-change: transform; }
+.fx-B .b-track svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.fx-B .b-track path { fill: none; vector-effect: non-scaling-stroke; }
+.fx-B .b-w1 path { stroke: var(--b-c1); stroke-width: 1.25; }
+.fx-B .b-w2 path { stroke: var(--b-c2); stroke-width: 1; }
+.fx-B .b-glow { left: 0; right: 0; top: var(--fx-hdr, 52px); height: 22px; opacity: 0; transition: opacity 400ms var(--ek-ease);
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--b-c1) 10%, transparent), transparent); }
+.fx-B .b-bump { left: 0; right: 0; top: calc(var(--fx-hdr, 52px) - 8.5px); height: 16px; opacity: 0; }
+.fx-B .b-bump svg { width: 100%; height: 100%; display: block; }
+.fx-B .b-bump path { fill: none; stroke: var(--ot-dot-confirm); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.fx-B { --b-c1: var(--ot-line-strong); --b-c2: var(--ot-line); }
+[data-state="run"].fx-B { --b-amp: 1; --b-c1: color-mix(in srgb, var(--ot-dot-doing) 70%, transparent); --b-c2: color-mix(in srgb, var(--ek-wisteria) 45%, transparent); }
+[data-state="run"].fx-B .b-w1 { animation: fxSlide 2.4s linear infinite; }
+[data-state="run"].fx-B .b-w2 { animation: fxSlide 3.8s linear infinite reverse; }
+[data-state="run"].fx-B .b-glow { opacity: 1; }
+[data-state="run"].fx-B .b-amp { opacity: 1; }
+[data-state="run"].fx-B .b-flat { opacity: 0; }
+[data-state="wait"].fx-B { --b-flat: color-mix(in srgb, var(--ot-dot-confirm) 45%, transparent); }
+[data-state="wait"].fx-B .b-bump { animation: fxBreath 4s ease-in-out infinite; }
+@keyframes fxSlide { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+@container ot-chat (max-width: 420px) {
+  .fx-B .b-w2 { display: none; }
+  [data-state="run"].fx-B .b-w1 { animation-duration: 3.2s; }
+}
+
+/* =========================================================
+   C 极光流体：3 团 radial-gradient 光斑，translate3d 漂移，不用 filter
+   ========================================================= */
+.fx-C .c-blob { width: 115%; aspect-ratio: 1; border-radius: 50%; will-change: transform; transition: opacity 900ms var(--ek-ease);
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--c-col) var(--c-a, 18%), transparent), transparent); }
+:root[data-scheme="dark"] .fx-C .c-blob { --c-a: 30%; }
+.fx-C .c1 { --c-col: var(--ek-brand); left: -45%; top: -30%; animation: fxDrift1 56s ease-in-out infinite alternate; }
+.fx-C .c2 { --c-col: var(--ek-wisteria); right: -50%; top: 18%; animation: fxDrift2 64s ease-in-out infinite alternate; }
+.fx-C .c3 { --c-col: var(--ek-teal); left: -20%; bottom: -55%; animation: fxDrift3 72s ease-in-out infinite alternate; opacity: .75; }
+.fx-C .c-run { --c-col: var(--ot-dot-doing); left: 10%; top: 30%; width: 80%; opacity: 0; animation: fxDrift2 40s ease-in-out infinite alternate; }
+.fx-C .c-wait { --c-col: var(--ot-dot-confirm); left: 0; bottom: -38%; width: 100%; opacity: 0; }
+[data-state="idle"].fx-C .c-blob { animation-play-state: paused; }
+[data-state="run"].fx-C .c-run { opacity: 1; }
+[data-state="wait"].fx-C .c1, [data-state="wait"].fx-C .c2 { opacity: .55; }
+[data-state="wait"].fx-C .c-wait { opacity: 1; animation: fxBreath 5s ease-in-out infinite; }
+@keyframes fxDrift1 { from { transform: translate3d(0, 0, 0) scale(1); } to { transform: translate3d(18%, 12%, 0) scale(1.08); } }
+@keyframes fxDrift2 { from { transform: translate3d(0, 0, 0) scale(1.05); } to { transform: translate3d(-16%, 10%, 0) scale(.95); } }
+@keyframes fxDrift3 { from { transform: translate3d(0, 0, 0); } to { transform: translate3d(14%, -10%, 0); } }
+@container ot-chat (max-width: 420px) {
+  .fx-C .c3 { display: none; }
+  .fx-C .c-blob { width: 150%; }
+  .fx-C .c1, .fx-C .c2 { animation-duration: 90s; }
+}
+
+/* =========================================================
+   D 星轨连线：Canvas 2D（fx.js），空闲只画一帧
+   ========================================================= */
+.fx-D canvas { inset: 0; width: 100%; height: 100%;
+  -webkit-mask-image: radial-gradient(ellipse 70% 62% at 50% 50%, rgba(0,0,0,.45) 0%, black 100%);
+          mask-image: radial-gradient(ellipse 70% 62% at 50% 50%, rgba(0,0,0,.45) 0%, black 100%); }
+.fx-D .d-wait { left: 0; right: 0; bottom: 0; height: 40%; opacity: 0;
+  background: radial-gradient(ellipse 60% 70% at 50% 100%, color-mix(in srgb, var(--ot-dot-confirm) 16%, transparent), transparent); }
+[data-state="wait"].fx-D .d-wait { animation: fxBreath 5s ease-in-out infinite; }
+
+/* =========================================================
+   E 聚焦渐晕（可叠加基础层）：静态径向渐晕 + 总管正文 1px 抬升，无逐帧动画
+   ========================================================= */
+[data-e="1"] .fx-vignette { display: block; }
+.fx-vignette i { position: absolute; inset: 0; transition: opacity 600ms var(--ek-ease); }
+.fx-vignette .v-base { background: radial-gradient(ellipse 78% 72% at 50% 46%, transparent 45%, color-mix(in srgb, var(--ot-shadow-ink) 10%, transparent) 100%); }
+:root[data-scheme="dark"] .fx-vignette .v-base { background: radial-gradient(ellipse 78% 72% at 50% 46%, transparent 38%, color-mix(in srgb, var(--ot-shadow-ink) 90%, transparent) 100%); }
+.fx-vignette .v-run { opacity: 0; background: radial-gradient(ellipse 66% 64% at 50% 52%, transparent 50%, color-mix(in srgb, var(--ot-shadow-ink) 5%, transparent) 100%); }
+:root[data-scheme="dark"] .fx-vignette .v-run { background: radial-gradient(ellipse 66% 64% at 50% 52%, transparent 50%, color-mix(in srgb, var(--ot-shadow-ink) 30%, transparent) 100%); }
+.fx-vignette .v-wait { opacity: 0; background: linear-gradient(to top, color-mix(in srgb, var(--ot-dot-confirm) 9%, transparent), transparent 30%); }
+[data-state="run"][data-e="1"] .fx-vignette .v-run { opacity: 1; }
+[data-state="wait"][data-e="1"] .fx-vignette .v-wait { opacity: 1; }
+/* 中央内容抬升 1px：总管气泡与用户气泡挂静态阴影（不做动画） */
+[data-e="1"] .ot-msg-chief, [data-e="1"] .ot-msg-human { box-shadow: 0 1px 0 color-mix(in srgb, var(--ot-shadow-ink) 22%, transparent), var(--ot-elev-1); }
+@container ot-chat (max-width: 420px) {
+  .fx-vignette .v-base, .fx-vignette .v-run { transform: scale(1.15); }
+}
+
+/* ---------- 降级：减少动态效果 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .fx-layer *, .fx-vignette *, .pv-mark-bars i { animation: none !important; transition: none !important; }
+  [data-state="run"].fx-A .a-hi.in { opacity: .45; }
+  [data-state="run"].fx-A .a-hi.out { opacity: .2; }
+  [data-state="wait"].fx-A .a-hi.in { opacity: .6; }
+  [data-state="run"].fx-B { --b-amp: .6; }
+  [data-state="wait"].fx-B .b-bump { opacity: .8; }
+  [data-state="wait"].fx-C .c-wait { opacity: .8; }
+  [data-state="wait"].fx-D .d-wait { opacity: .7; }
+}

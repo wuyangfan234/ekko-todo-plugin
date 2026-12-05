@@ -43,6 +43,14 @@ export function boardWidthForOpenLanes(open, rails = 0) {
 }
 
 /**
+ * Hysteresis (px) for the automatic lane fold. Dragging the chat/board divider changes the pane width
+ * continuously; without a band the fold decision flips back and forth on the threshold and the board flickers
+ * (Todo 225). A lane folded because the board got too narrow reopens only once the board is this much wider
+ * than the fold threshold.
+ */
+export const LANE_HYSTERESIS = 24
+
+/**
  * Decide which lanes are open and which are folded into a rail.
  *
  * - Phone: every lane is open (one lane per screen, switched by the tab strip).
@@ -50,11 +58,13 @@ export function boardWidthForOpenLanes(open, rails = 0) {
  * - Otherwise lanes stay open unless the measured board is too narrow for all of them; then the empty ones fold,
  *   so lanes that hold cards are not pushed off screen. A lane with cards never folds on its own, and a board
  *   with no cards at all keeps its lanes.
+ * - `prevModes` (the previous result) adds hysteresis: when an empty lane was folded automatically last time,
+ *   it reopens only at `threshold + LANE_HYSTERESIS` px. Without `prevModes` the result is the plain threshold rule.
  *
- * @param {{ laneIds: string[], counts: Record<string, number>, userCollapsed?: Record<string, boolean>, boardWidth?: number, phone?: boolean }} input
+ * @param {{ laneIds: string[], counts: Record<string, number>, userCollapsed?: Record<string, boolean>, boardWidth?: number, phone?: boolean, prevModes?: Record<string, 'open' | 'rail'> | null }} input
  * @returns {Record<string, 'open' | 'rail'>}
  */
-export function resolveLaneModes({ laneIds, counts = {}, userCollapsed = {}, boardWidth = 0, phone = false }) {
+export function resolveLaneModes({ laneIds, counts = {}, userCollapsed = {}, boardWidth = 0, phone = false, prevModes = null }) {
   const modes = {}
   if (phone) {
     for (const id of laneIds) modes[id] = 'open'
@@ -67,11 +77,33 @@ export function resolveLaneModes({ laneIds, counts = {}, userCollapsed = {}, boa
   }
   const width = Number(boardWidth) || 0
   const hasCards = laneIds.some(id => Number(counts[id] || 0) > 0)
-  if (width <= 0 || !hasCards || boardWidthForOpenLanes(open, rails) <= width) return modes
+  const foldable = id => modes[id] === 'open' && userCollapsed[id] !== false && Number(counts[id] || 0) === 0
+  const wasAutoFolded = Boolean(prevModes) && laneIds.some(id => foldable(id) && prevModes[id] === 'rail')
+  const needed = boardWidthForOpenLanes(open, rails) + (wasAutoFolded ? LANE_HYSTERESIS : 0)
+  if (width <= 0 || !hasCards || needed <= width) return modes
   for (const id of laneIds) {
-    if (modes[id] === 'open' && userCollapsed[id] !== false && Number(counts[id] || 0) === 0) modes[id] = 'rail'
+    if (foldable(id)) modes[id] = 'rail'
   }
   return modes
+}
+
+/** Width (px) below which the board head swaps the AUTO attention pill for the amber 「待处理 N」 jump button. */
+export const HEAD_NARROW_WIDTH = 880
+/**
+ * Hysteresis (px) for that swap: once narrow, the head stays narrow until the board reaches
+ * HEAD_NARROW_WIDTH + HEAD_HYSTERESIS. Dragging the divider changes the width continuously; without a band the
+ * pills mount and unmount on every pixel around 880, the head height jumps and the board flickers (Todo 225).
+ */
+export const HEAD_HYSTERESIS = 24
+
+/**
+ * Whether the board head uses its narrow form. `prevNarrow` is the previous result (false on first render).
+ * A width of 0 means "not laid out yet" and is never narrow.
+ */
+export function boardHeadNarrow(prevNarrow, boardWidth) {
+  const width = Number(boardWidth) || 0
+  if (width <= 0) return false
+  return width < HEAD_NARROW_WIDTH + (prevNarrow ? HEAD_HYSTERESIS : 0)
 }
 
 const INITIAL_LANE_PRIORITY = ['confirm', 'doing', 'todo', 'done']

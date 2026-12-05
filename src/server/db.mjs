@@ -4,7 +4,7 @@ import { DEFAULT_AGENT_TURNS } from '../shared/turn-budget.mjs'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { normalizeModelConfigs } from './failover.mjs'
+import { normalizeCooldownMinutes, normalizeModelConfigs, normalizeQuotaCooldownMinutes } from './failover.mjs'
 import { createSearchEngine } from './search.mjs'
 import { coldPayloadText, countHumanChief, decodeColdRow, ensureRetentionSchema, isTopicAdoptKey, migrateTopicAdoptKeys, readLastRetentionRun, runRetention as runRetentionOnDb } from './retention.mjs'
 import { matchesQuery, normalizeSearchQuery } from '../shared/search-text.mjs'
@@ -64,6 +64,14 @@ const LEGACY_NAME_MIGRATIONS = {
 
 // Nonce made by the page for one send: printable ASCII without spaces, at most 64 characters, else ''.
 const MAX_SEND_ERROR_CHARS = 500
+// #215: library limits. One document keeps at most 200,000 characters of text (the rest is cut, truncated = 1);
+// a list page holds 50 rows by default, at most 200.
+export const DOCUMENT_MAX_CHARS = 200_000
+export const DOCUMENT_PAGE_DEFAULT = 50
+export const DOCUMENT_PAGE_MAX = 200
+// plan = planning round, deliverable = text deliverable, report = closing report of a code round, review = review
+// verdict + text, draft = text of a round that delivered nothing (shown as 未交付草稿).
+export const DOCUMENT_KINDS = ['plan', 'deliverable', 'report', 'review', 'draft']
 function cleanClientNonce(value) {
   const text = String(value || '')
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(text) ? text : ''
@@ -296,6 +304,8 @@ export function createDatabase(dataDir, options = {}) {
       sandbox_mode TEXT NOT NULL DEFAULT 'workspace-write',
       memory_enabled INTEGER NOT NULL DEFAULT 1,
       max_turns INTEGER NOT NULL DEFAULT 500,
+      model_cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+      quota_cooldown_minutes INTEGER NOT NULL DEFAULT 10080,
       system_prompt TEXT NOT NULL DEFAULT '',
       read_only INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
@@ -444,6 +454,29 @@ export function createDatabase(dataDir, options = {}) {
       resumed_at INTEGER NOT NULL DEFAULT 0
     );
 
+    -- #215: the library (档案). Plans and text deliverables of the agents, archived by time. One row per card and
+    -- kind (partial unique index below, cards only), updated in place; never part of the board snapshot and never
+    -- touched by retention. text is capped at DOCUMENT_MAX_CHARS (truncated = 1 when it was cut).
+    CREATE TABLE IF NOT EXISTS documents (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      profile TEXT NOT NULL,
+      project_id TEXT NOT NULL DEFAULT '',
+      todo_id TEXT NOT NULL DEFAULT '',
+      agent_id TEXT NOT NULL DEFAULT '',
+      agent_name TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      text TEXT NOT NULL DEFAULT '',
+      chars INTEGER NOT NULL DEFAULT 0,
+      truncated INTEGER NOT NULL DEFAULT 0,
+      base_dir TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_documents_scope ON documents(user_id, profile, updated_at DESC, id DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_todo_kind ON documents(todo_id, kind) WHERE todo_id <> '';
+
     CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_agents_scope ON agents(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(user_id, profile, pinned DESC, updated_at DESC);
@@ -454,6 +487,9 @@ export function createDatabase(dataDir, options = {}) {
 
   // Safe incremental column migrations (v0.1.0 / v0.2.0 -> v0.3.0)
   ensureColumn(db, 'settings', 'chief_authority_json', "TEXT NOT NULL DEFAULT '{}'")
+  // #215: directory relative image paths of a document are resolved against ('' = none). A table made by an
+  // earlier build of #215 gets the column with ''.
+  ensureColumn(db, 'documents', 'base_dir', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'settings', 'default_clone_root', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'settings', 'charter', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, 'projects', 'github_repo', "TEXT NOT NULL DEFAULT ''")
@@ -470,6 +506,11 @@ export function createDatabase(dataDir, options = {}) {
   ensureColumn(db, 'agents', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'workspace-write'")
   ensureColumn(db, 'agents', 'memory_enabled', 'INTEGER NOT NULL DEFAULT 1')
   ensureColumn(db, 'agents', 'max_turns', 'INTEGER NOT NULL DEFAULT 500')
+  // #212: minutes a failed model config is skipped (0..1440, 0 = no cooldown); existing rows get 60 (as before).
+  ensureColumn(db, 'agents', 'model_cooldown_minutes', 'INTEGER NOT NULL DEFAULT 60')
+  // #214: minutes a config is frozen after a quota_spent failure (0..43200, 0 = the normal window); existing rows
+  // get 10080 (7 days).
+  ensureColumn(db, 'agents', 'quota_cooldown_minutes', 'INTEGER NOT NULL DEFAULT 10080')
   ensureColumn(db, 'topics', 'is_user_named', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(db, 'topics', 'pinned', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(db, 'topics', 'archived', 'INTEGER NOT NULL DEFAULT 0')
@@ -941,6 +982,8 @@ export function createDatabase(dataDir, options = {}) {
       sandboxMode: row.sandbox_mode || (row.read_only ? 'read-only' : 'workspace-write'),
       memoryEnabled: row.memory_enabled !== 0,
       maxTurns: row.max_turns === 0 ? 0 : (Number(row.max_turns) || 0),
+      modelCooldownMinutes: normalizeCooldownMinutes(row.model_cooldown_minutes),
+      quotaCooldownMinutes: normalizeQuotaCooldownMinutes(row.quota_cooldown_minutes),
       systemPrompt: row.system_prompt,
       readOnly: Boolean(row.read_only),
       createdAt: row.created_at,
@@ -1481,6 +1524,8 @@ export function createDatabase(dataDir, options = {}) {
     const maxTurns = Number.isFinite(rawMaxTurns) ? Math.max(0, Math.min(2000, Math.round(rawMaxTurns))) : 0
     const memoryEnabled = input.memoryEnabled !== undefined ? Boolean(input.memoryEnabled) : (existing ? existing.memoryEnabled : true)
     const autoFallback = input.autoFallback !== undefined ? Boolean(input.autoFallback) : (existing ? existing.autoFallback : true)
+    const modelCooldownMinutes = normalizeCooldownMinutes(input.modelCooldownMinutes, existing ? existing.modelCooldownMinutes : undefined)
+    const quotaCooldownMinutes = normalizeQuotaCooldownMinutes(input.quotaCooldownMinutes, existing ? existing.quotaCooldownMinutes : undefined)
 
     let nextConfigs
     if (Array.isArray(input.modelConfigs) && input.modelConfigs.length > 0) {
@@ -1552,6 +1597,8 @@ export function createDatabase(dataDir, options = {}) {
       sandboxMode,
       memoryEnabled,
       maxTurns,
+      modelCooldownMinutes,
+      quotaCooldownMinutes,
       systemPrompt,
       readOnly,
     }
@@ -1563,13 +1610,13 @@ export function createDatabase(dataDir, options = {}) {
         UPDATE agents SET
           name=?, role=?, role_label=?, avatar=?, description=?, engine=?, mode=?, provider=?, model=?, api_mode=?, base_url=?,
           custom_model=?, reasoning_effort=?, model_configs_json=?, auto_fallback=?, approval_policy=?,
-          sandbox_mode=?, memory_enabled=?, max_turns=?, system_prompt=?, read_only=?, updated_at=?
+          sandbox_mode=?, memory_enabled=?, max_turns=?, model_cooldown_minutes=?, quota_cooldown_minutes=?, system_prompt=?, read_only=?, updated_at=?
         WHERE id=? AND user_id=? AND profile=?
       `).run(
         values.name, values.role, values.roleLabel, values.avatar, values.description, values.engine, values.mode, values.provider, values.model,
         values.apiMode, values.baseUrl, values.customModel ? 1 : 0, values.reasoningEffort,
         JSON.stringify(values.modelConfigs), values.autoFallback ? 1 : 0, values.approvalPolicy,
-        values.sandboxMode, values.memoryEnabled ? 1 : 0, values.maxTurns, values.systemPrompt,
+        values.sandboxMode, values.memoryEnabled ? 1 : 0, values.maxTurns, values.modelCooldownMinutes, values.quotaCooldownMinutes, values.systemPrompt,
         values.readOnly ? 1 : 0, ts, id, userId, profile,
       )
     } else {
@@ -1577,13 +1624,13 @@ export function createDatabase(dataDir, options = {}) {
         INSERT INTO agents (
           id, user_id, profile, name, role, role_label, avatar, description, engine, mode, provider, model, api_mode, base_url,
           custom_model, reasoning_effort, model_configs_json, auto_fallback, approval_policy, sandbox_mode,
-          memory_enabled, max_turns, system_prompt, read_only, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          memory_enabled, max_turns, model_cooldown_minutes, quota_cooldown_minutes, system_prompt, read_only, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id, userId, profile, values.name, values.role, values.roleLabel, values.avatar, values.description, values.engine, values.mode,
         values.provider, values.model, values.apiMode, values.baseUrl, values.customModel ? 1 : 0,
         values.reasoningEffort, JSON.stringify(values.modelConfigs), values.autoFallback ? 1 : 0,
-        values.approvalPolicy, values.sandboxMode, values.memoryEnabled ? 1 : 0, values.maxTurns,
+        values.approvalPolicy, values.sandboxMode, values.memoryEnabled ? 1 : 0, values.maxTurns, values.modelCooldownMinutes, values.quotaCooldownMinutes,
         values.systemPrompt, values.readOnly ? 1 : 0, ts, ts,
       )
     }
@@ -1650,6 +1697,16 @@ export function createDatabase(dataDir, options = {}) {
   function clearAgentCooldowns(agentId, userId, profile) {
     const id = userId !== undefined ? resolveAgentId(userId, profile, agentId) : agentId
     db.prepare('DELETE FROM config_cooldowns WHERE agent_id = ?').run(id)
+  }
+
+  /**
+   * #214: removes the cooldown record of one config of an agent (the others stay). Returns how many rows went
+   * (0 or 1). Same id resolution as clearAgentCooldowns.
+   */
+  function clearConfigCooldown(agentId, configId, userId, profile) {
+    const id = userId !== undefined ? resolveAgentId(userId, profile, agentId) : agentId
+    if (!id || !configId) return 0
+    return Number(db.prepare('DELETE FROM config_cooldowns WHERE agent_id = ? AND config_id = ?').run(id, String(configId)).changes || 0)
   }
 
   function listMemories(userId, profile, filter = {}) {
@@ -1734,6 +1791,106 @@ export function createDatabase(dataDir, options = {}) {
 
   function deleteMemory(userId, profile, id) {
     db.prepare('DELETE FROM memories WHERE id = ? AND user_id = ? AND profile = ?').run(resolveMemoryId(userId, profile, id), userId, profile)
+  }
+
+  // #215: library (documents table). Rows are the metadata view below; text only through getDocument.
+  function mapDocumentSummary(row) {
+    if (!row) return null
+    return {
+      id: row.id,
+      todoId: row.todo_id || '',
+      projectId: row.project_id || '',
+      agentId: row.agent_id || '',
+      agentName: row.agent_name || '',
+      kind: row.kind,
+      status: row.kind === 'draft' ? 'draft' : 'final',
+      title: row.title,
+      chars: Number(row.chars) || 0,
+      truncated: Number(row.truncated) === 1,
+      createdAt: Number(row.created_at) || 0,
+      updatedAt: Number(row.updated_at) || 0,
+    }
+  }
+  const DOCUMENT_SUMMARY_COLUMNS = 'id, todo_id, project_id, agent_id, agent_name, kind, title, chars, truncated, created_at, updated_at'
+
+  /**
+   * #215: archive one plan / deliverable. A card's document of the same kind is updated in place (created_at kept,
+   * updated_at refreshed); a document without a card always gets a new row. text longer than DOCUMENT_MAX_CHARS is
+   * cut (truncated = 1); chars is the full length.
+   */
+  function upsertDocument(userId, profile, input = {}) {
+    const kind = String(input.kind || '')
+    if (!DOCUMENT_KINDS.includes(kind)) throw new Error(`Unknown document kind: ${kind}`)
+    const full = String(input.text ?? '')
+    let text = full.length > DOCUMENT_MAX_CHARS ? full.slice(0, DOCUMENT_MAX_CHARS) : full
+    // Never end on half a surrogate pair.
+    if (text.length < full.length && /[\ud800-\udbff]$/.test(text)) text = text.slice(0, -1)
+    const truncated = full.length > DOCUMENT_MAX_CHARS ? 1 : 0
+    const title = clampText(String(input.title || '').trim() || '未命名文档', 300)
+    const todoId = String(input.todoId || '')
+    const ts = Number.isFinite(input.now) ? input.now : nowMs()
+    const id = `doc-${randomUUID().slice(0, 12)}`
+    db.prepare(`
+      INSERT INTO documents (id, user_id, profile, project_id, todo_id, agent_id, agent_name, kind, title, text, chars, truncated, base_dir, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(todo_id, kind) WHERE todo_id <> '' DO UPDATE SET
+        project_id = excluded.project_id, agent_id = excluded.agent_id, agent_name = excluded.agent_name,
+        title = excluded.title, text = excluded.text, chars = excluded.chars, truncated = excluded.truncated,
+        base_dir = excluded.base_dir, updated_at = excluded.updated_at
+      WHERE documents.user_id = excluded.user_id AND documents.profile = excluded.profile
+    `).run(id, userId, profile, String(input.projectId || ''), todoId, String(input.agentId || ''), clampText(String(input.agentName || ''), 120),
+      kind, title, text, full.length, truncated, String(input.baseDir || '').slice(0, 1000), ts, ts)
+    const row = todoId
+      ? db.prepare(`SELECT ${DOCUMENT_SUMMARY_COLUMNS} FROM documents WHERE todo_id = ? AND kind = ? AND user_id = ? AND profile = ?`).get(todoId, kind, userId, profile)
+      : db.prepare(`SELECT ${DOCUMENT_SUMMARY_COLUMNS} FROM documents WHERE id = ?`).get(id)
+    return mapDocumentSummary(row)
+  }
+
+  /**
+   * #215: one keyset page of the library, newest first (updated_at DESC, id DESC), no OFFSET, never the text.
+   * filter: { query, kind, projectId, before, beforeId, limit }. query matches title or text (LIKE, parameterized,
+   * % _ \ escaped). total counts every row of the same filter (without the page position).
+   */
+  function listDocumentsPage(userId, profile, filter = {}) {
+    const limit = Math.min(DOCUMENT_PAGE_MAX, Math.max(1, Number.isInteger(filter.limit) ? filter.limit : DOCUMENT_PAGE_DEFAULT))
+    const where = ['user_id = ?', 'profile = ?']
+    const params = [userId, profile]
+    if (DOCUMENT_KINDS.includes(filter.kind)) { where.push('kind = ?'); params.push(filter.kind) }
+    if (filter.projectId) { where.push('project_id = ?'); params.push(String(filter.projectId)) }
+    const q = String(filter.query || '').trim()
+    if (q) {
+      const like = `%${q.replace(/[\\%_]/g, ch => `\\${ch}`)}%`
+      where.push("(title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\')")
+      params.push(like, like)
+    }
+    const total = Number(db.prepare(`SELECT COUNT(*) AS n FROM documents WHERE ${where.join(' AND ')}`).get(...params)?.n || 0)
+    const pageWhere = [...where]
+    const pageParams = [...params]
+    if (Number.isFinite(filter.before) && filter.before > 0) {
+      if (filter.beforeId) {
+        pageWhere.push('(updated_at < ? OR (updated_at = ? AND id < ?))')
+        pageParams.push(filter.before, filter.before, String(filter.beforeId))
+      } else {
+        pageWhere.push('updated_at < ?')
+        pageParams.push(filter.before)
+      }
+    }
+    const rows = db.prepare(`SELECT ${DOCUMENT_SUMMARY_COLUMNS} FROM documents WHERE ${pageWhere.join(' AND ')} ORDER BY updated_at DESC, id DESC LIMIT ?`)
+      .all(...pageParams, limit + 1)
+    const hasMore = rows.length > limit
+    const items = rows.slice(0, limit).map(mapDocumentSummary)
+    const last = items[items.length - 1]
+    return { items, total, ...(hasMore && last ? { nextBefore: last.updatedAt, nextBeforeId: last.id } : {}) }
+  }
+
+  function getDocument(userId, profile, id) {
+    const row = db.prepare(`SELECT ${DOCUMENT_SUMMARY_COLUMNS}, text, base_dir FROM documents WHERE id = ? AND user_id = ? AND profile = ?`).get(String(id || ''), userId, profile)
+    if (!row) return null
+    return { ...mapDocumentSummary(row), text: row.text || '', baseDir: row.base_dir || '' }
+  }
+
+  function deleteDocument(userId, profile, id) {
+    return Number(db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ? AND profile = ?').run(String(id || ''), userId, profile).changes || 0) > 0
   }
 
   function listProjects(userId, profile) {
@@ -3716,7 +3873,7 @@ export function createDatabase(dataDir, options = {}) {
          id || '|' || name || '|' || role || '|' || role_label || '|' || engine || '|' || mode || '|' ||
          provider || '|' || model || '|' || api_mode || '|' || base_url || '|' || custom_model || '|' ||
          reasoning_effort || '|' || model_configs_json || '|' || auto_fallback || '|' || approval_policy || '|' ||
-         sandbox_mode || '|' || memory_enabled || '|' || max_turns || '|' || read_only || '|' ||
+         sandbox_mode || '|' || memory_enabled || '|' || max_turns || '|' || model_cooldown_minutes || '|' || quota_cooldown_minutes || '|' || read_only || '|' ||
          OCTET_LENGTH(description) || '|' || substr(description, 1, 64) || '|' ||
          OCTET_LENGTH(system_prompt) || '|' || substr(system_prompt, 1, 64) || '|' ||
          OCTET_LENGTH(avatar) || '|' || substr(avatar, 1, 64) || '|' || updated_at, ';'
@@ -3819,10 +3976,15 @@ export function createDatabase(dataDir, options = {}) {
     recordConfigFailure,
     listAgentCooldowns,
     clearAgentCooldowns,
+    clearConfigCooldown,
     listMemories,
     getMemory,
     upsertMemory,
     deleteMemory,
+    upsertDocument,
+    listDocumentsPage,
+    getDocument,
+    deleteDocument,
     listProjects,
     getProject,
     createProject,

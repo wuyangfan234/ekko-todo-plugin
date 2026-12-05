@@ -77,11 +77,31 @@ const SOURCE_TEXT = {
   'bridge-default': 'config.yaml 未设正整数 agent.max_turns，宿主按默认 90',
 }
 
-/** One-line truth about the effective cap plus how to change it. */
+/** Todo 217: the one resident line under the turn presets (the rest lives in the ⓘ, see turnBudgetDetails). */
+export function turnBudgetHint(budget) {
+  return budget?.effective ? `宿主上限 ${budget.effective} 轮` : ''
+}
+
+/**
+ * Todo 217: every fact about the turn cap, one entry per line of the ⓘ tooltip (stable ids, in display order).
+ * Without a known host value only the stored range is returned.
+ * @returns {{ id: 'effective'|'order'|'agent-value'|'raise'|'zero'|'range', text: string }[]}
+ */
+export function turnBudgetDetails(budget) {
+  const range = { id: 'range', text: `Agent 轮次范围 0–${MAX_AGENT_TURNS}，0 = 不限。` }
+  if (!budget?.effective) return [range]
+  return [
+    { id: 'effective', text: `宿主实际生效上限：${budget.effective} 轮（${SOURCE_TEXT[budget.source] || '宿主设置'}）。` },
+    { id: 'order', text: `取值顺序：环境变量 HERMES_BRIDGE_MAX_TURNS（正整数）优先，其次 ~/.hermes/config.yaml 的 agent.max_turns，都未设时按 ${HOST_BRIDGE_DEFAULT_TURNS}。` },
+    { id: 'agent-value', text: '当前宿主不接受单个 Agent 的轮次设置：该值随请求发送，实际以宿主上限为准。' },
+    { id: 'raise', text: '放宽方法：~/.hermes/config.yaml 的 agent.max_turns 改为更大的正整数（如 100000），对新建的会话生效。' },
+    { id: 'zero', text: `经 Web UI 运行的会话里写 0 会被当成 ${HOST_BRIDGE_DEFAULT_TURNS}，不等于不限。` },
+    range,
+  ]
+}
+
+/** All host-cap facts as one string (kept for callers that need plain text; the editor renders the list). */
 export function turnBudgetNote(budget) {
   if (!budget?.effective) return ''
-  return `宿主实际生效上限：${budget.effective} 轮（${SOURCE_TEXT[budget.source] || '宿主设置'}）。`
-    + '当前宿主不接受单个 Agent 的轮次设置：这里的值会随请求发送，但实际以宿主上限为准。'
-    + '要放宽，把 ~/.hermes/config.yaml 的 agent.max_turns 改成更大的正整数（如 100000），新建的会话生效；'
-    + '注意经 Web UI 运行的会话里写 0 会被当成 90，不是不限。'
+  return turnBudgetDetails(budget).filter(d => d.id !== 'range').map(d => d.text).join('')
 }

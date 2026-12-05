@@ -1,6 +1,7 @@
 import { formatScheduleRuleLabel } from './schedule-engine.mjs'
 import { normalizeAcceptance } from './acceptance.mjs'
 import { formatPolicyRefusal, isPolicyRefusalCode } from '../shared/loop-guard.mjs'
+import { formatShanghaiTime } from '../shared/shanghai-time.mjs'
 
 /**
  * #201: the answer of an identity / scope refusal (POLICY_REFUSAL_CODES in loop-guard.mjs). ok: true, because the
@@ -20,7 +21,7 @@ export function codedToolResult(code, text, extra = {}) {
 }
 
 /**
- * Registers 34 MCP tools on the dedicated `ekko-todo` MCP server:
+ * Registers 35 MCP tools on the dedicated `ekko-todo` MCP server:
  * - 19 core Todos-grade task orchestration + read-only repo inspection tools (#125: `get_todo_detail`)
  * - 3 topic governance tools (`rename_topic`, `update_topic_brief`, `set_topic_project`)
  * - 8 Chief Super-Admin tools for full Agent (with primary/fallback chains), Charter, GitHub Project, and Memory governance
@@ -294,9 +295,18 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
       const { agents, liveEngines } = orchestrator.listAgentsView(run)
-      const lines = agents.map(a => {
+      const now = Date.now()
+      const lines = agents.flatMap(a => {
         const fbCount = Math.max(0, (a.modelConfigs?.length || 1) - 1)
-        return `${a.id} | ${a.name} | 职责=${a.roleLabel || a.role}(${a.role}) | engine=${a.engine}/${a.mode} | model=${a.provider ? `${a.provider}/` : ''}${a.model || 'default'} | effort=${a.reasoningEffort || 'default'} | fallbacks=${fbCount}(auto=${a.autoFallback}) | sandbox=${a.sandboxMode}`
+        const head = `${a.id} | ${a.name} | 职责=${a.roleLabel || a.role}(${a.role}) | engine=${a.engine}/${a.mode} | model=${a.provider ? `${a.provider}/` : ''}${a.model || 'default'} | effort=${a.reasoningEffort || 'default'} | fallbacks=${fbCount}(auto=${a.autoFallback}) | sandbox=${a.sandboxMode} | 冷却=${a.modelCooldownMinutes ?? 60}分钟/额度${a.quotaCooldownMinutes ?? 10080}分钟`
+        // #214: one line per config with its id (for release_agent_cooldown) and, while cooling, the end time.
+        const cooling = new Map((a.cooldowns || []).filter(cd => Number(cd.untilMs) > now).map(cd => [cd.configId, cd]))
+        const cfgLines = (Array.isArray(a.modelConfigs) ? a.modelConfigs : []).map((c, i) => {
+          const cd = cooling.get(c.id)
+          const kind = cd ? (cd.category === 'quota_spent' ? '额度耗尽' : '失败') : ''
+          return `  - config_id=${c.id} | ${i === 0 ? '首选' : `备选#${i}`} | model=${c.provider ? `${c.provider}/` : ''}${c.model || 'default'}${cd ? ` | ${kind}冷却至 ${formatShanghaiTime(cd.untilMs)}` : ''}`
+        })
+        return [head, ...cfgLines]
       })
       return { ok: true, content: lines.join('\n'), data: { agents, liveEngines } }
     },
@@ -485,6 +495,8 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         todoId: input.todo_id,
         agentId: input.agent_id,
         configId: input.config_id,
+        // #213: a config_id named in this call is the user's choice (kept even while cooling).
+        explicitConfig: Boolean(input.config_id),
         withPlan: input.with_plan,
         fresh: Boolean(input.fresh),
       })
@@ -1026,6 +1038,8 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         reasoning_effort: { type: 'string', maxLength: 40, description: 'Reasoning effort level.' },
         model_configs: { type: 'array', description: 'Ordered primary + fallback run configurations (max 8).', items: { type: 'object', properties: {}, required: [], additionalProperties: true } },
         auto_fallback: { type: 'boolean', description: 'Enable automatic failover to next model config on provider fault.' },
+        model_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes a failed Chief model config is skipped at the next turns and in failover (0-43200, 0 = no cooldown, default 60).' },
+        quota_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes a Chief model config is frozen after a quota / usage-limit failure (0-43200, 0 = use model_cooldown_minutes, default 10080 = 7 days).' },
         memory_enabled: { type: 'boolean', description: 'Enable/disable persistent memory injection for Chief.' },
         charter: { type: 'string', maxLength: 20000, description: 'Standing team Charter instructions injected into Chief every turn (at most 20,000 characters).' },
         system_prompt: { type: 'string', description: 'Updated Chief system prompt.' },
@@ -1054,6 +1068,8 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         reasoningEffort: input.reasoning_effort,
         modelConfigs: input.model_configs,
         autoFallback: input.auto_fallback,
+        modelCooldownMinutes: input.model_cooldown_minutes,
+        quotaCooldownMinutes: input.quota_cooldown_minutes,
         memoryEnabled: input.memory_enabled,
         charter: input.charter,
         systemPrompt: input.system_prompt,
@@ -1063,7 +1079,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       const chief = next.agents.find(a => a.id === next.settings.chiefAgentId) || next.agents[0]
       return {
         ok: true,
-        content: `已更新总管配置：${chief.name} (${chief.engine}/${chief.model || 'default'} · effort=${chief.reasoningEffort || 'default'} · 备选=${Math.max(0, (chief.modelConfigs?.length || 1) - 1)} · 并发=${next.settings.maxConcurrentBuilds})`,
+        content: `已更新总管配置：${chief.name} (${chief.engine}/${chief.model || 'default'} · effort=${chief.reasoningEffort || 'default'} · 备选=${Math.max(0, (chief.modelConfigs?.length || 1) - 1)} · 失败冷却=${chief.modelCooldownMinutes ?? 60}分钟 · 额度冷却=${chief.quotaCooldownMinutes ?? 10080}分钟 · 并发=${next.settings.maxConcurrentBuilds})`,
         data: { chief, settings: next.settings },
       }
     },
@@ -1071,7 +1087,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'configure_agent',
-    description: 'Chief super-admin: create or update any agent\'s custom role label (`role_label`), avatar preset (`avatar`), primary & fallback model chain (`model_configs`), automatic failover (`auto_fallback`), reasoning effort, approval policy, sandbox, memory flag, and system prompt.',
+    description: 'Chief super-admin: create or update any agent\'s custom role label (`role_label`), avatar preset (`avatar`), primary & fallback model chain (`model_configs`), automatic failover (`auto_fallback`), reasoning effort, approval policy, sandbox, memory flag, failure cooldown minutes (`model_cooldown_minutes`), quota cooldown minutes (`quota_cooldown_minutes`), and system prompt.',
     readOnly: false,
     inputSchema: {
       type: 'object',
@@ -1092,6 +1108,8 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         reasoning_effort: { type: 'string', maxLength: 40, description: 'Reasoning effort level.' },
         model_configs: { type: 'array', description: 'Ordered array of primary (index 0) and fallback (index 1..7) model configs.', items: { type: 'object', properties: {}, required: [], additionalProperties: true } },
         auto_fallback: { type: 'boolean', description: 'Auto-switch to next fallback config when model/provider fails.' },
+        model_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes a model config is skipped after it failed: new builds / reviews / Chief turns start on the first config not cooling, failover skips it (0-43200, 0 = no cooldown, default 60).' },
+        quota_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes a model config is frozen after a quota / usage-limit failure (e.g. a weekly limit): same skip as model_cooldown_minutes, for quota_spent failures only (0-43200, 0 = use model_cooldown_minutes, default 10080 = 7 days).' },
         approval_policy: { type: 'string', enum: ['never', 'on-failure', 'on-request', 'untrusted'], description: 'Approval policy.' },
         sandbox_mode: { type: 'string', enum: ['read-only', 'workspace-write', 'full-access'], description: 'Filesystem sandbox mode.' },
         memory_enabled: { type: 'boolean', description: 'Inject Ekko ToDo memories into this agent.' },
@@ -1124,6 +1142,8 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         reasoningEffort: input.reasoning_effort,
         modelConfigs: input.model_configs,
         autoFallback: input.auto_fallback,
+        modelCooldownMinutes: input.model_cooldown_minutes,
+        quotaCooldownMinutes: input.quota_cooldown_minutes,
         approvalPolicy: input.approval_policy,
         sandboxMode: input.sandbox_mode,
         memoryEnabled: input.memory_enabled,
@@ -1133,7 +1153,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       })
       return {
         ok: true,
-        content: `已保存 Agent「${agent.name}」(${agent.id}, 职责=${agent.roleLabel}): ${agent.engine}/${agent.model || 'default'} · effort=${agent.reasoningEffort || 'default'} · 备选=${Math.max(0, agent.modelConfigs.length - 1)} · autoFallback=${agent.autoFallback}`,
+        content: `已保存 Agent「${agent.name}」(${agent.id}, 职责=${agent.roleLabel}): ${agent.engine}/${agent.model || 'default'} · effort=${agent.reasoningEffort || 'default'} · 备选=${Math.max(0, agent.modelConfigs.length - 1)} · autoFallback=${agent.autoFallback} · 失败冷却=${agent.modelCooldownMinutes ?? 60}分钟 · 额度冷却=${agent.quotaCooldownMinutes ?? 10080}分钟`,
         data: { agent },
       }
     },
@@ -1153,6 +1173,41 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
       assertAuthority(run, 'canConfigureAgents', '配置 Agent')
       await orchestrator.removeAgent(run, input.agent_id)
       return { ok: true, content: `已删除 Agent ${input.agent_id}` }
+    },
+  })
+
+  reg({
+    name: 'release_agent_cooldown',
+    description: 'Chief super-admin: release the failure / quota cooldown of an agent\'s model configs, e.g. after the user reset a quota. Without `config_id` every config of the agent is released. Config ids and cooling end times are listed by list_agents.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', minLength: 1, maxLength: 120, description: 'Agent ID or exact agent name.' },
+        config_id: { type: 'string', minLength: 1, maxLength: 120, description: 'Optional model config id (from list_agents `config_id=`); omit to release every config of the agent.' },
+      },
+      required: ['agent'],
+      additionalProperties: false,
+    },
+    async execute(input, run) {
+      assertAuthority(run, 'canConfigureAgents', '配置 Agent')
+      const wanted = String(input.agent || '').trim()
+      const { agents } = orchestrator.listAgentsView(run)
+      const hit = agents.find(a => a.id === wanted) || agents.find(a => a.name === wanted)
+      if (!hit) return { ok: false, content: `没有找到 Agent「${wanted}」：请用 list_agents 里的 id 或准确名称`, data: { code: 'NOT_FOUND' } }
+      const configId = String(input.config_id || '').trim()
+      if (configId && !(hit.modelConfigs || []).some(c => c.id === configId)) {
+        return { ok: false, content: `Agent「${hit.name}」没有配置 ${configId}：可用的 config_id 见 list_agents`, data: { code: 'NOT_FOUND' } }
+      }
+      const { agent, released } = orchestrator.releaseAgentCooldowns(run, hit.id, configId)
+      const content = released.length
+        ? `已解除 Agent「${agent.name}」${released.length} 套配置的冷却：${released.map(r => `${r.label}（config_id=${r.configId}，${r.wasCooling ? `原冷却至 ${formatShanghaiTime(r.untilMs)}` : '已过期的记录'}）`).join('；')}`
+        : `Agent「${agent.name}」${configId ? `的配置 ${configId} ` : ''}没有冷却记录，无需解除`
+      return {
+        ok: true,
+        content,
+        data: { agentId: agent.id, released: released.map(r => ({ configId: r.configId, label: r.label, category: r.category, untilMs: r.untilMs, wasCooling: r.wasCooling })) },
+      }
     },
   })
 
@@ -1317,7 +1372,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     },
   })
 
-  /* ---------- v0.8.0: Schedules Management Tools (4 tools; 34 MCP tools in all since #125) ---------- */
+  /* ---------- v0.8.0: Schedules Management Tools (4 tools; 35 MCP tools in all since #214) ---------- */
 
   reg({
     name: 'list_schedules',

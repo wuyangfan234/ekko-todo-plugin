@@ -9,6 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { readBundleText } from './helpers/dist-text.mjs'
 import { createDatabase } from '../src/server/db.mjs'
 import { createOrchestrator } from '../src/server/orchestrator.mjs'
 import { registerMcpTools } from '../src/server/mcp-tools.mjs'
@@ -244,10 +245,9 @@ test('#124: the contract, the documents, the server bundle and the version carry
   assert.ok(docs.includes('#124, since 0.9.80'))
   assert.equal(docs.includes('#124, since 0.9.79'), false)
   assert.equal(count(docs, '请先改挂项目（话题菜单「改挂项目」）'), 1, 'the old opening is quoted once, as what it was before #124')
-  const bundle = read('dist/server.mjs')
-  // Chinese literals may be written as \uXXXX in the bundle: count both forms.
-  const esc = text => [...text].map(c => (c.charCodeAt(0) > 127 ? `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}` : c)).join('')
-  const has = text => bundle.includes(text) || bundle.toLowerCase().includes(esc(text).toLowerCase())
+  // Chinese literals are written as \uXXXX in the bundle: compare the decoded text (tests/helpers/dist-text.mjs, #218).
+  const bundleText = readBundleText('dist/server.mjs')
+  const has = text => bundleText.includes(text)
   assert.ok(has('看板') || has('话题'), 'control: the way of counting finds a text that is surely there')
   for (const literal of [HINT, '总管会根据你说的事判断项目并自动绑定', '由你调用 set_topic_project 绑定到卡片所在的项目', '或项目清单），不必让用户去操作']) assert.ok(has(literal), `server bundle has ${literal}`)
   assert.equal(has('请先改挂项目'), false, 'the server bundle no longer has the old opening')

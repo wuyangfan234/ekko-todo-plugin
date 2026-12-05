@@ -19,12 +19,14 @@ import {
   Clock,
   Keyboard,
   ListMagnifyingGlass,
+  Books,
   GearSix,
   Folders,
   ChatsCircle,
 } from '@phosphor-icons/react'
 import { formatSidebarAge, getProjectLabel, isImeComposingEvent, isUnattendedTopic } from '../utils.js'
 import { ProjectAvatar } from './AvatarKit.jsx'
+import { MobileTabBar } from './MobileMoreNav.jsx'
 
 /**
  * Tooltip for an entry on the folded icon rail: to the right, 8px away, after 200ms. It only opens while the
@@ -66,6 +68,7 @@ export const Sidebar = memo(function Sidebar({
   onOpenQuotaHub,
   onOpenSchedules,
   onOpenTrace,
+  onOpenLibrary,
   onOpenAgents,
   onOpenShortcuts,
   onOpenSettings,
@@ -555,6 +558,22 @@ export const Sidebar = memo(function Sidebar({
         </div>
       )}
 
+      {/* #221: in the drawer the foot is a five-cell tab bar (four destinations + 「更多」, see mobile-nav.mjs);
+          the desktop foot below is unchanged. */}
+      {inDrawer ? (
+        <MobileTabBar
+          activeView={activeView}
+          onOpen={{
+            hub: () => onOpenQuotaHub?.(),
+            schedules: () => onOpenSchedules?.(),
+            trace: () => onOpenTrace?.(),
+            library: onOpenLibrary ? () => onOpenLibrary() : undefined,
+            agents: onOpenAgents ? () => onOpenAgents() : undefined,
+            settings: () => onOpenSettings('projects'),
+            shortcuts: () => onOpenShortcuts?.(),
+          }}
+        />
+      ) : (
       <div className={`ot-left-foot ${inDrawer ? 'ot-left-foot--tabs' : ''}`}>
         <RailTip enabled={isRail} label="用量与配额">
           <button
@@ -609,6 +628,24 @@ export const Sidebar = memo(function Sidebar({
             </span>
           </button>
         </RailTip>
+
+        {onOpenLibrary && (
+          <RailTip enabled={isRail} label="档案">
+            <button
+              type="button"
+              className={`ot-nav-item${deskBtn} ${activeView === 'library' ? 'is-active' : ''}`}
+              onClick={() => onOpenLibrary()}
+              title={tipTitle('档案（Agent 写的方案与文档，按时间归档）')}
+              aria-label="档案"
+              data-testid="btn-open-library"
+            >
+              <span className="ot-nav-item-main">
+                <Books size={inDrawer ? 15 : 16} weight={activeView === 'library' ? 'duotone' : 'regular'} />
+                <span className="ot-nav-item-label" data-short="档案">档案</span>
+              </span>
+            </button>
+          </RailTip>
+        )}
 
         {onOpenAgents && (
           <RailTip enabled={isRail} label="Agent 配置">
@@ -669,6 +706,7 @@ export const Sidebar = memo(function Sidebar({
           </RailTip>
         </div>
       </div>
+      )}
     </aside>
   )
 })

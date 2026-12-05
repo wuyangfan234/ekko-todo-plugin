@@ -10,6 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { readBundleText } from './helpers/dist-text.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { createDatabase } from '../src/server/db.mjs'
 import { createOrchestrator } from '../src/server/orchestrator.mjs'
@@ -326,10 +327,9 @@ test('#126: the documents, the server bundle and the version carry the new texts
   assert.ok(docs.includes(`请改用项目 <Z> 的话题或省略 topic_id；该话题自己的总管也可以调用 set_topic_project（topic_id <topicId>，project_id <Z 的 id>）把它绑定到项目 <Z> 后再建卡。${MENU_LAST}`), 'CONTRACTS.md quotes the new create_todo refusal')
   assert.equal(count(docs, '建议在话题菜单「改挂项目」把本话题改挂到 <Y>'), 1, 'the old suggestion is quoted once, as what it was before #126')
   assert.equal(count(docs, '（也可以在话题菜单「改挂项目」把它挂到项目 <Z>）'), 1, 'the old bracket is quoted once, as what it was before #126')
-  const bundle = read('dist/server.mjs')
-  // Chinese literals are written as \uXXXX in the bundle: count both forms.
-  const esc = text => [...text].map(c => (c.charCodeAt(0) > 127 ? `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}` : c)).join('')
-  const has = text => bundle.includes(text) || bundle.toLowerCase().includes(esc(text).toLowerCase())
+  // Chinese literals are written as \uXXXX in the bundle: compare the decoded text (tests/helpers/dist-text.mjs, #218).
+  const bundleText = readBundleText('dist/server.mjs')
+  const has = text => bundleText.includes(text)
   assert.ok(has('看板') || has('话题'), 'control: the way of counting finds a text that is surely there')
   for (const literal of ['由本话题的总管调用 set_topic_project 把本话题改绑到', '该话题自己的总管也可以调用 set_topic_project（topic_id', MENU_LAST]) assert.ok(has(literal), `server bundle has ${literal}`)
   for (const literal of ['建议在话题菜单', '把它挂到项目']) assert.equal(has(literal), false, `server bundle no longer has ${literal}`)

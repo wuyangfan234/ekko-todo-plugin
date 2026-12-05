@@ -1,0 +1,21 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>四方案总览</title>
+<script>document.documentElement.setAttribute('data-scheme','dark')</script>
+<link rel="stylesheet" href="../../../../src/client/styles.css">
+<style>
+body{margin:0;padding:14px 16px;background:var(--ot-bg-1);overflow:hidden}
+.row{display:flex;gap:14px}
+figure{margin:0;display:flex;flex-direction:column;gap:6px}
+figcaption{font-size:var(--ot-fs-sm);color:var(--ot-text);font-weight:600}
+figcaption span{color:var(--ot-muted);font-weight:400;margin-left:6px}
+.clip{overflow:hidden;border-radius:10px;box-shadow:var(--ek-ring);background:var(--ot-canvas)}
+iframe{border:0;display:block}
+.note{font-size:var(--ot-fs-xs);color:var(--ot-muted);margin-top:8px}
+</style></head><body>
+<div class="row" id="row"></div>
+<div class="note">仿真预览：复刻真实 token 与栏宽，不含插件真实数据</div>
+<script>var T={A:0.75,B:1.1,C:20,D:4};
+[['A','呼吸点阵'],['B','声波脊线'],['C','极光流体'],['D','星轨连线']].forEach(function(s){
+ var f=document.createElement('figure');f.innerHTML='<figcaption>'+s[0]+'<span>'+s[1]+' · 运行中</span></figcaption>';
+ var i=document.createElement('iframe');i.width=1440;i.height=610;
+ i.src='index.html?'+new URLSearchParams({fx:s[0],scheme:'dark',state:'run',w:430,h:610,t:T[s[0]],cap:'0'});
+ var c=document.createElement('div');c.className='clip';c.style.width='430px';c.appendChild(i);f.appendChild(c);document.getElementById('row').appendChild(f)});</script></body></html>

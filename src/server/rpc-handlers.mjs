@@ -100,7 +100,7 @@ export function registerAllRpcs(ctx, contract, orchestrator, heldTrace = createH
     registerRpc(ctx, contract, 'update-project', async (input, run) => (await orchestrator.updateProject(run, input)).state),
     registerRpc(ctx, contract, 'delete-project', async (input, run) => orchestrator.deleteProject(run, input.id)),
     registerRpc(ctx, contract, 'save-agent', async (input, run) => (await orchestrator.saveAgent(run, input)).state),
-    registerRpc(ctx, contract, 'clear-agent-cooldowns', async (input, run) => orchestrator.clearAgentCooldowns(run, input.id)),
+    registerRpc(ctx, contract, 'clear-agent-cooldowns', async (input, run) => orchestrator.clearAgentCooldowns(run, input.id, input.configId || '')),
     registerRpc(ctx, contract, 'delete-agent', async (input, run) => orchestrator.removeAgent(run, input.id)),
     registerRpc(ctx, contract, 'save-settings', async (input, run) => orchestrator.saveSettings(run, input)),
     registerRpc(ctx, contract, 'quick-configure-chief', async (input, run) => orchestrator.quickConfigureChief(run, input)),
@@ -121,6 +121,15 @@ export function registerAllRpcs(ctx, contract, orchestrator, heldTrace = createH
       const out = await orchestrator.listArchivedTodos(run, normalized)
       return validateModel(contract, contract.rpc['list-archived-todos'].output, out)
     })),
+    // #215: library. The list never carries the text (documentSummary has no text field); get-document does.
+    ctx.extensions.rpc.register('list-documents', withAbortRecord(orchestrator, 'list-documents', async (input, run) => {
+      const normalized = input === null || input === undefined ? {} : input
+      validateModel(contract, contract.rpc['list-documents'].input, normalized)
+      const out = await orchestrator.listDocuments(run, normalized)
+      return validateModel(contract, contract.rpc['list-documents'].output, out)
+    })),
+    registerRpc(ctx, contract, 'get-document', async (input, run) => orchestrator.getDocumentView(run, input)),
+    registerRpc(ctx, contract, 'delete-document', async (input, run) => orchestrator.deleteDocumentEntry(run, input)),
     registerRpc(ctx, contract, 'list-topic-messages', async (input, run) => orchestrator.listTopicMessages(run, input)),
     registerRpc(ctx, contract, 'send-topic-message', async (input, run) => orchestrator.sendTopicMessage(run, input)),
     registerRpc(ctx, contract, 'cancel-topic-queue-item', async (input, run) => orchestrator.cancelTopicQueueItem(run, input)),
@@ -136,13 +145,13 @@ export function registerAllRpcs(ctx, contract, orchestrator, heldTrace = createH
     registerRpc(ctx, contract, 'todo-action', async (input, run) => {
       switch (input.action) {
         case 'start_build':
-          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, withPlan: Boolean(input.withPlan) })
+          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, explicitConfig: Boolean(input.configId), withPlan: Boolean(input.withPlan) })
           break
         case 'retry_continue':
-          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, withPlan: false, fresh: false })
+          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, explicitConfig: Boolean(input.configId), withPlan: false, fresh: false })
           break
         case 'retry_fresh':
-          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, withPlan: false, fresh: true })
+          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, explicitConfig: Boolean(input.configId), withPlan: false, fresh: true })
           break
         case 'confirm_plan':
           await orchestrator.confirmPlan(run, { todoId: input.todoId, note: input.note })

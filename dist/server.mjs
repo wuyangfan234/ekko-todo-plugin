@@ -696,11 +696,11 @@ var require_src2 = __commonJS({
     var fs_1 = __require("fs");
     var debug_1 = __importDefault(require_src());
     var log = debug_1.default("@kwsites/file-exists");
-    function check(path2, isFile, isDirectory) {
+    function check(path2, isFile2, isDirectory) {
       log(`checking %s`, path2);
       try {
         const stat = fs_1.statSync(path2);
-        if (stat.isFile() && isFile) {
+        if (stat.isFile() && isFile2) {
           log(`[OK] path represents a file`);
           return true;
         }
@@ -784,9 +784,9 @@ var require_dist2 = __commonJS({
 });
 
 // src/server/index.mjs
-import { readFileSync as readFileSync6, existsSync as existsSync9 } from "node:fs";
+import { readFileSync as readFileSync6, existsSync as existsSync10 } from "node:fs";
 import { tmpdir as tmpdir3 } from "node:os";
-import { join as join8 } from "node:path";
+import { join as join9 } from "node:path";
 
 // sdk/harness/contracts.mjs
 var types = /* @__PURE__ */ new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
@@ -1659,8 +1659,71 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 
 // src/server/failover.mjs
 import { randomUUID } from "node:crypto";
+
+// src/shared/shanghai-time.mjs
+var FORMAT = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Shanghai",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23"
+});
+function formatShanghaiTime(ms2) {
+  const parts = FORMAT.formatToParts(new Date(Number(ms2) || 0));
+  const v = (type) => parts.find((x2) => x2.type === type)?.value || "00";
+  return `${v("month")}-${v("day")} ${v("hour")}:${v("minute")}`;
+}
+var DAY_FORMAT = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit"
+});
+
+// src/server/failover.mjs
 var CONFIG_COOLDOWN_MS = 60 * 60 * 1e3;
 var MAX_MODEL_CONFIGS = 8;
+var DEFAULT_MODEL_COOLDOWN_MINUTES = 60;
+var MAX_MODEL_COOLDOWN_MINUTES = 43200;
+var DEFAULT_QUOTA_COOLDOWN_MINUTES = 10080;
+var QUOTA_COOLDOWN_CATEGORY = "quota_spent";
+function normalizeCooldownMinutes(raw, fallback = DEFAULT_MODEL_COOLDOWN_MINUTES) {
+  if (raw === void 0 || raw === null || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(MAX_MODEL_COOLDOWN_MINUTES, Math.round(n)));
+}
+function normalizeQuotaCooldownMinutes(raw, fallback = DEFAULT_QUOTA_COOLDOWN_MINUTES) {
+  return normalizeCooldownMinutes(raw, fallback);
+}
+function agentCooldownMs(agent) {
+  return normalizeCooldownMinutes(agent?.modelCooldownMinutes) * 60 * 1e3;
+}
+function agentQuotaCooldownMs(agent, cooldownMs = agentCooldownMs(agent)) {
+  const minutes = normalizeQuotaCooldownMinutes(agent?.quotaCooldownMinutes);
+  return minutes === 0 ? cooldownMs : minutes * 60 * 1e3;
+}
+function cooldownWindowMs(cd, cooldownMs = CONFIG_COOLDOWN_MS, quotaCooldownMs = cooldownMs) {
+  return cd && cd.category === QUOTA_COOLDOWN_CATEGORY ? quotaCooldownMs : cooldownMs;
+}
+function coolingConfigIds(cooldowns = [], nowMs2 = Date.now(), cooldownMs = CONFIG_COOLDOWN_MS, quotaCooldownMs = cooldownMs) {
+  const ids = /* @__PURE__ */ new Set();
+  for (const cd of Array.isArray(cooldowns) ? cooldowns : []) {
+    if (!cd || !cd.configId) continue;
+    const windowMs = cooldownWindowMs(cd, cooldownMs, quotaCooldownMs);
+    if (windowMs > 0 && nowMs2 - Number(cd.failedAt || 0) < windowMs) ids.add(cd.configId);
+  }
+  return ids;
+}
+function annotateCooldowns(cooldowns = [], agent = {}) {
+  const cooldownMs = agentCooldownMs(agent);
+  const quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs);
+  return (Array.isArray(cooldowns) ? cooldowns : []).map((cd) => {
+    const windowMs = cooldownWindowMs(cd, cooldownMs, quotaCooldownMs);
+    return { ...cd, windowMs, untilMs: Number(cd?.failedAt || 0) + windowMs };
+  });
+}
 var NON_SWITCHABLE_PATTERNS = [
   /\b(abort(ed)?|cancel(led|ed)?|stopped by user|manually stopped|user stopped)\b/i,
   /\b(merge conflict|uncommitted changes|not a git repository|directory does not exist|worktree)\b/i,
@@ -1801,23 +1864,61 @@ function selectNextFallbackConfig({
   failedConfigId,
   cooldowns = [],
   nowMs: nowMs2 = Date.now(),
-  cooldownMs = CONFIG_COOLDOWN_MS
+  cooldownMs = CONFIG_COOLDOWN_MS,
+  // #214: window of quota_spent records; default from the agent (0 there = cooldownMs).
+  quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs)
 }) {
   const configs = normalizeModelConfigs(agent?.modelConfigs, agent || {});
   if (configs.length <= 1) return null;
-  const cooledIds = /* @__PURE__ */ new Set();
+  const cooledIds = coolingConfigIds(cooldowns, nowMs2, cooldownMs, quotaCooldownMs);
   if (failedConfigId) cooledIds.add(failedConfigId);
-  for (const cd of cooldowns) {
-    if (cd && cd.configId && nowMs2 - Number(cd.failedAt || 0) < cooldownMs) {
-      cooledIds.add(cd.configId);
-    }
-  }
   for (let i = 0; i < configs.length; i += 1) {
     if (!cooledIds.has(configs[i].id)) {
       return { config: configs[i], index: i };
     }
   }
   return null;
+}
+function pickStartConfig({
+  agent,
+  preferredConfigId = "",
+  explicit = false,
+  cooldowns = [],
+  nowMs: nowMs2 = Date.now(),
+  cooldownMs = agentCooldownMs(agent),
+  // #214: window of quota_spent records; default from the agent (0 there = cooldownMs).
+  quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs)
+}) {
+  const resolved = resolveActiveConfig(agent, preferredConfigId);
+  const { configs } = resolved;
+  const preferredRecord = (Array.isArray(cooldowns) ? cooldowns : []).find((cd) => cd && cd.configId === resolved.config.id);
+  const base = {
+    configs,
+    preferred: resolved.config,
+    preferredIndex: resolved.index,
+    ...preferredRecord?.category === QUOTA_COOLDOWN_CATEGORY ? { preferredQuotaMs: quotaCooldownMs } : {}
+  };
+  const cooling = coolingConfigIds(cooldowns, nowMs2, cooldownMs, quotaCooldownMs);
+  if (!cooling.has(resolved.config.id)) return { ...base, config: resolved.config, index: resolved.index, reason: "" };
+  const hitExplicit = explicit && preferredConfigId && configs.some((c3) => c3.id === preferredConfigId);
+  if (hitExplicit) return { ...base, config: resolved.config, index: resolved.index, reason: "explicit-cooling" };
+  for (let i = 0; i < configs.length; i += 1) {
+    if (!cooling.has(configs[i].id)) return { ...base, config: configs[i], index: i, reason: "skipped" };
+  }
+  return { ...base, config: resolved.config, index: resolved.index, reason: "all-cooling" };
+}
+function describeStartPick(pick, cooldownMs) {
+  if (!pick || !pick.reason) return "";
+  const minutes = Math.round(Number(cooldownMs || 0) / 6e4);
+  const from = formatConfigLabel(pick.preferred, pick.preferredIndex);
+  const span = pick.preferredQuotaMs !== void 0 ? `\u989D\u5EA6\u8017\u5C3D\u51B7\u5374\u671F\uFF08${Math.round(Number(pick.preferredQuotaMs || 0) / 6e4)} \u5206\u949F\uFF09` : `\u6545\u969C\u51B7\u5374\u671F\uFF08${minutes} \u5206\u949F\uFF09`;
+  if (pick.reason === "skipped") {
+    return `${from} \u5904\u4E8E${span}\uFF0C\u76F4\u63A5\u4ECE ${formatConfigLabel(pick.config, pick.index)} \u8D77\u8DD1`;
+  }
+  if (pick.reason === "explicit-cooling") {
+    return `${from} \u5904\u4E8E${span}\uFF0C\u4F46\u5B83\u662F\u672C\u5361\u6307\u5B9A\u7684\u914D\u7F6E\uFF0C\u4ECD\u6309\u6307\u5B9A\u914D\u7F6E\u8D77\u8DD1`;
+  }
+  return `\u5168\u90E8\u914D\u7F6E\u90FD\u5904\u4E8E\u6545\u969C\u51B7\u5374\u671F\uFF08${minutes} \u5206\u949F\uFF09\uFF0C\u6309\u539F\u987A\u5E8F\u4ECE ${from} \u8D77\u8DD1`;
 }
 function formatConfigLabel(cfg, index = 0) {
   if (!cfg) return "\u9ED8\u8BA4\u914D\u7F6E";
@@ -2897,54 +2998,54 @@ function platformInfo(over = {}) {
 var clean = (v) => String(v || "").trim();
 var uniq = (list) => [...new Set(list.filter(Boolean))];
 function hermesHomes({ profile = "", ...over } = {}) {
-  const { platform, env, home, join: join9 } = platformInfo(over);
+  const { platform, env, home, join: join10 } = platformInfo(over);
   const suffix = clean(env.HERMES_DATA_DIR_SUFFIX);
   const roots = [];
   if (clean(env.HERMES_HOME)) roots.push(clean(env.HERMES_HOME));
   if (platform === "win32") {
-    const local = clean(env.LOCALAPPDATA) || join9(home, "AppData", "Local");
-    roots.push(join9(local, `hermes${suffix}`));
+    const local = clean(env.LOCALAPPDATA) || join10(home, "AppData", "Local");
+    roots.push(join10(local, `hermes${suffix}`));
   }
-  roots.push(join9(home, `.hermes${suffix}`));
+  roots.push(join10(home, `.hermes${suffix}`));
   const prof = clean(profile).replace(/[^A-Za-z0-9._-]/g, "");
   const out = [];
   for (const r2 of uniq(roots)) {
-    if (prof && prof !== "default" && !/[\\/]profiles[\\/][^\\/]+[\\/]?$/.test(r2)) out.push(join9(r2, "profiles", prof));
+    if (prof && prof !== "default" && !/[\\/]profiles[\\/][^\\/]+[\\/]?$/.test(r2)) out.push(join10(r2, "profiles", prof));
     out.push(r2);
   }
   return uniq(out);
 }
 function credentialCandidates(provider, over = {}) {
-  const { platform, env, home, join: join9 } = platformInfo(over);
-  const xdg = clean(env.XDG_CONFIG_HOME) || join9(home, ".config");
-  const appData = clean(env.APPDATA) || join9(home, "AppData", "Roaming");
+  const { platform, env, home, join: join10 } = platformInfo(over);
+  const xdg = clean(env.XDG_CONFIG_HOME) || join10(home, ".config");
+  const appData = clean(env.APPDATA) || join10(home, "AppData", "Roaming");
   switch (provider) {
     case "codex":
-      return uniq([clean(env.CODEX_HOME) && join9(clean(env.CODEX_HOME), "auth.json"), join9(home, ".codex", "auth.json")]);
+      return uniq([clean(env.CODEX_HOME) && join10(clean(env.CODEX_HOME), "auth.json"), join10(home, ".codex", "auth.json")]);
     case "claude":
       return uniq([
-        clean(env.CLAUDE_CONFIG_DIR) && join9(clean(env.CLAUDE_CONFIG_DIR), ".credentials.json"),
-        join9(home, ".claude", ".credentials.json"),
-        platform === "linux" && join9(xdg, "claude", ".credentials.json")
+        clean(env.CLAUDE_CONFIG_DIR) && join10(clean(env.CLAUDE_CONFIG_DIR), ".credentials.json"),
+        join10(home, ".claude", ".credentials.json"),
+        platform === "linux" && join10(xdg, "claude", ".credentials.json")
       ]);
     case "gemini":
       return uniq([
-        clean(env.GEMINI_CLI_HOME) && join9(clean(env.GEMINI_CLI_HOME), ".gemini", "oauth_creds.json"),
-        join9(home, ".gemini", "oauth_creds.json")
+        clean(env.GEMINI_CLI_HOME) && join10(clean(env.GEMINI_CLI_HOME), ".gemini", "oauth_creds.json"),
+        join10(home, ".gemini", "oauth_creds.json")
       ]);
     case "grok":
-      return uniq([clean(env.GROK_HOME) && join9(clean(env.GROK_HOME), "auth.json"), join9(home, ".grok", "auth.json")]);
+      return uniq([clean(env.GROK_HOME) && join10(clean(env.GROK_HOME), "auth.json"), join10(home, ".grok", "auth.json")]);
     case "kimi":
       return uniq([
-        clean(env.KIMI_SHARE_DIR) && join9(clean(env.KIMI_SHARE_DIR), "credentials", "kimi-code.json"),
-        join9(home, ".kimi", "credentials", "kimi-code.json")
+        clean(env.KIMI_SHARE_DIR) && join10(clean(env.KIMI_SHARE_DIR), "credentials", "kimi-code.json"),
+        join10(home, ".kimi", "credentials", "kimi-code.json")
       ]);
     case "kimi-config":
       return uniq([
-        clean(env.KIMI_SHARE_DIR) && join9(clean(env.KIMI_SHARE_DIR), "config.toml"),
-        join9(home, ".kimi", "config.toml"),
-        join9(xdg, "kimi", "config.toml"),
-        platform === "win32" && join9(appData, "kimi", "config.toml")
+        clean(env.KIMI_SHARE_DIR) && join10(clean(env.KIMI_SHARE_DIR), "config.toml"),
+        join10(home, ".kimi", "config.toml"),
+        join10(xdg, "kimi", "config.toml"),
+        platform === "win32" && join10(appData, "kimi", "config.toml")
       ]);
     default:
       return [];
@@ -2993,16 +3094,16 @@ var STUDIO_ENV_KEYS = {
 };
 function discoverStudioCredential(provider, { profile = "", io: io2, ...over } = {}) {
   const homes = hermesHomes({ profile, ...over });
-  const { join: join9 } = platformInfo(over);
+  const { join: join10 } = platformInfo(over);
   const envKeys = STUDIO_ENV_KEYS[provider];
   if (envKeys) {
-    const v = readDotEnvFirst(homes.map((h) => join9(h, ".env")), envKeys, io2);
+    const v = readDotEnvFirst(homes.map((h) => join10(h, ".env")), envKeys, io2);
     return v ? { secret: v, sourceLabel: "Ekko Studio \u51ED\u636E" } : null;
   }
   const ids = STUDIO_OAUTH_IDS[provider];
   if (!ids) return null;
   for (const h of homes) {
-    const hit = readJsonFirst([join9(h, "auth.json")], io2);
+    const hit = readJsonFirst([join10(h, "auth.json")], io2);
     if (!hit) continue;
     const store = hit.data;
     for (const id of ids) {
@@ -4699,6 +4800,10 @@ var LEGACY_NAME_MIGRATIONS = {
   "\u72EC\u7ACB\u5BA1\u67E5\u5458": DEFAULT_AGENT_SPECS.reviewer
 };
 var MAX_SEND_ERROR_CHARS = 500;
+var DOCUMENT_MAX_CHARS = 2e5;
+var DOCUMENT_PAGE_DEFAULT = 50;
+var DOCUMENT_PAGE_MAX = 200;
+var DOCUMENT_KINDS = ["plan", "deliverable", "report", "review", "draft"];
 function cleanClientNonce(value) {
   const text = String(value || "");
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(text) ? text : "";
@@ -4890,6 +4995,8 @@ function createDatabase(dataDir, options = {}) {
       sandbox_mode TEXT NOT NULL DEFAULT 'workspace-write',
       memory_enabled INTEGER NOT NULL DEFAULT 1,
       max_turns INTEGER NOT NULL DEFAULT 500,
+      model_cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+      quota_cooldown_minutes INTEGER NOT NULL DEFAULT 10080,
       system_prompt TEXT NOT NULL DEFAULT '',
       read_only INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
@@ -5038,6 +5145,29 @@ function createDatabase(dataDir, options = {}) {
       resumed_at INTEGER NOT NULL DEFAULT 0
     );
 
+    -- #215: the library (\u6863\u6848). Plans and text deliverables of the agents, archived by time. One row per card and
+    -- kind (partial unique index below, cards only), updated in place; never part of the board snapshot and never
+    -- touched by retention. text is capped at DOCUMENT_MAX_CHARS (truncated = 1 when it was cut).
+    CREATE TABLE IF NOT EXISTS documents (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      profile TEXT NOT NULL,
+      project_id TEXT NOT NULL DEFAULT '',
+      todo_id TEXT NOT NULL DEFAULT '',
+      agent_id TEXT NOT NULL DEFAULT '',
+      agent_name TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      text TEXT NOT NULL DEFAULT '',
+      chars INTEGER NOT NULL DEFAULT 0,
+      truncated INTEGER NOT NULL DEFAULT 0,
+      base_dir TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_documents_scope ON documents(user_id, profile, updated_at DESC, id DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_todo_kind ON documents(todo_id, kind) WHERE todo_id <> '';
+
     CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_agents_scope ON agents(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(user_id, profile, pinned DESC, updated_at DESC);
@@ -5046,6 +5176,7 @@ function createDatabase(dataDir, options = {}) {
     CREATE INDEX IF NOT EXISTS idx_topic_msgs ON topic_messages(topic_id, created_at ASC);
   `);
   ensureColumn(db, "settings", "chief_authority_json", "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, "documents", "base_dir", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "settings", "default_clone_root", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "settings", "charter", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "projects", "github_repo", "TEXT NOT NULL DEFAULT ''");
@@ -5062,6 +5193,8 @@ function createDatabase(dataDir, options = {}) {
   ensureColumn(db, "agents", "sandbox_mode", "TEXT NOT NULL DEFAULT 'workspace-write'");
   ensureColumn(db, "agents", "memory_enabled", "INTEGER NOT NULL DEFAULT 1");
   ensureColumn(db, "agents", "max_turns", "INTEGER NOT NULL DEFAULT 500");
+  ensureColumn(db, "agents", "model_cooldown_minutes", "INTEGER NOT NULL DEFAULT 60");
+  ensureColumn(db, "agents", "quota_cooldown_minutes", "INTEGER NOT NULL DEFAULT 10080");
   ensureColumn(db, "topics", "is_user_named", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "topics", "pinned", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "topics", "archived", "INTEGER NOT NULL DEFAULT 0");
@@ -5477,6 +5610,8 @@ function createDatabase(dataDir, options = {}) {
       sandboxMode: row.sandbox_mode || (row.read_only ? "read-only" : "workspace-write"),
       memoryEnabled: row.memory_enabled !== 0,
       maxTurns: row.max_turns === 0 ? 0 : Number(row.max_turns) || 0,
+      modelCooldownMinutes: normalizeCooldownMinutes(row.model_cooldown_minutes),
+      quotaCooldownMinutes: normalizeQuotaCooldownMinutes(row.quota_cooldown_minutes),
       systemPrompt: row.system_prompt,
       readOnly: Boolean(row.read_only),
       createdAt: row.created_at,
@@ -6056,6 +6191,8 @@ function createDatabase(dataDir, options = {}) {
     const maxTurns = Number.isFinite(rawMaxTurns) ? Math.max(0, Math.min(2e3, Math.round(rawMaxTurns))) : 0;
     const memoryEnabled = input.memoryEnabled !== void 0 ? Boolean(input.memoryEnabled) : existing ? existing.memoryEnabled : true;
     const autoFallback = input.autoFallback !== void 0 ? Boolean(input.autoFallback) : existing ? existing.autoFallback : true;
+    const modelCooldownMinutes = normalizeCooldownMinutes(input.modelCooldownMinutes, existing ? existing.modelCooldownMinutes : void 0);
+    const quotaCooldownMinutes = normalizeQuotaCooldownMinutes(input.quotaCooldownMinutes, existing ? existing.quotaCooldownMinutes : void 0);
     let nextConfigs;
     if (Array.isArray(input.modelConfigs) && input.modelConfigs.length > 0) {
       nextConfigs = normalizeModelConfigs(input.modelConfigs, existing || input, { enforceLimits: true });
@@ -6117,6 +6254,8 @@ function createDatabase(dataDir, options = {}) {
       sandboxMode,
       memoryEnabled,
       maxTurns,
+      modelCooldownMinutes,
+      quotaCooldownMinutes,
       systemPrompt,
       readOnly
     };
@@ -6127,7 +6266,7 @@ function createDatabase(dataDir, options = {}) {
         UPDATE agents SET
           name=?, role=?, role_label=?, avatar=?, description=?, engine=?, mode=?, provider=?, model=?, api_mode=?, base_url=?,
           custom_model=?, reasoning_effort=?, model_configs_json=?, auto_fallback=?, approval_policy=?,
-          sandbox_mode=?, memory_enabled=?, max_turns=?, system_prompt=?, read_only=?, updated_at=?
+          sandbox_mode=?, memory_enabled=?, max_turns=?, model_cooldown_minutes=?, quota_cooldown_minutes=?, system_prompt=?, read_only=?, updated_at=?
         WHERE id=? AND user_id=? AND profile=?
       `).run(
         values.name,
@@ -6149,6 +6288,8 @@ function createDatabase(dataDir, options = {}) {
         values.sandboxMode,
         values.memoryEnabled ? 1 : 0,
         values.maxTurns,
+        values.modelCooldownMinutes,
+        values.quotaCooldownMinutes,
         values.systemPrompt,
         values.readOnly ? 1 : 0,
         ts2,
@@ -6161,8 +6302,8 @@ function createDatabase(dataDir, options = {}) {
         INSERT INTO agents (
           id, user_id, profile, name, role, role_label, avatar, description, engine, mode, provider, model, api_mode, base_url,
           custom_model, reasoning_effort, model_configs_json, auto_fallback, approval_policy, sandbox_mode,
-          memory_enabled, max_turns, system_prompt, read_only, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          memory_enabled, max_turns, model_cooldown_minutes, quota_cooldown_minutes, system_prompt, read_only, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         userId,
@@ -6186,6 +6327,8 @@ function createDatabase(dataDir, options = {}) {
         values.sandboxMode,
         values.memoryEnabled ? 1 : 0,
         values.maxTurns,
+        values.modelCooldownMinutes,
+        values.quotaCooldownMinutes,
         values.systemPrompt,
         values.readOnly ? 1 : 0,
         ts2,
@@ -6238,6 +6381,11 @@ function createDatabase(dataDir, options = {}) {
   function clearAgentCooldowns(agentId, userId, profile) {
     const id = userId !== void 0 ? resolveAgentId(userId, profile, agentId) : agentId;
     db.prepare("DELETE FROM config_cooldowns WHERE agent_id = ?").run(id);
+  }
+  function clearConfigCooldown(agentId, configId, userId, profile) {
+    const id = userId !== void 0 ? resolveAgentId(userId, profile, agentId) : agentId;
+    if (!id || !configId) return 0;
+    return Number(db.prepare("DELETE FROM config_cooldowns WHERE agent_id = ? AND config_id = ?").run(id, String(configId)).changes || 0);
   }
   function listMemories(userId, profile, filter = {}) {
     let sql = "SELECT * FROM memories WHERE user_id = ? AND profile = ?";
@@ -6310,6 +6458,107 @@ function createDatabase(dataDir, options = {}) {
   }
   function deleteMemory(userId, profile, id) {
     db.prepare("DELETE FROM memories WHERE id = ? AND user_id = ? AND profile = ?").run(resolveMemoryId(userId, profile, id), userId, profile);
+  }
+  function mapDocumentSummary(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      todoId: row.todo_id || "",
+      projectId: row.project_id || "",
+      agentId: row.agent_id || "",
+      agentName: row.agent_name || "",
+      kind: row.kind,
+      status: row.kind === "draft" ? "draft" : "final",
+      title: row.title,
+      chars: Number(row.chars) || 0,
+      truncated: Number(row.truncated) === 1,
+      createdAt: Number(row.created_at) || 0,
+      updatedAt: Number(row.updated_at) || 0
+    };
+  }
+  const DOCUMENT_SUMMARY_COLUMNS = "id, todo_id, project_id, agent_id, agent_name, kind, title, chars, truncated, created_at, updated_at";
+  function upsertDocument(userId, profile, input = {}) {
+    const kind = String(input.kind || "");
+    if (!DOCUMENT_KINDS.includes(kind)) throw new Error(`Unknown document kind: ${kind}`);
+    const full = String(input.text ?? "");
+    let text = full.length > DOCUMENT_MAX_CHARS ? full.slice(0, DOCUMENT_MAX_CHARS) : full;
+    if (text.length < full.length && /[\ud800-\udbff]$/.test(text)) text = text.slice(0, -1);
+    const truncated = full.length > DOCUMENT_MAX_CHARS ? 1 : 0;
+    const title = clampText(String(input.title || "").trim() || "\u672A\u547D\u540D\u6587\u6863", 300);
+    const todoId = String(input.todoId || "");
+    const ts2 = Number.isFinite(input.now) ? input.now : nowMs();
+    const id = `doc-${randomUUID2().slice(0, 12)}`;
+    db.prepare(`
+      INSERT INTO documents (id, user_id, profile, project_id, todo_id, agent_id, agent_name, kind, title, text, chars, truncated, base_dir, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(todo_id, kind) WHERE todo_id <> '' DO UPDATE SET
+        project_id = excluded.project_id, agent_id = excluded.agent_id, agent_name = excluded.agent_name,
+        title = excluded.title, text = excluded.text, chars = excluded.chars, truncated = excluded.truncated,
+        base_dir = excluded.base_dir, updated_at = excluded.updated_at
+      WHERE documents.user_id = excluded.user_id AND documents.profile = excluded.profile
+    `).run(
+      id,
+      userId,
+      profile,
+      String(input.projectId || ""),
+      todoId,
+      String(input.agentId || ""),
+      clampText(String(input.agentName || ""), 120),
+      kind,
+      title,
+      text,
+      full.length,
+      truncated,
+      String(input.baseDir || "").slice(0, 1e3),
+      ts2,
+      ts2
+    );
+    const row = todoId ? db.prepare(`SELECT ${DOCUMENT_SUMMARY_COLUMNS} FROM documents WHERE todo_id = ? AND kind = ? AND user_id = ? AND profile = ?`).get(todoId, kind, userId, profile) : db.prepare(`SELECT ${DOCUMENT_SUMMARY_COLUMNS} FROM documents WHERE id = ?`).get(id);
+    return mapDocumentSummary(row);
+  }
+  function listDocumentsPage(userId, profile, filter = {}) {
+    const limit = Math.min(DOCUMENT_PAGE_MAX, Math.max(1, Number.isInteger(filter.limit) ? filter.limit : DOCUMENT_PAGE_DEFAULT));
+    const where = ["user_id = ?", "profile = ?"];
+    const params = [userId, profile];
+    if (DOCUMENT_KINDS.includes(filter.kind)) {
+      where.push("kind = ?");
+      params.push(filter.kind);
+    }
+    if (filter.projectId) {
+      where.push("project_id = ?");
+      params.push(String(filter.projectId));
+    }
+    const q3 = String(filter.query || "").trim();
+    if (q3) {
+      const like = `%${q3.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+      where.push("(title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\')");
+      params.push(like, like);
+    }
+    const total = Number(db.prepare(`SELECT COUNT(*) AS n FROM documents WHERE ${where.join(" AND ")}`).get(...params)?.n || 0);
+    const pageWhere = [...where];
+    const pageParams = [...params];
+    if (Number.isFinite(filter.before) && filter.before > 0) {
+      if (filter.beforeId) {
+        pageWhere.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+        pageParams.push(filter.before, filter.before, String(filter.beforeId));
+      } else {
+        pageWhere.push("updated_at < ?");
+        pageParams.push(filter.before);
+      }
+    }
+    const rows = db.prepare(`SELECT ${DOCUMENT_SUMMARY_COLUMNS} FROM documents WHERE ${pageWhere.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...pageParams, limit + 1);
+    const hasMore = rows.length > limit;
+    const items = rows.slice(0, limit).map(mapDocumentSummary);
+    const last = items[items.length - 1];
+    return { items, total, ...hasMore && last ? { nextBefore: last.updatedAt, nextBeforeId: last.id } : {} };
+  }
+  function getDocument(userId, profile, id) {
+    const row = db.prepare(`SELECT ${DOCUMENT_SUMMARY_COLUMNS}, text, base_dir FROM documents WHERE id = ? AND user_id = ? AND profile = ?`).get(String(id || ""), userId, profile);
+    if (!row) return null;
+    return { ...mapDocumentSummary(row), text: row.text || "", baseDir: row.base_dir || "" };
+  }
+  function deleteDocument(userId, profile, id) {
+    return Number(db.prepare("DELETE FROM documents WHERE id = ? AND user_id = ? AND profile = ?").run(String(id || ""), userId, profile).changes || 0) > 0;
   }
   function listProjects(userId, profile) {
     return db.prepare("SELECT * FROM projects WHERE user_id = ? AND profile = ? ORDER BY created_at ASC, rowid ASC").all(userId, profile).map(mapProject);
@@ -8111,7 +8360,7 @@ function createDatabase(dataDir, options = {}) {
          id || '|' || name || '|' || role || '|' || role_label || '|' || engine || '|' || mode || '|' ||
          provider || '|' || model || '|' || api_mode || '|' || base_url || '|' || custom_model || '|' ||
          reasoning_effort || '|' || model_configs_json || '|' || auto_fallback || '|' || approval_policy || '|' ||
-         sandbox_mode || '|' || memory_enabled || '|' || max_turns || '|' || read_only || '|' ||
+         sandbox_mode || '|' || memory_enabled || '|' || max_turns || '|' || model_cooldown_minutes || '|' || quota_cooldown_minutes || '|' || read_only || '|' ||
          OCTET_LENGTH(description) || '|' || substr(description, 1, 64) || '|' ||
          OCTET_LENGTH(system_prompt) || '|' || substr(system_prompt, 1, 64) || '|' ||
          OCTET_LENGTH(avatar) || '|' || substr(avatar, 1, 64) || '|' || updated_at, ';'
@@ -8211,10 +8460,15 @@ function createDatabase(dataDir, options = {}) {
     recordConfigFailure,
     listAgentCooldowns,
     clearAgentCooldowns,
+    clearConfigCooldown,
     listMemories,
     getMemory,
     upsertMemory,
     deleteMemory,
+    upsertDocument,
+    listDocumentsPage,
+    getDocument,
+    deleteDocument,
     listProjects,
     getProject,
     createProject,
@@ -8308,8 +8562,8 @@ function createDatabase(dataDir, options = {}) {
 }
 
 // src/server/orchestrator.mjs
-import { existsSync as existsSync8, mkdirSync as mkdirSync4, readFileSync as readFileSync5, statSync as statSync3, writeFileSync as writeFileSync2 } from "node:fs";
-import { basename as basename2, extname, join as join7, resolve as resolve3 } from "node:path";
+import { existsSync as existsSync9, mkdirSync as mkdirSync4, readFileSync as readFileSync5, statSync as statSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { basename as basename2, extname, join as join8, resolve as resolve3 } from "node:path";
 import { homedir as homedir5 } from "node:os";
 import { createHash, randomBytes as randomBytes2, randomUUID as randomUUID4 } from "node:crypto";
 
@@ -15257,10 +15511,10 @@ function buildAugmentedEnv(extraEnv = {}, { platform = process.platform, env = p
 }
 function resolveBinary(name, { platform = process.platform, env = process.env, home, exists = existsSync4 } = {}) {
   const exts = platform === "win32" ? [".exe", ".cmd", ""] : [""];
-  const join9 = platform === "win32" ? winPath.join : posixPath.join;
+  const join10 = platform === "win32" ? winPath.join : posixPath.join;
   for (const dir of extraBinDirs({ platform, env, home: home || homedir2() })) {
     for (const ext of exts) {
-      const candidate = join9(dir, name + ext);
+      const candidate = join10(dir, name + ext);
       if (exists(candidate)) return candidate;
     }
   }
@@ -18527,6 +18781,49 @@ function judgeTextDeliverable({ text, kind = "", toolCalls = 0 } = {}) {
   return { ok: true, reason: "", hint: "" };
 }
 
+// src/server/document-base.mjs
+import { existsSync as existsSync8, statSync as statSync3 } from "node:fs";
+import { dirname as dirname2, isAbsolute as isAbsolute2, join as join7, relative } from "node:path";
+var isFile = (p2) => {
+  try {
+    return statSync3(p2).isFile();
+  } catch {
+    return false;
+  }
+};
+var MD_PATH_RE = /(?:[A-Za-z]:)?[\w./~\\-]*[\w-]\.md(?![\w])/g;
+function under(root, p2) {
+  if (!root) return "";
+  const rel = relative(root, p2);
+  return rel && !rel.startsWith("..") && !isAbsolute2(rel) ? rel : "";
+}
+function pickDocumentBaseDir({ text = "", repoPath = "", worktreePath = "" } = {}, isFileImpl = isFile) {
+  if (!repoPath) return "";
+  const seen = /* @__PURE__ */ new Set();
+  for (const m3 of String(text).matchAll(MD_PATH_RE)) {
+    if (seen.size >= 20) break;
+    const cand = m3[0].replace(/\\/g, "/").replace(/^\.\//, "");
+    if (seen.has(cand)) continue;
+    seen.add(cand);
+    let rel = "";
+    if (isAbsolute2(cand)) rel = under(worktreePath, cand) || under(repoPath, cand);
+    else if (!cand.startsWith("..") && !cand.startsWith("~")) rel = cand;
+    if (!rel) continue;
+    if (worktreePath && isFileImpl(join7(worktreePath, rel)) || isFileImpl(join7(repoPath, rel))) {
+      const dir = dirname2(rel);
+      return dir === "." ? repoPath : join7(repoPath, dir);
+    }
+  }
+  return repoPath;
+}
+function effectiveDocumentBaseDir({ baseDir = "", repoPath = "", worktreePath = "" } = {}, existsImpl = existsSync8) {
+  if (!baseDir || !repoPath || !worktreePath || baseDir === repoPath) return baseDir;
+  const rel = under(repoPath, baseDir);
+  if (!rel || existsImpl(baseDir)) return baseDir;
+  const alt = join7(worktreePath, rel);
+  return existsImpl(alt) ? alt : baseDir;
+}
+
 // src/server/acceptance.mjs
 var ACCEPTANCE_LIMITS = Object.freeze({
   maxItems: 8,
@@ -19205,6 +19502,7 @@ var EKKO_TODO_TOOLS = /* @__PURE__ */ new Set([
   "manage_memory",
   "merge_build",
   "message_todo",
+  "release_agent_cooldown",
   "rename_topic",
   "retry_merge",
   "run_build",
@@ -19813,12 +20111,12 @@ function chiefGuardSection(settings) {
 function chiefToolsSection() {
   return [
     "## TOOLS",
-    "Available MCP tools (`ekko-todo` server \u2014 34 tools):",
+    "Available MCP tools (`ekko-todo` server \u2014 35 tools):",
     "1. \u67E5\u770B\uFF08\u53EA\u8BFB\uFF09\uFF1A`list_projects`\u3001`list_agents`\u3001`list_todos`\u3001`get_todo_conversation`, `get_todo_diff`, `get_todo_detail`\uFF08spec\u3001\u65F6\u95F4\u7EBF\u3001\u7BA1\u7406\u8BDD\u9898\u4E0E\u76F8\u5173\u8BDD\u9898\u6D88\u606F\uFF1B\u672C\u9879\u76EE\u5404\u8BDD\u9898\u53EF\u7528\uFF09\u3001`inspect_project_repo`\uFF08git \u72B6\u6001 / \u5206\u652F / \u672A\u5408\u5E76\u63D0\u4EA4 / \u8FD1\u671F\u65E5\u5FD7\uFF0C\u4EE3\u66FF shell\uFF09\u3002",
     "2. \u63A8\u8FDB\u5361\u7247\uFF1A`create_todo`\u3001`update_todo`\u3001`run_build`\uFF08\u69FD\u4F4D\u6EE1\u81EA\u52A8\u8FDB queued\uFF0C\u7A7A\u51FA\u5373\u5F00\u8DD1\uFF09\u3001`run_review`\u3001`confirm_plan`\u3001`message_todo`\u3001`merge_build`\u3001`retry_merge`\uFF08\u4EC5\u9650\u56E0\u5408\u5E76\u5931\u8D25\u505C\u5728 failed \u7684\u5361\uFF1A\u653E\u56DE\u5408\u5E76\u5173\u53E3\u3001\u4FDD\u7559\u5BA1\u67E5\u7ED3\u8BBA\uFF0C\u672C\u8EAB\u4E0D\u5408\u5E76\uFF09\u3001`watch_todos`\u3001`cancel_build`\u3001`complete_todo`\u3001`ask_user`\u3002",
     "3. \u8BDD\u9898\uFF1A`rename_topic`\uFF08userNamed=false \u6216\u7528\u6237\u8981\u6C42\u65F6\u8D77\u7B80\u77ED\u6807\u9898\uFF09\u3001`update_topic_brief`\u3001`set_topic_project`\uFF08\u81EA\u5DF1\u7ED1\u5B9A\u6216\u6539\u7ED1\u672C\u8BDD\u9898\uFF09\u3002\u8981\u7528\u6237\u51B3\u7B56\u53C8\u6CA1\u6709\u5361 \u2192 \u5199 waiting_on_you + \u53EF\u6267\u884C\u7684 waiting_recommendation\uFF08\u5BA1\u6279\u6846\u9ED8\u8BA4\u9879\uFF09+ 2\u20134 \u4E2A waiting_options\uFF0C\u6216 ask_user(topic_id, recommendation)\uFF0C\u8FDB\u770B\u677F\u300C\u5F85\u4F60\u5904\u7406\u300D\u3002",
     "4. \u5B9A\u65F6\uFF1A`list_schedules`\u3001`create_schedule`\u3001`update_schedule`\u3001`delete_schedule`\u3002\u7528\u6237\u660E\u8BF4\u8981\u5B9A\u65F6 \u2192 \u9700\u8981\u65F6\u5148\u5EFA\u5361\uFF0C\u7ACB\u5373 create_schedule\uFF0C\u56DE\u62A5\u9891\u7387 / \u65F6\u95F4 / \u65F6\u533A / \u4E0B\u6B21\u8FD0\u884C\uFF1B\u6CA1\u8981\u6C42\u4E0D\u5EFA\u3002",
-    '5. \u914D\u7F6E\uFF1A`get_system_config`\u3001`configure_chief`\u3001`configure_agent`\uFF08role_label\u3001role:"custom"\u3001system_prompt\u3001engine/model\u3001model_configs \u4E3B\u5907\u3001auto_fallback\uFF1Bavatar \u7559\u7A7A\u81EA\u52A8\u5206\u914D\uFF1Bmax_turns 0=\u4E0D\u9650\u6216 1\u20132000\uFF0C\u5B9E\u9645\u4E0A\u9650\u4EE5\u5BBF\u4E3B config.yaml agent.max_turns \u4E3A\u51C6\uFF09\u3001`delete_agent`\u3001`configure_project`\uFF08display_name\u3001accent\uFF09\u3001`import_github_project`\u3001`list_memories`\u3001`manage_memory`\u3002\u7528\u6237\u8981\u5EFA Agent\u3001\u8C03\u6A21\u578B / \u56DE\u9000\u94FE / \u601D\u8003\u7B49\u7EA7 / \u7AE0\u7A0B / \u522B\u540D / GitHub \u7ED1\u5B9A / \u5E76\u53D1 / \u8BB0\u5FC6 \u2192 \u7ACB\u5373\u8C03\u7528\uFF0C\u56DE\u62A5\u6539\u4E86\u54EA\u4E9B\u5B57\u6BB5\u3002',
+    '5. \u914D\u7F6E\uFF1A`get_system_config`\u3001`configure_chief`\u3001`configure_agent`\uFF08role_label\u3001role:"custom"\u3001system_prompt\u3001engine/model\u3001model_configs\u3001auto_fallback\uFF1Bavatar \u7559\u7A7A\u81EA\u52A8\u5206\u914D\uFF1Bmax_turns 0=\u4E0D\u9650\u6216 1\u20132000\uFF0C\u5BBF\u4E3B agent.max_turns \u4E3A\u51C6\uFF09\u3001`delete_agent`\u3001`release_agent_cooldown`\u3001`configure_project`\uFF08display_name\u3001accent\uFF09\u3001`import_github_project`\u3001`list_memories`\u3001`manage_memory`\u3002\u7528\u6237\u8981\u5EFA Agent\u3001\u8C03\u6A21\u578B / \u56DE\u9000\u94FE / \u601D\u8003\u7B49\u7EA7 / \u7AE0\u7A0B / \u522B\u540D / GitHub \u7ED1\u5B9A / \u5E76\u53D1 / \u8BB0\u5FC6 \u2192 \u7ACB\u5373\u8C03\u7528\uFF0C\u56DE\u62A5\u6539\u4E86\u54EA\u4E9B\u5B57\u6BB5\u3002',
     "6. \u7528\u6237\u4E0A\u4F20\u6587\u4EF6\u6216\u7528 `@AgentName` \u2192 \u8BFB\u9644\u5E26\u7684\u672C\u5730\u8DEF\u5F84\uFF1B\u6D3E\u5DE5\u4E0E\u914D\u7F6E\u6309\u5176\u70B9\u540D\u7684 Agent\u3002",
     "7. autopilot \u5F00\u4E14\u9879\u76EE\u5141\u8BB8 auto-merge \u2192 \u6838\u9A8C\u540E\u53EF\u81EA\u884C confirm_plan / merge_build\uFF1BNEVER bypass a locked deployment redline or unanswered human question.",
     "8. \u56DE\u590D\u7B80\u6D01\u3001\u636E\u5B9E\u3001Markdown\u3002",
@@ -20214,8 +20512,8 @@ async function probeSqlite() {
 function readRepoGuidelines(worktreePath, maxChars = 2400) {
   if (!worktreePath) return "";
   for (const fname of ["AGENTS.md", "CLAUDE.md"]) {
-    const p2 = join7(worktreePath, fname);
-    if (existsSync8(p2)) {
+    const p2 = join8(worktreePath, fname);
+    if (existsSync9(p2)) {
       try {
         const raw = readFileSync5(p2, "utf8").trim();
         if (raw.length > maxChars) {
@@ -20409,13 +20707,13 @@ var REVIEW_VERDICT_NUDGE = [
   "\u672C\u6761\u56DE\u590D\u91CC\u53EA\u5199\u8FD9\u4E00\u884C\u7ED3\u8BBA\uFF0C\u4E0D\u8981\u518D\u5F15\u7528\u6216\u590D\u8FF0\u53E6\u4E00\u79CD\u7ED3\u8BBA\u884C\uFF1A\u4E24\u79CD\u7ED3\u8BBA\u884C\u540C\u65F6\u51FA\u73B0\u65F6\u5E73\u53F0\u4E0D\u4F1A\u8BB0\u4E3A\u901A\u8FC7\u3002"
 ].join("\n");
 function readHostHermesMaxTurns(profile = "default") {
-  const base = String(process.env.HERMES_HOME || "").trim() || join7(homedir5(), ".hermes");
+  const base = String(process.env.HERMES_HOME || "").trim() || join8(homedir5(), ".hermes");
   const candidates = [
-    join7(base, "profiles", String(profile || "default"), "config.yaml"),
-    join7(base, "config.yaml")
+    join8(base, "profiles", String(profile || "default"), "config.yaml"),
+    join8(base, "config.yaml")
   ];
   for (const p2 of candidates) {
-    if (!existsSync8(p2)) continue;
+    if (!existsSync9(p2)) continue;
     try {
       const raw = readFileSync5(p2, "utf8");
       const block = raw.match(/(?:^|\n)agent:\s*\n([\s\S]*?)(?:\n[a-zA-Z0-9_-]+:|\s*$)/);
@@ -20442,8 +20740,8 @@ function isPathInside(targetPath, parentDir) {
 function sanitizeChatAttachments(rawList, dataDir) {
   if (!Array.isArray(rawList) || !rawList.length) return [];
   const allowedRoots = [
-    resolve3(join7(dataDir, "uploads")),
-    resolve3(join7(homedir5(), ".hermes-web-ui", "upload"))
+    resolve3(join8(dataDir, "uploads")),
+    resolve3(join8(homedir5(), ".hermes-web-ui", "upload"))
   ];
   if (process.env.UPLOAD_DIR) allowedRoots.push(resolve3(process.env.UPLOAD_DIR));
   const clean2 = [];
@@ -20453,10 +20751,10 @@ function sanitizeChatAttachments(rawList, dataDir) {
     if (!rawPath) continue;
     const absPath = resolve3(rawPath);
     const allowed = allowedRoots.some((root) => isPathInside(absPath, root));
-    if (!allowed || !existsSync8(absPath)) continue;
+    if (!allowed || !existsSync9(absPath)) continue;
     let size = Number(item.size || 0);
     try {
-      const st = statSync3(absPath);
+      const st = statSync4(absPath);
       if (!st.isFile()) continue;
       if (!size) size = st.size;
     } catch {
@@ -20526,9 +20824,9 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
   const disposeController = new AbortController();
   const inflightMerges = /* @__PURE__ */ new Set();
   const db = guardDisposedDb(hostDb, () => disposed);
-  const worktreesDir = join7(dataDir, "worktrees");
-  const uploadsDir = join7(dataDir, "uploads");
-  const chiefWorkspaceDir = join7(dataDir, "chief-workspace");
+  const worktreesDir = join8(dataDir, "worktrees");
+  const uploadsDir = join8(dataDir, "uploads");
+  const chiefWorkspaceDir = join8(dataDir, "chief-workspace");
   const testGateTimeoutMs = Number(config.testGateTimeoutMs) || 18e4;
   const settlingTodos = /* @__PURE__ */ new Set();
   const repeatReviewSettles = /* @__PURE__ */ new Map();
@@ -20739,8 +21037,8 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
   function ensureChiefWorkspace() {
     try {
       mkdirSync4(chiefWorkspaceDir, { recursive: true });
-      const readmePath = join7(chiefWorkspaceDir, "CHIEF-GOVERNANCE-HUB.md");
-      if (!existsSync8(readmePath)) {
+      const readmePath = join8(chiefWorkspaceDir, "CHIEF-GOVERNANCE-HUB.md");
+      if (!existsSync9(readmePath)) {
         writeFileSync2(
           readmePath,
           "# Ekko ToDo Chief Governance Hub\n\nThis directory is the isolated orchestration workspace for Chief.\nChief does NOT hold direct write access to project repositories.\nUse `ekko-todo` MCP tools (`inspect_project_repo`, `create_todo`, `run_build`, `run_review`, `merge_build`) to inspect repositories and dispatch work to dedicated Worker Agents in isolated Git worktrees.\n",
@@ -21202,10 +21500,10 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     }
     const ext = extname(rawName);
     const safeExt = /^\.[A-Za-z0-9]{1,20}$/.test(ext) ? ext : "";
-    const dir = join7(uploadsDir, profile);
+    const dir = join8(uploadsDir, profile);
     mkdirSync4(dir, { recursive: true });
     const storedName = `${randomBytes2(8).toString("hex")}${safeExt}`;
-    const fullPath = join7(dir, storedName);
+    const fullPath = join8(dir, storedName);
     writeFileSync2(fullPath, buf);
     const type = isImageAttachment(rawName, mediaType) ? "image" : "file";
     return {
@@ -21486,6 +21784,51 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     const mismatch = todoTopicMismatch(userId, profile, todo);
     return mismatch ? { ...out, topicProjectMismatch: mismatch } : out;
   }
+  const DOCUMENT_TITLE_SUFFIX = { plan: "\uFF08\u65B9\u6848\uFF09", deliverable: "", report: "\uFF08\u6536\u5C3E\u62A5\u544A\uFF09", review: "\uFF08\u5BA1\u67E5\uFF09", draft: "\uFF08\u8349\u7A3F\uFF09" };
+  function archiveDocument({ userId, profile, todo, kind, text, agentId }) {
+    try {
+      const body = String(text || "");
+      if (!todo?.id || !body.trim()) return null;
+      const who = agentId === void 0 ? todo.agentId || "" : String(agentId || "");
+      const agent = who ? db.getAgent(userId, profile, who) : null;
+      const base = String(todo.title || "").trim() || `#${todo.number || ""}`;
+      const project = todo.projectId ? db.getProject(userId, profile, todo.projectId) : null;
+      const baseDir = pickDocumentBaseDir({ text: body, repoPath: project?.repoPath || "", worktreePath: todo.worktreePath || "" });
+      return db.upsertDocument(userId, profile, {
+        baseDir,
+        todoId: todo.id,
+        projectId: todo.projectId || "",
+        agentId: who,
+        agentName: agent?.name || "",
+        kind,
+        title: `${base}${DOCUMENT_TITLE_SUFFIX[kind] ?? ""}`,
+        text: body
+      });
+    } catch (err) {
+      log?.warn?.("Library archive failed (the card is not affected)", { todoId: todo?.id, kind, error: err?.message || String(err) });
+      return null;
+    }
+  }
+  const DRAFT_MIN_CHARS = 200;
+  function listDocuments(run, input = {}) {
+    const { userId, profile } = run.identity;
+    return db.listDocumentsPage(userId, profile, input || {});
+  }
+  function getDocumentView(run, { id }) {
+    const { userId, profile } = run.identity;
+    const document2 = db.getDocument(userId, profile, id);
+    if (!document2) throw new Error(`Document not found: ${id}`);
+    const todo = document2.todoId ? db.getTodo(userId, profile, document2.todoId) : null;
+    if (document2.baseDir && todo?.worktreePath) {
+      const project = todo.projectId ? db.getProject(userId, profile, todo.projectId) : null;
+      document2.baseDir = effectiveDocumentBaseDir({ baseDir: document2.baseDir, repoPath: project?.repoPath || "", worktreePath: todo.worktreePath });
+    }
+    return { document: document2, card: todo ? { exists: true, phase: todo.phase, title: todo.title || "" } : { exists: false } };
+  }
+  function deleteDocumentEntry(run, { id }) {
+    const { userId, profile } = run.identity;
+    return { deleted: db.deleteDocument(userId, profile, id) };
+  }
   function buildTerminalTodoSummaryView(td, userId, profile, topicProjectIds) {
     const scalar = buildTodoScalarViewForStub(td, userId, profile, topicProjectIds);
     scalar.createdBy = td.createdBy || "chief";
@@ -21585,7 +21928,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
   }
   function buildAgentsView(userId, profile, liveEngines) {
     return db.ensureDefaultAgents(userId, profile, liveEngines).map((a) => {
-      const view = { ...a, cooldowns: db.listAgentCooldowns(a.id) };
+      const view = { ...a, cooldowns: annotateCooldowns(db.listAgentCooldowns(a.id), a) };
       if (String(a.id || "").length > MAX_AGENT_REF_CHARS) {
         view.id = clampText(a.id, MAX_AGENT_REF_CHARS);
         view.trimmedFields = ["id"];
@@ -21992,7 +22335,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
       const baseDir = String(input.cloneParentDir || input.repoPath || "").trim();
       if (!baseDir) throw new Error("\u8BF7\u9009\u62E9\u514B\u9686\u76EE\u6807\u76EE\u5F55");
       const repoFolderName = parsed?.repo || String(input.name || "repo").replace(/[^a-zA-Z0-9._-]/g, "-");
-      const targetPath = input.useExactPath ? baseDir : join7(baseDir, repoFolderName);
+      const targetPath = input.useExactPath ? baseDir : join8(baseDir, repoFolderName);
       const storedGh = db.getGithubToken(userId, profile);
       inspected = await cloneGithubRepo({
         githubRepo: parsed?.nameWithOwner || input.githubRepo || "",
@@ -22108,11 +22451,59 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     emitUpdated(run, `agent.saved:${agent.id}`);
     return { agent, state: await getSnapshot(run) };
   }
-  async function clearAgentCooldowns(run, agentId) {
+  function releaseAgentCooldowns(run, agentId, configId = "") {
     const { userId, profile } = run.identity;
-    db.clearAgentCooldowns(agentId, userId, profile);
-    emitUpdated(run, `agent.cooldowns_cleared:${agentId}`);
+    const storedId = db.resolveAgentId(userId, profile, agentId);
+    const agent = storedId ? db.getAgent(userId, profile, storedId) : null;
+    if (!agent) {
+      if (configId) db.clearConfigCooldown(agentId, configId, userId, profile);
+      else db.clearAgentCooldowns(agentId, userId, profile);
+      emitUpdated(run, `agent.cooldowns_cleared:${agentId}`);
+      return { agent: null, released: [] };
+    }
+    const now = Date.now();
+    const records = annotateCooldowns(db.listAgentCooldowns(agent.id), agent).filter((cd) => !configId || cd.configId === configId);
+    if (configId) db.clearConfigCooldown(agent.id, configId, userId, profile);
+    else db.clearAgentCooldowns(agent.id, userId, profile);
+    const { configs } = resolveActiveConfig(agent);
+    const released = records.map((cd) => {
+      const index = configs.findIndex((c3) => c3.id === cd.configId);
+      return {
+        configId: cd.configId,
+        label: index >= 0 ? formatConfigLabel(configs[index], index) : cd.configId,
+        category: cd.category || "",
+        untilMs: cd.untilMs,
+        wasCooling: cd.untilMs > now
+      };
+    });
+    if (released.length) {
+      log?.info?.(`\u5DF2\u89E3\u9664 Agent\u300C${agent.name}\u300D\u7684\u51B7\u5374\u8BB0\u5F55\uFF1A${released.map((r2) => r2.label).join("\u3001")}`, { agentId: agent.id, configId: configId || "" });
+    }
+    emitUpdated(run, configId ? `agent.cooldown_cleared:${agent.id}:${configId}` : `agent.cooldowns_cleared:${agent.id}`);
+    return { agent, released };
+  }
+  async function clearAgentCooldowns(run, agentId, configId = "") {
+    releaseAgentCooldowns(run, agentId, configId);
     return getSnapshot(run);
+  }
+  function releaseCooldownOnSuccess(userId, profile, { agentId = "", configId = "", todoId = "", topicId = "", prefix = "" } = {}) {
+    try {
+      if (!agentId || !configId) return false;
+      const agent = db.getAgent(userId, profile, agentId);
+      if (!agent) return false;
+      if (!db.listAgentCooldowns(agent.id).some((cd) => cd.configId === configId)) return false;
+      if (!db.clearConfigCooldown(agent.id, configId, userId, profile)) return false;
+      const { configs } = resolveActiveConfig(agent);
+      const index = configs.findIndex((c3) => c3.id === configId);
+      const label = index >= 0 ? formatConfigLabel(configs[index], index) : configId;
+      const line = `${prefix}\u672C\u8F6E ${label} \u6210\u529F\uFF0C\u89E3\u9664\u5176\u51B7\u5374\u8BB0\u5F55`;
+      if (todoId) db.appendTimeline(userId, profile, todoId, line, "failover");
+      if (topicId) db.addTopicMessage(userId, profile, topicId, { kind: "system", text: line, progressNotice: line });
+      return true;
+    } catch (err) {
+      log?.warn?.("Releasing the cooldown of a successful config failed", { agentId, configId, error: err?.message || String(err) });
+      return false;
+    }
   }
   async function removeAgent(run, agentId) {
     const { userId, profile } = run.identity;
@@ -22264,7 +22655,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
       ...input.defaultCloneRoot !== void 0 ? { defaultCloneRoot: input.defaultCloneRoot } : {},
       ...input.charter !== void 0 ? { charter: input.charter } : {}
     };
-    const hasAgentPatch = input.engine !== void 0 || input.mode !== void 0 || input.provider !== void 0 || input.model !== void 0 || input.apiMode !== void 0 || input.baseUrl !== void 0 || input.customModel !== void 0 || input.reasoningEffort !== void 0 || input.modelConfigs !== void 0 || input.autoFallback !== void 0 || input.memoryEnabled !== void 0 || input.systemPrompt !== void 0;
+    const hasAgentPatch = input.engine !== void 0 || input.mode !== void 0 || input.provider !== void 0 || input.model !== void 0 || input.apiMode !== void 0 || input.baseUrl !== void 0 || input.customModel !== void 0 || input.reasoningEffort !== void 0 || input.modelConfigs !== void 0 || input.autoFallback !== void 0 || input.modelCooldownMinutes !== void 0 || input.quotaCooldownMinutes !== void 0 || input.memoryEnabled !== void 0 || input.systemPrompt !== void 0;
     const agentInputFor = (chief2) => {
       const { modelConfigs: _existingConfigs, cooldowns: _cd, ...chiefRest } = chief2;
       return {
@@ -22279,6 +22670,8 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
         ...input.reasoningEffort !== void 0 ? { reasoningEffort: input.reasoningEffort } : {},
         ...input.modelConfigs !== void 0 ? { modelConfigs: input.modelConfigs } : {},
         ...input.autoFallback !== void 0 ? { autoFallback: Boolean(input.autoFallback) } : {},
+        ...input.modelCooldownMinutes !== void 0 ? { modelCooldownMinutes: input.modelCooldownMinutes } : {},
+        ...input.quotaCooldownMinutes !== void 0 ? { quotaCooldownMinutes: input.quotaCooldownMinutes } : {},
         ...input.memoryEnabled !== void 0 ? { memoryEnabled: Boolean(input.memoryEnabled) } : {},
         ...input.systemPrompt !== void 0 ? { systemPrompt: input.systemPrompt } : {}
       };
@@ -22720,9 +23113,24 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     if (settings.chiefStrictOrchestration !== false) {
       await snapshotProjectFingerprintsForAudit(userId, profile, topic.id);
     }
-    let { config: activeCfg, index: cfgIdx } = resolveActiveConfig(chiefAgent, topic.activeConfigId);
+    const chiefCooldownMs = agentCooldownMs(chiefAgent);
+    const chiefPick = pickStartConfig({
+      agent: chiefAgent,
+      preferredConfigId: topic.activeConfigId,
+      cooldowns: db.listAgentCooldowns(chiefAgent.id),
+      cooldownMs: chiefCooldownMs
+    });
+    let { config: activeCfg, index: cfgIdx } = chiefPick;
     let sessionId = topic.chiefSessionId;
     let needFreshSession = forceNewSession;
+    if (chiefPick.reason === "skipped") {
+      const notice = describeStartPick(chiefPick, chiefCooldownMs);
+      db.addTopicMessage(userId, profile, topic.id, { kind: "system", text: notice, progressNotice: notice });
+      if (topic.chiefSessionId && topic.activeConfigId && topic.activeConfigId !== activeCfg.id) {
+        sessionId = "";
+        needFreshSession = true;
+      }
+    }
     const capChiefCfg = (cfg) => settings.chiefStrictOrchestration !== false && settings.chiefEffortCap ? { ...cfg, reasoningEffort: capReasoningEffort(cfg.reasoningEffort, settings.chiefEffortCap) } : cfg;
     let rotation = null;
     let promptForRun = promptText;
@@ -22801,7 +23209,8 @@ ${promptText}`;
         const next = selectNextFallbackConfig({
           agent: chiefAgent,
           failedConfigId: activeCfg.id,
-          cooldowns: db.listAgentCooldowns(chiefAgent.id)
+          cooldowns: db.listAgentCooldowns(chiefAgent.id),
+          cooldownMs: agentCooldownMs(chiefAgent)
         });
         if (!next) {
           const readable = readableLaunchFailure(errText);
@@ -23379,6 +23788,14 @@ ${w2.text}`).join("\n\n")}`;
       return !hasCalls && isHostEmptyPlaceholder(last.content);
     }
     return false;
+  }
+  async function chiefTurnReplied(run, sessionId) {
+    const res = await safeHostSessionCall(run?.host, "messages", [sessionId, { limit: 6 }], null);
+    const list = extractHostList(res, ["messages", "items", "data"]);
+    const last = list[list.length - 1];
+    if (last?.role !== "assistant") return false;
+    const text = typeof last.content === "string" ? last.content : extractTextFromContent(last.content);
+    return Boolean(String(text || "").trim()) && !isHostEmptyPlaceholder(last.content);
   }
   async function handleChiefBusyPoll(run, matchedTopic, sessionId, turnStartedAt) {
     const key = `${sessionId}:${turnStartedAt}`;
@@ -24856,7 +25273,8 @@ ${w2.text}`).join("\n\n")}`;
       const next = selectNextFallbackConfig({
         agent: chiefAgent,
         failedConfigId: failedCfg.id,
-        cooldowns: db.listAgentCooldowns(chiefAgent.id)
+        cooldowns: db.listAgentCooldowns(chiefAgent.id),
+        cooldownMs: agentCooldownMs(chiefAgent)
       });
       if (next) {
         const lastHuman = [...topic.messages].reverse().find((m3) => m3.kind === "human");
@@ -25218,7 +25636,7 @@ ${w2.text}`).join("\n\n")}`;
     const held = todoWriteLocks.get(seen.id);
     return Boolean(held) && clock() - Number(held.acquiredAt || 0) < TODO_WRITE_LOCK_TTL_MS;
   }
-  async function startBuild(run, { todoId, agentId, configId, withPlan, extraMessage, instructionKind = "", fresh = false, forceNewSession = false, idleNudge = false }) {
+  async function startBuild(run, { todoId, agentId, configId, explicitConfig = false, withPlan, extraMessage, instructionKind = "", fresh = false, forceNewSession = false, idleNudge = false }) {
     const { userId, profile } = run.identity;
     let todo = db.getTodo(userId, profile, todoId);
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
@@ -25233,7 +25651,7 @@ ${w2.text}`).join("\n\n")}`;
     startingTodos.add(todoId);
     const launchStartedAt = Date.now();
     try {
-      return await startBuildInner(run, { userId, profile, todo, agentId, configId, withPlan, extraMessage, instructionKind, fresh, forceNewSession, writeLock, idleNudge });
+      return await startBuildInner(run, { userId, profile, todo, agentId, configId, explicitConfig, withPlan, extraMessage, instructionKind, fresh, forceNewSession, writeLock, idleNudge });
     } finally {
       startingTodos.delete(todoId);
       dropTodoWriteLock(todoId, writeLock);
@@ -25241,7 +25659,7 @@ ${w2.text}`).join("\n\n")}`;
       warnSlowLaunch("worker run", launchStartedAt, { todoId });
     }
   }
-  async function startBuildInner(run, { userId, profile, todo, agentId, configId, withPlan, extraMessage, instructionKind = "", fresh = false, forceNewSession = false, writeLock, idleNudge = false }) {
+  async function startBuildInner(run, { userId, profile, todo, agentId, configId, explicitConfig = false, withPlan, extraMessage, instructionKind = "", fresh = false, forceNewSession = false, writeLock, idleNudge = false }) {
     const project = db.getProject(userId, profile, todo.projectId);
     if (!project) throw new Error(`Project not found: ${todo.projectId}`);
     if (todo.buildSessionId && !fresh && !forceNewSession && !extraMessage && ["building", "failed", "queued", "todo"].includes(todo.phase)) {
@@ -25347,7 +25765,15 @@ ${w2.text}`).join("\n\n")}`;
       baseBranch: project.defaultBranch
     });
     const effectiveWithPlan = withPlan !== void 0 ? Boolean(withPlan) : Boolean(todo.withPlan);
-    let { config: activeCfg, index: cfgIdx } = resolveActiveConfig(assignedAgent, configId || todo.activeConfigId);
+    const buildCooldownMs = agentCooldownMs(assignedAgent);
+    const buildPick = pickStartConfig({
+      agent: assignedAgent,
+      preferredConfigId: configId || todo.activeConfigId,
+      explicit: Boolean(explicitConfig && configId),
+      cooldowns: db.listAgentCooldowns(assignedAgent.id),
+      cooldownMs: buildCooldownMs
+    });
+    let { config: activeCfg, index: cfgIdx } = buildPick;
     let needFreshSession = forceNewSession || fresh || todo.engine && todo.engine !== activeCfg.engine;
     let roundBase = null;
     for (let attempt = 0; attempt < 2 && !roundBase; attempt += 1) {
@@ -25414,6 +25840,7 @@ ${w2.text}`).join("\n\n")}`;
       }
     });
     if (!roundBase) db.appendTimeline(userId, profile, todo.id, "\u672C\u8F6E\u65E0\u6CD5\u786E\u5B9A\u57FA\u7EBF\uFF0C\u8DF3\u8FC7\u4EA7\u51FA\u6821\u9A8C", "orchestrator");
+    if (buildPick.reason && buildPick.reason !== "all-cooling") db.appendTimeline(userId, profile, todo.id, describeStartPick(buildPick, buildCooldownMs), "failover");
     const memories = assignedAgent.memoryEnabled ? collectRelevantMemories(userId, profile, { projectId: project.id, agentId: assignedAgent.id }) : [];
     const repoGuidelines = readRepoGuidelines(wt.worktreePath);
     let instructionText = extraMessage ? String(extraMessage) : "";
@@ -25484,7 +25911,8 @@ ${w2.text}`).join("\n\n")}`;
         const next = selectNextFallbackConfig({
           agent: assignedAgent,
           failedConfigId: activeCfg.id,
-          cooldowns: db.listAgentCooldowns(assignedAgent.id)
+          cooldowns: db.listAgentCooldowns(assignedAgent.id),
+          cooldownMs: agentCooldownMs(assignedAgent)
         });
         if (!next) {
           db.updateTodo(userId, profile, todo.id, { phase: "failed", gateOwner: "human", gateKind: "failed", lastError: `\u4E3B\u5907\u6A21\u578B\u5747\u5931\u8D25\uFF1A${errText}` });
@@ -25641,7 +26069,10 @@ ${w2.text}`).join("\n\n")}`;
     const fresh = db.getTodo(userId, profile, todo.id);
     const agents = db.listAgents(userId, profile);
     const reviewer = agents.find((a) => a.id === (reviewerAgentId || fresh.reviewerId || project.reviewerAgentId)) || agents.find((a) => a.role === "reviewer") || agents.find((a) => a.id !== fresh.agentId) || agents[0];
-    const { config: revCfg } = resolveActiveConfig(reviewer);
+    const reviewCooldownMs = agentCooldownMs(reviewer);
+    const reviewPick = pickStartConfig({ agent: reviewer, cooldowns: db.listAgentCooldowns(reviewer.id), cooldownMs: reviewCooldownMs });
+    const revCfg = reviewPick.config;
+    if (reviewPick.reason) db.appendTimeline(userId, profile, todo.id, `\u5BA1\u67E5\uFF1A${describeStartPick(reviewPick, reviewCooldownMs)}`, "failover");
     const sessionId = await ensureSessionForConfig(run, {
       existingSessionId: fresh.reviewSessionId,
       title: `[Ekko ToDo \u5BA1\u67E5 #${fresh.number}] ${fresh.title}`,
@@ -25900,6 +26331,8 @@ ${tail}`;
         ...handback ? { workerReport: text.slice(0, WORKER_REPORT_MAX) } : {}
       }
     });
+    archiveDocument({ userId, profile, todo, kind: "deliverable", text });
+    releaseCooldownOnSuccess(userId, profile, { agentId: todo.agentId, configId: todo.activeConfigId, todoId: todo.id });
     if (handback) {
       db.appendTimeline(userId, profile, todo.id, handback === "merged" ? `\u5206\u652F\u5DF2\u5408\u5E76\u8FDB ${project.defaultBranch || "main"}\uFF0C\u672C\u8F6E\u662F\u56DE\u7B54\u95EE\u9898\uFF0C\u4E0D\u9700\u8981\u65B0\u63D0\u4EA4\uFF08\u56DE\u590D ${text.length} \u5B57\uFF09\uFF0C\u4EA4\u9A8C\u6536` : `\u672C\u8F6E\u6CA1\u6709\u65B0\u63D0\u4EA4\uFF0C\u6267\u884C\u65B9\u7ED9\u51FA\u4E86\u5E26\u4F9D\u636E\u7684\u8BF4\u660E\uFF08${text.length} \u5B57\uFF09\uFF0C\u4EA4\u9A8C\u6536\uFF1A\u786E\u8BA4\u4E0D\u9700\u8981\u6539\u4EE3\u7801\u5C31\u300C\u9A8C\u6536\u5B8C\u6210\u300D\uFF0C\u9700\u8981\u6539\u5C31\u300C\u9000\u56DE\u4FEE\u6539\u300D`, "builder");
       const handed = db.getTodo(userId, profile, todo.id);
@@ -25925,6 +26358,9 @@ ${tail}`;
       const preview = turnOutput.replace(/\s+/g, " ").slice(0, 160);
       db.appendTimeline(userId, profile, todo.id, `\u672C\u8F6E\u672A\u6539\u4EE3\u7801\uFF0C\u4F46\u7559\u4E0B\u4E86 ${turnOutput.length} \u5B57\u6587\u5B57\u8F93\u51FA\uFF08\u300C${preview}${turnOutput.length > 160 ? "\u2026" : ""}\u300D\uFF0C\u5168\u6587\u89C1\u6267\u884C\u5BF9\u8BDD\uFF09\u3002\u5982\u679C\u8FD9\u5F20\u5361\u672C\u6765\u5C31\u662F\u8C03\u7814/\u65B9\u6848\uFF0C\u8BF7\u628A\u7C7B\u578B\u6539\u4E3A\u300C\u8C03\u7814 / \u65B9\u6848\u300D(kind=question) \u540E\u91CD\u6D3E\uFF0C\u6587\u5B57\u6210\u679C\u4F1A\u76F4\u63A5\u4EA4\u4ED8\u9A8C\u6536`, "failover");
     }
+    if (hasTextDeliverable(turnOutput) && String(turnOutput).replace(/\s+/g, "").length >= DRAFT_MIN_CHARS) {
+      archiveDocument({ userId, profile, todo, kind: "draft", text: turnOutput });
+    }
     let failText = idleText;
     let rerunNotStarted = false;
     if (!stopped && assignedAgent && assignedAgent.autoFallback && retries < MAX_IDLE_RETRIES) {
@@ -25932,7 +26368,8 @@ ${tail}`;
       const next = selectNextFallbackConfig({
         agent: assignedAgent,
         failedConfigId: idleCfg.id,
-        cooldowns: db.listAgentCooldowns(assignedAgent.id)
+        cooldowns: db.listAgentCooldowns(assignedAgent.id),
+        cooldownMs: agentCooldownMs(assignedAgent)
       });
       if (next) {
         db.recordConfigFailure(assignedAgent.id, idleCfg.id, IDLE_CLASSIFIED.category, idleText);
@@ -26187,7 +26624,7 @@ ${tail}`;
         } else if (verdict === "inconclusive" && inconclusiveRetries < MAX_REVIEW_INCONCLUSIVE_RETRIES) {
           try {
             const reviewer = todo.reviewerId ? db.getAgent(userId, profile, todo.reviewerId) : null;
-            const revCfg = reviewer ? resolveActiveConfig(reviewer).config : null;
+            const revCfg = reviewer ? pickStartConfig({ agent: reviewer, cooldowns: db.listAgentCooldowns(reviewer.id) }).config : null;
             const launched = await launchSessionRun(run, sessionId, REVIEW_VERDICT_NUDGE, {
               wait: false,
               workspace: todo.worktreePath || project.repoPath,
@@ -26258,12 +26695,23 @@ ${tail}`;
           },
           lastError: failedReviewText
         });
+        if (workerOutput) {
+          const verdictLabel = { approved: "\u901A\u8FC7", changes_requested: "\u9700\u4FEE\u6539", inconclusive: "\u672A\u7ED9\u51FA\u7ED3\u8BBA", review_failed: "\u5BA1\u67E5\u8FD0\u884C\u5931\u8D25" }[verdict] || verdict;
+          archiveDocument({ userId, profile, todo, kind: "review", agentId: todo.reviewerId || "", text: `**\u5BA1\u67E5\u7ED3\u8BBA\uFF1A${verdictLabel}**
+
+${workerOutput}` });
+        }
         if (verdict === "review_failed") {
           db.appendTimeline(userId, profile, todo.id, `\u5BA1\u67E5\u8FD0\u884C\u5931\u8D25\uFF1A${clipWorkerError(failedReviewText)}\uFF08\u6CA1\u6709\u5BA1\u67E5\u7ED3\u8BBA\uFF0C\u9700\u8981\u4EBA\u5DE5\u5224\u65AD\u6216\u91CD\u6D3E\u5BA1\u67E5\uFF09`, "system");
         } else if (verdict === "inconclusive") {
           db.appendTimeline(userId, profile, todo.id, inconclusiveLine, "system");
         } else {
           db.appendTimeline(userId, profile, todo.id, `\u72EC\u7ACB\u5BA1\u67E5\u7ED3\u8BBA\uFF1A${verdict === "approved" ? "\u901A\u8FC7" : "\u9700\u4FEE\u6539"}`, "reviewer");
+          const verdictReviewer = todo.reviewerId ? db.getAgent(userId, profile, todo.reviewerId) : null;
+          if (verdictReviewer) {
+            const usedCfg = pickStartConfig({ agent: verdictReviewer, cooldowns: db.listAgentCooldowns(verdictReviewer.id) }).config;
+            releaseCooldownOnSuccess(userId, profile, { agentId: verdictReviewer.id, configId: usedCfg?.id, todoId: todo.id, prefix: "\u5BA1\u67E5\uFF1A" });
+          }
         }
         if (reviewDrift) {
           db.appendTimeline(userId, profile, todo.id, `\u8B66\u544A\uFF1A\u5BA1\u67E5\u671F\u95F4\u5DE5\u4F5C\u6811\u88AB\u6539\u52A8\uFF08${reviewDrift.slice(0, REVIEW_DRIFT_MAX)}\uFF09\u3002\u672C\u6B21\u5BA1\u67E5\u7ED3\u8BBA\u4E0D\u80FD\u76F4\u63A5\u7528\u4E8E\u5408\u5E76\uFF0C\u8BF7\u63D0\u4EA4\u6539\u52A8\u540E\u91CD\u65B0\u6D3E\u53D1\u5BA1\u67E5`, "system");
@@ -26315,7 +26763,8 @@ ${tail}`;
           const next = selectNextFallbackConfig({
             agent: assignedAgent,
             failedConfigId: failedCfg.id,
-            cooldowns: db.listAgentCooldowns(assignedAgent.id)
+            cooldowns: db.listAgentCooldowns(assignedAgent.id),
+            cooldownMs: agentCooldownMs(assignedAgent)
           });
           if (next) {
             const hist = [...todo.fallbackHistory || [], {
@@ -26594,6 +27043,8 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
           evidence: { ...evidencePatch, ...productiveReset() }
         });
         db.appendTimeline(userId, profile, todo.id, "\u5B9E\u65BD\u65B9\u6848\u5DF2\u751F\u6210\uFF0C\u7B49\u5F85\u786E\u8BA4", "builder");
+        if (workerOutput) archiveDocument({ userId, profile, todo, kind: "plan", text: workerOutput });
+        releaseCooldownOnSuccess(userId, profile, { agentId: todo.agentId, configId: todo.activeConfigId, todoId: todo.id });
         const settled3 = db.getTodo(userId, profile, todo.id);
         await maybeWakeChief(run, userId, profile, settled3, project, "plan_ready");
         emitUpdated(run, `todo.plan.ready:${todo.id}`);
@@ -26619,6 +27070,16 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
         `\u6784\u5EFA\u5B8C\u6210\uFF08${snap ? `${snap.filesChanged} \u6587\u4EF6 +${snap.additions}/-${snap.deletions}` : "\u65E0\u53D8\u66F4"}${testGate ? ` \xB7 \u6D4B\u8BD5 rc=${testGate.exitCode}` : ""}\uFF09`,
         "gate"
       );
+      if (deliverableNote) archiveDocument({ userId, profile, todo, kind: "deliverable", text: deliverableNote });
+      if (evidencePatch.workerReport) archiveDocument({ userId, profile, todo, kind: "report", text: evidencePatch.workerReport });
+      {
+        const baseSha = String(todo.evidence?.roundBaseSha || "");
+        const baseTree = String(todo.evidence?.roundBaseTree || "");
+        const moved = Boolean(snap && baseSha && baseTree && snap.headSha && snap.worktreeTreeSha) && (snap.headSha !== baseSha || snap.worktreeTreeSha !== baseTree);
+        if (moved || deliverableNote) {
+          releaseCooldownOnSuccess(userId, profile, { agentId: todo.agentId, configId: todo.activeConfigId, todoId: todo.id });
+        }
+      }
       const settled2 = db.getTodo(userId, profile, todo.id);
       await maybeWakeChief(run, userId, profile, settled2, project, "build_completed");
       emitUpdated(run, `todo.build.settled:${todo.id}`);
@@ -27883,7 +28344,7 @@ Fix the issues in the worktree and re-run tests.`,
   }
   function isExistingDirectory(path2) {
     try {
-      return statSync3(path2).isDirectory();
+      return statSync4(path2).isDirectory();
     } catch {
       return false;
     }
@@ -27959,7 +28420,7 @@ Fix the issues in the worktree and re-run tests.`,
         return false;
       }
       await removeWorktree({ repoPath: project.repoPath, worktreePath: todo.worktreePath, branchName: todo.branch, deleteBranch: false });
-      if (existsSync8(todo.worktreePath)) return false;
+      if (existsSync9(todo.worktreePath)) return false;
       if (!stillOwnsWrite(todoId, lock)) {
         discardStaleWrite(run, userId, profile, todoId, `\u5DE5\u4F5C\u6811\u6E05\u7406\uFF1A${todo.worktreePath} \u5DF2\u5220\u9664\u4F46\u672A\u8BB0\u5165\u5361\u7247\uFF0C\u5206\u652F\u4FDD\u7559`);
         return false;
@@ -28617,8 +29078,13 @@ Fix the issues in the worktree and re-run tests.`,
           if (await chiefTurnEndedWithoutReply(run, sessionId)) {
             const msg = `${CHIEF_EMPTY_REPLY_PREFIX}${job.model ? `\uFF08${job.model}\uFF09` : ""}\uFF0C\u672C\u8F6E\u6CA1\u6709\u7ED3\u8BBA\u3002\u53EF\u53D1\u300C\u7EE7\u7EED\u300D\u91CD\u8BD5\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u6362\u603B\u7BA1\u6A21\u578B\u3002`;
             db.addTopicMessage(userId, profile, topicId, { kind: "system", text: msg, progressNotice: msg });
-          } else if (!idle.broken) {
-            await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict);
+          } else {
+            const endedTopic = db.getTopic(userId, profile, topicId);
+            const chiefId = db.getSettings(userId, profile, config).chiefAgentId || db.listAgents(userId, profile).find((a) => a.role === "chief")?.id || "";
+            if (endedTopic?.activeConfigId && chiefId && await chiefTurnReplied(run, sessionId)) {
+              releaseCooldownOnSuccess(userId, profile, { agentId: chiefId, configId: endedTopic.activeConfigId, topicId });
+            }
+            if (!idle.broken) await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict);
           }
         }
         emitUpdated(run, `chief.settled:${topicId}`);
@@ -29768,10 +30234,14 @@ Fix the issues in the worktree and re-run tests.`,
     getTodoDiffs,
     getTodoDetail,
     listArchivedTodos,
+    listDocuments,
+    getDocumentView,
+    deleteDocumentEntry,
     listTopicMessages,
     searchWorkspace,
     saveAgent,
     clearAgentCooldowns,
+    releaseAgentCooldowns,
     removeAgent,
     saveSettings,
     quickConfigureChief,
@@ -30085,9 +30555,17 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
     inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
       const { agents, liveEngines } = orchestrator.listAgentsView(run);
-      const lines = agents.map((a) => {
+      const now = Date.now();
+      const lines = agents.flatMap((a) => {
         const fbCount = Math.max(0, (a.modelConfigs?.length || 1) - 1);
-        return `${a.id} | ${a.name} | \u804C\u8D23=${a.roleLabel || a.role}(${a.role}) | engine=${a.engine}/${a.mode} | model=${a.provider ? `${a.provider}/` : ""}${a.model || "default"} | effort=${a.reasoningEffort || "default"} | fallbacks=${fbCount}(auto=${a.autoFallback}) | sandbox=${a.sandboxMode}`;
+        const head = `${a.id} | ${a.name} | \u804C\u8D23=${a.roleLabel || a.role}(${a.role}) | engine=${a.engine}/${a.mode} | model=${a.provider ? `${a.provider}/` : ""}${a.model || "default"} | effort=${a.reasoningEffort || "default"} | fallbacks=${fbCount}(auto=${a.autoFallback}) | sandbox=${a.sandboxMode} | \u51B7\u5374=${a.modelCooldownMinutes ?? 60}\u5206\u949F/\u989D\u5EA6${a.quotaCooldownMinutes ?? 10080}\u5206\u949F`;
+        const cooling = new Map((a.cooldowns || []).filter((cd) => Number(cd.untilMs) > now).map((cd) => [cd.configId, cd]));
+        const cfgLines = (Array.isArray(a.modelConfigs) ? a.modelConfigs : []).map((c3, i) => {
+          const cd = cooling.get(c3.id);
+          const kind = cd ? cd.category === "quota_spent" ? "\u989D\u5EA6\u8017\u5C3D" : "\u5931\u8D25" : "";
+          return `  - config_id=${c3.id} | ${i === 0 ? "\u9996\u9009" : `\u5907\u9009#${i}`} | model=${c3.provider ? `${c3.provider}/` : ""}${c3.model || "default"}${cd ? ` | ${kind}\u51B7\u5374\u81F3 ${formatShanghaiTime(cd.untilMs)}` : ""}`;
+        });
+        return [head, ...cfgLines];
       });
       return { ok: true, content: lines.join("\n"), data: { agents, liveEngines } };
     }
@@ -30248,6 +30726,8 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
         todoId: input.todo_id,
         agentId: input.agent_id,
         configId: input.config_id,
+        // #213: a config_id named in this call is the user's choice (kept even while cooling).
+        explicitConfig: Boolean(input.config_id),
         withPlan: input.with_plan,
         fresh: Boolean(input.fresh)
       });
@@ -30752,6 +31232,8 @@ ${d2.hunk}`)
         reasoning_effort: { type: "string", maxLength: 40, description: "Reasoning effort level." },
         model_configs: { type: "array", description: "Ordered primary + fallback run configurations (max 8).", items: { type: "object", properties: {}, required: [], additionalProperties: true } },
         auto_fallback: { type: "boolean", description: "Enable automatic failover to next model config on provider fault." },
+        model_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minutes a failed Chief model config is skipped at the next turns and in failover (0-43200, 0 = no cooldown, default 60)." },
+        quota_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minutes a Chief model config is frozen after a quota / usage-limit failure (0-43200, 0 = use model_cooldown_minutes, default 10080 = 7 days)." },
         memory_enabled: { type: "boolean", description: "Enable/disable persistent memory injection for Chief." },
         charter: { type: "string", maxLength: 2e4, description: "Standing team Charter instructions injected into Chief every turn (at most 20,000 characters)." },
         system_prompt: { type: "string", description: "Updated Chief system prompt." },
@@ -30780,6 +31262,8 @@ ${d2.hunk}`)
         reasoningEffort: input.reasoning_effort,
         modelConfigs: input.model_configs,
         autoFallback: input.auto_fallback,
+        modelCooldownMinutes: input.model_cooldown_minutes,
+        quotaCooldownMinutes: input.quota_cooldown_minutes,
         memoryEnabled: input.memory_enabled,
         charter: input.charter,
         systemPrompt: input.system_prompt,
@@ -30789,14 +31273,14 @@ ${d2.hunk}`)
       const chief = next.agents.find((a) => a.id === next.settings.chiefAgentId) || next.agents[0];
       return {
         ok: true,
-        content: `\u5DF2\u66F4\u65B0\u603B\u7BA1\u914D\u7F6E\uFF1A${chief.name} (${chief.engine}/${chief.model || "default"} \xB7 effort=${chief.reasoningEffort || "default"} \xB7 \u5907\u9009=${Math.max(0, (chief.modelConfigs?.length || 1) - 1)} \xB7 \u5E76\u53D1=${next.settings.maxConcurrentBuilds})`,
+        content: `\u5DF2\u66F4\u65B0\u603B\u7BA1\u914D\u7F6E\uFF1A${chief.name} (${chief.engine}/${chief.model || "default"} \xB7 effort=${chief.reasoningEffort || "default"} \xB7 \u5907\u9009=${Math.max(0, (chief.modelConfigs?.length || 1) - 1)} \xB7 \u5931\u8D25\u51B7\u5374=${chief.modelCooldownMinutes ?? 60}\u5206\u949F \xB7 \u989D\u5EA6\u51B7\u5374=${chief.quotaCooldownMinutes ?? 10080}\u5206\u949F \xB7 \u5E76\u53D1=${next.settings.maxConcurrentBuilds})`,
         data: { chief, settings: next.settings }
       };
     }
   });
   reg({
     name: "configure_agent",
-    description: "Chief super-admin: create or update any agent's custom role label (`role_label`), avatar preset (`avatar`), primary & fallback model chain (`model_configs`), automatic failover (`auto_fallback`), reasoning effort, approval policy, sandbox, memory flag, and system prompt.",
+    description: "Chief super-admin: create or update any agent's custom role label (`role_label`), avatar preset (`avatar`), primary & fallback model chain (`model_configs`), automatic failover (`auto_fallback`), reasoning effort, approval policy, sandbox, memory flag, failure cooldown minutes (`model_cooldown_minutes`), quota cooldown minutes (`quota_cooldown_minutes`), and system prompt.",
     readOnly: false,
     inputSchema: {
       type: "object",
@@ -30817,6 +31301,8 @@ ${d2.hunk}`)
         reasoning_effort: { type: "string", maxLength: 40, description: "Reasoning effort level." },
         model_configs: { type: "array", description: "Ordered array of primary (index 0) and fallback (index 1..7) model configs.", items: { type: "object", properties: {}, required: [], additionalProperties: true } },
         auto_fallback: { type: "boolean", description: "Auto-switch to next fallback config when model/provider fails." },
+        model_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minutes a model config is skipped after it failed: new builds / reviews / Chief turns start on the first config not cooling, failover skips it (0-43200, 0 = no cooldown, default 60)." },
+        quota_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minutes a model config is frozen after a quota / usage-limit failure (e.g. a weekly limit): same skip as model_cooldown_minutes, for quota_spent failures only (0-43200, 0 = use model_cooldown_minutes, default 10080 = 7 days)." },
         approval_policy: { type: "string", enum: ["never", "on-failure", "on-request", "untrusted"], description: "Approval policy." },
         sandbox_mode: { type: "string", enum: ["read-only", "workspace-write", "full-access"], description: "Filesystem sandbox mode." },
         memory_enabled: { type: "boolean", description: "Inject Ekko ToDo memories into this agent." },
@@ -30849,6 +31335,8 @@ ${d2.hunk}`)
         reasoningEffort: input.reasoning_effort,
         modelConfigs: input.model_configs,
         autoFallback: input.auto_fallback,
+        modelCooldownMinutes: input.model_cooldown_minutes,
+        quotaCooldownMinutes: input.quota_cooldown_minutes,
         approvalPolicy: input.approval_policy,
         sandboxMode: input.sandbox_mode,
         memoryEnabled: input.memory_enabled,
@@ -30858,7 +31346,7 @@ ${d2.hunk}`)
       });
       return {
         ok: true,
-        content: `\u5DF2\u4FDD\u5B58 Agent\u300C${agent.name}\u300D(${agent.id}, \u804C\u8D23=${agent.roleLabel}): ${agent.engine}/${agent.model || "default"} \xB7 effort=${agent.reasoningEffort || "default"} \xB7 \u5907\u9009=${Math.max(0, agent.modelConfigs.length - 1)} \xB7 autoFallback=${agent.autoFallback}`,
+        content: `\u5DF2\u4FDD\u5B58 Agent\u300C${agent.name}\u300D(${agent.id}, \u804C\u8D23=${agent.roleLabel}): ${agent.engine}/${agent.model || "default"} \xB7 effort=${agent.reasoningEffort || "default"} \xB7 \u5907\u9009=${Math.max(0, agent.modelConfigs.length - 1)} \xB7 autoFallback=${agent.autoFallback} \xB7 \u5931\u8D25\u51B7\u5374=${agent.modelCooldownMinutes ?? 60}\u5206\u949F \xB7 \u989D\u5EA6\u51B7\u5374=${agent.quotaCooldownMinutes ?? 10080}\u5206\u949F`,
         data: { agent }
       };
     }
@@ -30877,6 +31365,38 @@ ${d2.hunk}`)
       assertAuthority(run, "canConfigureAgents", "\u914D\u7F6E Agent");
       await orchestrator.removeAgent(run, input.agent_id);
       return { ok: true, content: `\u5DF2\u5220\u9664 Agent ${input.agent_id}` };
+    }
+  });
+  reg({
+    name: "release_agent_cooldown",
+    description: "Chief super-admin: release the failure / quota cooldown of an agent's model configs, e.g. after the user reset a quota. Without `config_id` every config of the agent is released. Config ids and cooling end times are listed by list_agents.",
+    readOnly: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", minLength: 1, maxLength: 120, description: "Agent ID or exact agent name." },
+        config_id: { type: "string", minLength: 1, maxLength: 120, description: "Optional model config id (from list_agents `config_id=`); omit to release every config of the agent." }
+      },
+      required: ["agent"],
+      additionalProperties: false
+    },
+    async execute(input, run) {
+      assertAuthority(run, "canConfigureAgents", "\u914D\u7F6E Agent");
+      const wanted = String(input.agent || "").trim();
+      const { agents } = orchestrator.listAgentsView(run);
+      const hit = agents.find((a) => a.id === wanted) || agents.find((a) => a.name === wanted);
+      if (!hit) return { ok: false, content: `\u6CA1\u6709\u627E\u5230 Agent\u300C${wanted}\u300D\uFF1A\u8BF7\u7528 list_agents \u91CC\u7684 id \u6216\u51C6\u786E\u540D\u79F0`, data: { code: "NOT_FOUND" } };
+      const configId = String(input.config_id || "").trim();
+      if (configId && !(hit.modelConfigs || []).some((c3) => c3.id === configId)) {
+        return { ok: false, content: `Agent\u300C${hit.name}\u300D\u6CA1\u6709\u914D\u7F6E ${configId}\uFF1A\u53EF\u7528\u7684 config_id \u89C1 list_agents`, data: { code: "NOT_FOUND" } };
+      }
+      const { agent, released } = orchestrator.releaseAgentCooldowns(run, hit.id, configId);
+      const content = released.length ? `\u5DF2\u89E3\u9664 Agent\u300C${agent.name}\u300D${released.length} \u5957\u914D\u7F6E\u7684\u51B7\u5374\uFF1A${released.map((r2) => `${r2.label}\uFF08config_id=${r2.configId}\uFF0C${r2.wasCooling ? `\u539F\u51B7\u5374\u81F3 ${formatShanghaiTime(r2.untilMs)}` : "\u5DF2\u8FC7\u671F\u7684\u8BB0\u5F55"}\uFF09`).join("\uFF1B")}` : `Agent\u300C${agent.name}\u300D${configId ? `\u7684\u914D\u7F6E ${configId} ` : ""}\u6CA1\u6709\u51B7\u5374\u8BB0\u5F55\uFF0C\u65E0\u9700\u89E3\u9664`;
+      return {
+        ok: true,
+        content,
+        data: { agentId: agent.id, released: released.map((r2) => ({ configId: r2.configId, label: r2.label, category: r2.category, untilMs: r2.untilMs, wasCooling: r2.wasCooling })) }
+      };
     }
   });
   reg({
@@ -31316,8 +31836,8 @@ function startMcpSelfHeal({ request, log, schedule = defaultSchedule, now = Date
 }
 
 // src/server/local-file.mjs
-import { openSync, readSync, closeSync, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
-import { basename as basename3, extname as extname2, isAbsolute as isAbsolute2, relative, resolve as resolve4, sep } from "node:path";
+import { openSync, readSync, closeSync, realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
+import { basename as basename3, extname as extname2, isAbsolute as isAbsolute3, relative as relative2, resolve as resolve4, sep } from "node:path";
 import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
 var LOCAL_FILE_CHUNK_BYTES = 1e6;
 var LOCAL_FILE_TEXT_BYTES = 4e5;
@@ -31491,7 +32011,7 @@ function normalizeLocalPath(raw) {
   }
   if (p2 === "~" || p2.startsWith("~/")) p2 = homedir6() + p2.slice(1);
   if (/^[A-Za-z]:[\\/]/.test(p2)) return p2.replace(/\\/g, "/");
-  return isAbsolute2(p2) ? resolve4(p2) : "";
+  return isAbsolute3(p2) ? resolve4(p2) : "";
 }
 function within(child, root) {
   if (!root) return false;
@@ -31523,7 +32043,7 @@ function hermesExemptSegmentIndex(p2, allowRoots) {
   if (!image && !previewable) return -1;
   for (const root of allowRoots || []) {
     if (!within(p2, root) || p2 === root) continue;
-    const rel = relative(root, p2).split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
+    const rel = relative2(root, p2).split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
     if (rel[0] !== ".hermes") continue;
     const cache2 = image && rel.length >= 4 && rel[1] === "cache" && HERMES_CACHE_IMAGE_DIRS.has(rel[2]);
     const output = previewable && rel.length >= 3 && HERMES_OUTPUT_DIRS.has(rel[1]);
@@ -31572,7 +32092,7 @@ function readLocalFile({ path: path2, offset = 0, length = LOCAL_FILE_CHUNK_BYTE
   }
   const denied = checkLocalPathAllowed(real, allowRoots, { identity, userRoots });
   if (denied) throw new Error(denied);
-  const st = statSync4(real);
+  const st = statSync5(real);
   if (st.isDirectory()) throw new Error("\u8FD9\u662F\u4E00\u4E2A\u76EE\u5F55\uFF0C\u4E0D\u662F\u6587\u4EF6");
   if (!st.isFile()) throw new Error("\u4E0D\u662F\u666E\u901A\u6587\u4EF6");
   const mime = mimeForPath(real) || "application/octet-stream";
@@ -31709,7 +32229,7 @@ function registerAllRpcs(ctx, contract2, orchestrator, heldTrace = createHeldRep
     registerRpc2(ctx, contract2, "update-project", async (input, run) => (await orchestrator.updateProject(run, input)).state),
     registerRpc2(ctx, contract2, "delete-project", async (input, run) => orchestrator.deleteProject(run, input.id)),
     registerRpc2(ctx, contract2, "save-agent", async (input, run) => (await orchestrator.saveAgent(run, input)).state),
-    registerRpc2(ctx, contract2, "clear-agent-cooldowns", async (input, run) => orchestrator.clearAgentCooldowns(run, input.id)),
+    registerRpc2(ctx, contract2, "clear-agent-cooldowns", async (input, run) => orchestrator.clearAgentCooldowns(run, input.id, input.configId || "")),
     registerRpc2(ctx, contract2, "delete-agent", async (input, run) => orchestrator.removeAgent(run, input.id)),
     registerRpc2(ctx, contract2, "save-settings", async (input, run) => orchestrator.saveSettings(run, input)),
     registerRpc2(ctx, contract2, "quick-configure-chief", async (input, run) => orchestrator.quickConfigureChief(run, input)),
@@ -31730,6 +32250,15 @@ function registerAllRpcs(ctx, contract2, orchestrator, heldTrace = createHeldRep
       const out = await orchestrator.listArchivedTodos(run, normalized);
       return validateModel(contract2, contract2.rpc["list-archived-todos"].output, out);
     })),
+    // #215: library. The list never carries the text (documentSummary has no text field); get-document does.
+    ctx.extensions.rpc.register("list-documents", withAbortRecord(orchestrator, "list-documents", async (input, run) => {
+      const normalized = input === null || input === void 0 ? {} : input;
+      validateModel(contract2, contract2.rpc["list-documents"].input, normalized);
+      const out = await orchestrator.listDocuments(run, normalized);
+      return validateModel(contract2, contract2.rpc["list-documents"].output, out);
+    })),
+    registerRpc2(ctx, contract2, "get-document", async (input, run) => orchestrator.getDocumentView(run, input)),
+    registerRpc2(ctx, contract2, "delete-document", async (input, run) => orchestrator.deleteDocumentEntry(run, input)),
     registerRpc2(ctx, contract2, "list-topic-messages", async (input, run) => orchestrator.listTopicMessages(run, input)),
     registerRpc2(ctx, contract2, "send-topic-message", async (input, run) => orchestrator.sendTopicMessage(run, input)),
     registerRpc2(ctx, contract2, "cancel-topic-queue-item", async (input, run) => orchestrator.cancelTopicQueueItem(run, input)),
@@ -31745,13 +32274,13 @@ function registerAllRpcs(ctx, contract2, orchestrator, heldTrace = createHeldRep
     registerRpc2(ctx, contract2, "todo-action", async (input, run) => {
       switch (input.action) {
         case "start_build":
-          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, withPlan: Boolean(input.withPlan) });
+          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, explicitConfig: Boolean(input.configId), withPlan: Boolean(input.withPlan) });
           break;
         case "retry_continue":
-          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, withPlan: false, fresh: false });
+          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, explicitConfig: Boolean(input.configId), withPlan: false, fresh: false });
           break;
         case "retry_fresh":
-          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, withPlan: false, fresh: true });
+          await orchestrator.startBuild(run, { todoId: input.todoId, configId: input.configId, explicitConfig: Boolean(input.configId), withPlan: false, fresh: true });
           break;
         case "confirm_plan":
           await orchestrator.confirmPlan(run, { todoId: input.todoId, note: input.note });
@@ -31804,7 +32333,7 @@ function loadContract() {
     new URL("../../contracts/plugin.json", import.meta.url)
   ];
   for (const url of candidates) {
-    if (existsSync9(url)) {
+    if (existsSync10(url)) {
       return assertContracts(JSON.parse(readFileSync6(url, "utf8")));
     }
   }
@@ -31812,7 +32341,7 @@ function loadContract() {
 }
 var contract = loadContract();
 function apply(ctx) {
-  const dataDir = ctx.paths?.dataDir || join8(tmpdir3(), "ekko-todo-data");
+  const dataDir = ctx.paths?.dataDir || join9(tmpdir3(), "ekko-todo-data");
   const db = createDatabase(dataDir, {
     maxConcurrentBuilds: ctx.config?.maxConcurrentBuilds,
     // 0.9.70 (#85): seeds of the stall watchdog settings (a user changes them in the settings panel).

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Ekko ToDo v0.9.94 plugin contract covering live Chief/Todo session synchronization, idempotent non-blocking merging with merging phase, Web-UI session category/hidden isolation, agent turn budgets (default 500, 0=unlimited, 1-2000), Notion-style humanized random avatars, live running status telemetry, default Chief recommendation prefill in approvals, merge retry from a failed merge (retry-merge / retry_merge), and 34 MCP tools.",
+  "description": "Ekko ToDo v0.9.95 plugin contract covering live Chief/Todo session synchronization, idempotent non-blocking merging with merging phase, Web-UI session category/hidden isolation, agent turn budgets (default 500, 0=unlimited, 1-2000), Notion-style humanized random avatars, live running status telemetry, default Chief recommendation prefill in approvals, merge retry from a failed merge (retry-merge / retry_merge), and 35 MCP tools.",
   "models": {
     "empty": {
       "type": "null",
@@ -11,6 +11,16 @@
       "description": "Empty JSON object input.",
       "properties": {},
       "required": [],
+      "additionalProperties": false
+    },
+    "clearAgentCooldownsInput": {
+      "type": "object",
+      "description": "#214: input of clear-agent-cooldowns: the Agent, and optionally one of its model configs.",
+      "properties": {
+        "id": { "type": "string", "description": "Agent ID (the board id; the shortened id of an older over-long agent resolves to the stored one).", "minLength": 1, "maxLength": 120 },
+        "configId": { "type": "string", "description": "Optional model config id (modelConfigs[].id) whose cooldown record is removed; the other configs keep theirs. Omitted = every record of the Agent (the behaviour before #214). An id without a record removes nothing.", "minLength": 1, "maxLength": 120 }
+      },
+      "required": ["id"],
       "additionalProperties": false
     },
     "idInput": {
@@ -306,6 +316,8 @@
           "items": { "type": "object", "description": "Single run configuration.", "properties": {}, "required": [], "additionalProperties": true }
         },
         "autoFallback": { "type": "boolean", "description": "Automatically switch to next fallback configuration on model/provider failure." },
+        "modelCooldownMinutes": { "type": "integer", "description": "#212/#214: minutes a model config is skipped after a model/provider failure other than quota_spent was recorded for it (config_cooldowns): new runs (build, review, Chief topic turn) start on the first config not in cooldown unless this run_build call names a config, and failover skips it. Integer 0-43200 (30 days; was 0-1440 before #214), 0 = no cooldown; stored clamped and rounded; default 60 when omitted on create, unchanged when omitted on update. Column agents.model_cooldown_minutes INTEGER NOT NULL DEFAULT 60; existing rows get 60 (the former fixed 1 hour).", "minimum": 0, "maximum": 43200 },
+        "quotaCooldownMinutes": { "type": "integer", "description": "#214: minutes a model config is frozen after a quota_spent failure (quota / usage limit / plan limit / spending limit / billing / balance / credit exhausted, e.g. a weekly limit). Same effect as modelCooldownMinutes, for records of that category only. Integer 0-43200 (30 days), 0 = use modelCooldownMinutes for quota failures too; stored clamped and rounded; default 10080 (7 days) when omitted on create, unchanged when omitted on update. Column agents.quota_cooldown_minutes INTEGER NOT NULL DEFAULT 10080; existing rows get 10080. A later successful run of the config (build round with output, review verdict, Chief turn with a reply) removes its record.", "minimum": 0, "maximum": 43200 },
         "approvalPolicy": { "type": "string", "description": "Execution confirmation policy.", "enum": ["never", "on-failure", "on-request", "untrusted"] },
         "sandboxMode": { "type": "string", "description": "Filesystem sandbox policy.", "enum": ["read-only", "workspace-write", "full-access"] },
         "memoryEnabled": { "type": "boolean", "description": "Whether to inject Ekko ToDo persistent memories." },
@@ -368,6 +380,8 @@
         "reasoningEffort": { "type": "string", "description": "Chief reasoning effort level.", "maxLength": 40 },
         "modelConfigs": { "type": "array", "description": "Updated primary + fallback configs.", "items": { "type": "object", "description": "Run config.", "properties": {}, "required": [], "additionalProperties": true } },
         "autoFallback": { "type": "boolean", "description": "Auto-failover flag." },
+        "modelCooldownMinutes": { "type": "integer", "description": "#212/#214: Chief failure cooldown in minutes (0-43200, 0 = none); see saveAgentInput.modelCooldownMinutes.", "minimum": 0, "maximum": 43200 },
+        "quotaCooldownMinutes": { "type": "integer", "description": "#214: Chief quota (quota_spent) cooldown in minutes (0-43200, 0 = use modelCooldownMinutes, default 10080 = 7 days); see saveAgentInput.quotaCooldownMinutes.", "minimum": 0, "maximum": 43200 },
         "memoryEnabled": { "type": "boolean", "description": "Inject persistent memories." },
         "charter": { "type": "string", "description": "Standing Chief Charter.", "maxLength": 20000 },
         "systemPrompt": { "type": "string", "description": "Chief system instructions.", "maxLength": 20000 },
@@ -1424,6 +1438,125 @@
       "required": ["checkedAt", "pluginVersion", "profile", "chiefEngine", "installedEngineCount", "summary", "engineNotes", "items"],
       "additionalProperties": false
     },
+    "documentsListInput": {
+      "type": "object",
+      "description": "#215: input of list-documents (library). Keyset page newest first by (updatedAt DESC, id DESC); never OFFSET. All fields optional; null / omitted input = first page of everything.",
+      "properties": {
+        "query": { "type": "string", "description": "Optional search text, matched server-side against title or full text (SQL LIKE, parameterized, case-insensitive for ASCII, any Chinese fragment). '' or whitespace = no filter.", "maxLength": 200 },
+        "kind": { "type": "string", "description": "Optional type filter; all = no filter (default). plan / deliverable / report / review / draft as in the item kind.", "enum": ["all", "plan", "deliverable", "report", "review", "draft"] },
+        "projectId": { "type": "string", "description": "Optional project filter; '' = every project.", "maxLength": 120 },
+        "before": { "type": "integer", "description": "Optional keyset position: nextBefore of the previous page (its last updatedAt). Only strictly older rows (or same updatedAt with a smaller id when beforeId is given) are returned.", "minimum": 0 },
+        "beforeId": { "type": "string", "description": "Optional tie-breaker: nextBeforeId of the previous page, used with before so rows sharing one updatedAt are neither skipped nor repeated.", "maxLength": 120 },
+        "limit": { "type": "integer", "description": "Rows per page, default 50, range 1–200.", "minimum": 1, "maximum": 200 }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "documentsListOutput": {
+      "type": "object",
+      "description": "#215: one page of library metadata. The text is never part of a list item; read it with get-document.",
+      "properties": {
+        "items": {
+          "type": "array",
+          "description": "Document metadata, newest updatedAt first.",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "description": "Metadata of one archived document (no text).",
+            "properties": {
+              "id": { "type": "string", "description": "Document ID (doc-…).", "minLength": 1, "maxLength": 120 },
+              "todoId": { "type": "string", "description": "ID of the card the document came from; '' when it has none.", "maxLength": 120 },
+              "projectId": { "type": "string", "description": "Project ID of that card at archive time; '' when none. The project may have been removed since.", "maxLength": 120 },
+              "agentId": { "type": "string", "description": "ID of the executing Agent at archive time; '' when none." },
+              "agentName": { "type": "string", "description": "Name of the executing Agent at archive time; '' when unknown.", "maxLength": 120 },
+              "kind": { "type": "string", "description": "plan = implementation plan of a planning round; deliverable = text deliverable / report sent to acceptance (full text); report = closing report of a code round (the card's copy, at most 3000 characters); review = verdict line + the reviewer's full text; draft = text of a round that delivered nothing (idle / failed), kept when it reads like a report and has at least 200 non-blank characters.", "enum": ["plan", "deliverable", "report", "review", "draft"] },
+              "status": { "type": "string", "description": "Derived from kind: draft = 未交付草稿 (kind draft), final = every other kind.", "enum": ["final", "draft"] },
+              "title": { "type": "string", "description": "Card title (plans end with （方案）).", "minLength": 1, "maxLength": 300 },
+              "chars": { "type": "integer", "description": "Length of the full text in characters (UTF-16 units), also when the stored text was cut.", "minimum": 0 },
+              "truncated": { "type": "boolean", "description": "True when the text was longer than 200,000 characters and only the first 200,000 are stored." },
+              "createdAt": { "type": "integer", "description": "Unix epoch ms of the first archive of this card + kind (kept on later updates).", "minimum": 0 },
+              "updatedAt": { "type": "integer", "description": "Unix epoch ms of the latest archive (list order key).", "minimum": 0 }
+            },
+            "required": ["id", "todoId", "projectId", "agentId", "agentName", "kind", "status", "title", "chars", "truncated", "createdAt", "updatedAt"],
+            "additionalProperties": false
+          }
+        },
+        "total": { "type": "integer", "description": "Number of documents matching the same filter (query / kind / projectId), regardless of the page position.", "minimum": 0 },
+        "nextBefore": { "type": "integer", "description": "updatedAt of the last item; present only when older rows remain. Pass back as before.", "minimum": 0 },
+        "nextBeforeId": { "type": "string", "description": "id of the last item; present together with nextBefore. Pass back as beforeId.", "minLength": 1, "maxLength": 120 }
+      },
+      "required": ["items", "total"],
+      "additionalProperties": false
+    },
+    "documentsGetInput": {
+      "type": "object",
+      "description": "#215: input of get-document.",
+      "properties": {
+        "id": { "type": "string", "description": "Document ID from list-documents.", "minLength": 1, "maxLength": 120 }
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    },
+    "documentsGetOutput": {
+      "type": "object",
+      "description": "#215: one document with its text, and whether its card still exists (for the 查看任务卡 button). An unknown id or another user/profile throws Document not found.",
+      "properties": {
+        "document": {
+          "type": "object",
+          "description": "The document: the list metadata plus text.",
+          "properties": {
+              "id": { "type": "string", "description": "Document ID (doc-…).", "minLength": 1, "maxLength": 120 },
+              "todoId": { "type": "string", "description": "ID of the card the document came from; '' when it has none.", "maxLength": 120 },
+              "projectId": { "type": "string", "description": "Project ID of that card at archive time; '' when none. The project may have been removed since.", "maxLength": 120 },
+              "agentId": { "type": "string", "description": "ID of the executing Agent at archive time; '' when none." },
+              "agentName": { "type": "string", "description": "Name of the executing Agent at archive time; '' when unknown.", "maxLength": 120 },
+              "kind": { "type": "string", "description": "plan = implementation plan of a planning round; deliverable = text deliverable / report sent to acceptance (full text); report = closing report of a code round (the card's copy, at most 3000 characters); review = verdict line + the reviewer's full text; draft = text of a round that delivered nothing (idle / failed), kept when it reads like a report and has at least 200 non-blank characters.", "enum": ["plan", "deliverable", "report", "review", "draft"] },
+              "status": { "type": "string", "description": "Derived from kind: draft = 未交付草稿 (kind draft), final = every other kind.", "enum": ["final", "draft"] },
+              "title": { "type": "string", "description": "Card title (plans end with （方案）).", "minLength": 1, "maxLength": 300 },
+              "chars": { "type": "integer", "description": "Length of the full text in characters (UTF-16 units), also when the stored text was cut.", "minimum": 0 },
+              "truncated": { "type": "boolean", "description": "True when the text was longer than 200,000 characters and only the first 200,000 are stored." },
+              "createdAt": { "type": "integer", "description": "Unix epoch ms of the first archive of this card + kind (kept on later updates).", "minimum": 0 },
+              "updatedAt": { "type": "integer", "description": "Unix epoch ms of the latest archive (list order key).", "minimum": 0 }
+,
+              "text": { "type": "string", "description": "Stored text (Markdown), at most 200,000 characters.", "maxLength": 200000 },
+              "baseDir": { "type": "string", "description": "Absolute directory the reader resolves relative image paths against ('' = none, relative images are shown as unresolved). Recorded at archive time: the directory of the first .md file the text names that exists in the card's worktree or repository (repository-relative, under project.repoPath), else project.repoPath. While the card is not merged and that directory exists only in its worktree, the worktree copy is returned.", "maxLength": 1000 }
+            },
+          "required": ["id", "todoId", "projectId", "agentId", "agentName", "kind", "status", "title", "chars", "truncated", "createdAt", "updatedAt", "text", "baseDir"],
+          "additionalProperties": false
+        },
+        "card": {
+          "type": "object",
+          "description": "The card the document came from, as it is now.",
+          "properties": {
+            "exists": { "type": "boolean", "description": "False when the document has no card or the card was deleted." },
+            "phase": { "type": "string", "description": "Current phase of the card; present only when exists.", "maxLength": 40 },
+            "title": { "type": "string", "description": "Current title of the card; present only when exists." }
+          },
+          "required": ["exists"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["document", "card"],
+      "additionalProperties": false
+    },
+    "documentsDeleteInput": {
+      "type": "object",
+      "description": "#215: input of delete-document (one row; there is no delete-all).",
+      "properties": {
+        "id": { "type": "string", "description": "Document ID.", "minLength": 1, "maxLength": 120 }
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    },
+    "documentsDeleteOutput": {
+      "type": "object",
+      "description": "#215: result of delete-document.",
+      "properties": {
+        "deleted": { "type": "boolean", "description": "True when a row of this user/profile was removed; false when the id did not exist (nothing changed)." }
+      },
+      "required": ["deleted"],
+      "additionalProperties": false
+    },
     "listArchivedTodosInput": {
       "type": "object",
       "description": "C6A (#154): Keyset-paginated input for fetching older terminal (done/closed) todo summaries ordered by (updated_at DESC, id DESC). Never uses OFFSET.",
@@ -1643,6 +1776,9 @@
     "search-workspace": { "description": "Todo #98. One search for the command palette (⌘K/⌘P/⌘J), the board filter, the project workspace and the memory search. Todos match title, #number, branch, tags, builder/reviewer agent name, project name/alias, topic title, spec, last error, timeline events and worker chat; topics match title, brief (goal / progress / next / waiting / blocked) and chat messages; projects match name, alias, GitHub repo, path and description; memories match title and content. Ranked exact title > title prefix > title substring > number > other fields > spec > timeline > chat, ties newest first; SQL-side LIMIT and snippets cut around the hit, so long bodies are never returned. Read-only.", "input": "searchWorkspaceInput", "output": "searchWorkspaceOutput" },
     "get-todo-detail": { "description": "Since 0.9.68 (extended in C6A #154): Load full detail bodies and scalar card metadata of one todo directly from storage under run.identity, working both for stubbed cards in the snapshot and for older terminal cards not present in the snapshot: { todoId, todo, spec, plan, diffs, buildChat, timeline, fallbackHistory, evidence, question, trimmed?, topicProjectMismatch? } (an unknown id or another user/profile throws Todo not found). Bounded to <= 400,000 bytes of JSON.", "input": "todoDiffsInput", "output": "genericObjectOutput" },
     "list-archived-todos": { "description": "C6A (#154): Keyset-paginated list of summary-state terminal (done/closed) todos ordered by (updated_at DESC, id DESC) using partial index idx_todos_scope_terminal_updated_id without OFFSET. Accepts { cursor?: { updatedAt, id }, limit?: number (default 40, max 100) } and returns { items, nextCursor?, hasMore }.", "input": "listArchivedTodosInput", "output": "listArchivedTodosOutput" },
+    "list-documents": { "description": "#215: library (档案). Keyset page of archived agent texts (plans, deliverables, closing reports, reviews, drafts) of this run.identity, newest updatedAt first (index idx_documents_scope, no OFFSET), with optional server-side search (title or text LIKE), kind and project filters. Items never carry the text. Read-only.", "input": "documentsListInput", "output": "documentsListOutput" },
+    "get-document": { "description": "#215: one library document with its text plus card { exists, phase?, title? } of the card it came from. Read-only.", "input": "documentsGetInput", "output": "documentsGetOutput" },
+    "delete-document": { "description": "#215: delete one library document of this run.identity. Does not touch the card, its plan or its evidence; the next plan / deliverable of the same card creates a new row.", "input": "documentsDeleteInput", "output": "documentsDeleteOutput" },
     "list-topic-messages": { "description": "C6A (#154): Keyset-paginated list of topic conversation messages ordered by seq DESC in SQL (index idx_topic_msgs_topic_seq_desc, no OFFSET) and returned chronologically (seq ASC) ready to prepend before newer messages. Accepts { topicId, cursor?: { seq }, before?: number, limit?: number (default 40, max 100) } and returns { items, nextCursor?, hasMore }.", "input": "listTopicMessagesInput", "output": "listTopicMessagesOutput" },
     "get-session-trace": { "description": "List owned sessions (including archived topics' Chief sessions, marked archived) and read the detailed model call, tool call and reasoning timeline of one session via adaptive paginated host reads (<2 MB per request and RPC budget). Since #146, each sessions[] item carries topicTitle (string; the topic's own title for chief sessions, or the managing topic title resolved from td.topicId for build/review sessions, '' when unbound), sessions is capped to the newest 1000 entries, and calls without sessionId also include sessionsTotal (true integer count) and sessionsTruncated (boolean, true when >1000). Trace includes hostStatus ('ok'|'not_found'|'error'|'unsupported'; #141 adds 'unsupported' when the host exposes neither sessions.messages nor sessions.get), optional latestSessionId jump target when not_found, and omittedOversizedCount when any single host row exceeds 2 MB.", "input": "sessionTraceInput", "output": "genericObjectOutput" },
     "save-schedule": { "description": "Create or update a recurring or one-shot wall-clock task schedule.", "input": "saveScheduleInput", "output": "stateSnapshot" },
@@ -1653,7 +1789,7 @@
     "update-project": { "description": "Update project settings, GitHub binding, or Autopilot policy.", "input": "updateProjectInput", "output": "stateSnapshot" },
     "delete-project": { "description": "Unregister a project from Ekko ToDo without touching files on disk.", "input": "idInput", "output": "stateSnapshot" },
     "save-agent": { "description": "Create or update an Agent with primary & fallback model configs, failover policy, sandbox, and memory settings.", "input": "saveAgentInput", "output": "stateSnapshot" },
-    "clear-agent-cooldowns": { "description": "Clear recorded 1-hour failover cooldowns for an Agent's model configs.", "input": "idInput", "output": "stateSnapshot" },
+    "clear-agent-cooldowns": { "description": "Release recorded failover cooldowns of an Agent: every model config, or only `configId` (#214). The window of a record is the agent's quotaCooldownMinutes for quota_spent (default 10080) and modelCooldownMinutes otherwise (default 60); the snapshot's agents[].cooldowns[] carry windowMs and untilMs.", "input": "clearAgentCooldownsInput", "output": "stateSnapshot" },
     "delete-agent": { "description": "Remove an Agent from configuration.", "input": "idInput", "output": "stateSnapshot" },
     "save-settings": { "description": "Save concurrency limit, Charter, Chief selection, default clone root, and Chief authority permissions.", "input": "saveSettingsInput", "output": "stateSnapshot" },
     "quick-configure-chief": { "description": "Rapidly update Chief model, fallback configs, reasoning effort, Charter, memory flag, authority, or concurrency.", "input": "quickConfigureChiefInput", "output": "stateSnapshot" },
@@ -1677,7 +1813,7 @@
   "tools": {
     "list_projects": { "description": "List registered Git/GitHub projects and policies.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "inspect_project_repo": { "description": "Strictly read-only Git repository inspection (branches, unmerged commits, status, recent log) for Chief.", "input": "toolGenericInput", "output": "toolGenericOutput" },
-    "list_agents": { "description": "List agents, primary/fallback model configs, reasoning efforts, and live engines.", "input": "toolGenericInput", "output": "toolGenericOutput" },
+    "list_agents": { "description": "List agents, primary/fallback model configs, reasoning efforts, and live engines. #214: each agent line is followed by one line per model config (`config_id`, model, and `冷却至 MM-DD HH:mm` in Asia/Shanghai while it is cooling).", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "list_todos": { "description": "List todos, optionally filtered by project_id, topic_id or phase. #97: called by a Chief session (identified by run.identity.sessionId, else by the open tool calls and running Chief sessions) it lists the cards of the calling topic's own project only; a project_id or topic_id of another project, all_projects: true, and a call from a topic without a project answer a refusal [TOPIC_PROJECT_MISMATCH] (ok: true, data.refused: true, data.code: TOPIC_PROJECT_MISMATCH; #201) with the reason and the topic to use (never an empty list); when Chief sessions of different projects may be calling and cannot be told apart it answers a refusal [CALLER_AMBIGUOUS] (ok: true, data.refused: true, data.code: CALLER_AMBIGUOUS; #201) until the call carries caller_topic_id (optional string: the calling Chief's own topic id). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate are refused with CALLER_AMBIGUOUS. A refusal for a topic without a project starts with 本话题还没有绑定项目 (#124, since 0.9.80: it names set_topic_project and no longer the topic menu) and carries data.topicScopeReason; an empty list for a Chief says 本话题所属项目（<id>）下暂无匹配的任务；本话题只列出该项目的卡片。 and data.projectId, and data.topicScopeReason when the topic holds cards of other projects. all_projects (boolean, default false) is the cross-project overview for callers that are not a Chief session: it lists every project and ignores project_id. #117: data.todos[] carries topicId (string, the card's managing topic, '' when it has none); for a Chief every line of content ends its bracket with 本话题管理 or 只读·由话题「<title>」（<id>）管理 (只读·无管理话题 without one): a Chief may act only on the cards its own topic manages. Since #201 the value is also accepted when memory does not settle it but the host itself confirms, asked once per call (sessions.connect -> resumed.isWorking, 700 ms deadline, answers cached 1500 ms per userId/profile/session), that the declared topic's Chief session is running right now: the topic is of the same userId and profile, not archived, marked running, and its chiefSessionId is the confirmed session (resolver tier host-confirmed; also behind a tool_call wrapper and with several running Chiefs). The host saying not running, giving no answer or timing out, a topic of another userId or profile, an archived topic, an unknown id or a topic without a Chief session keep the refusal; a Chief session that has this tool open under its own name (by-name tier) still decides without asking the host. Since #201 every identity / scope refusal (CALLER_AMBIGUOUS, NOT_TOPIC_CHIEF, TOPIC_ARCHIVED, TOPIC_PROJECT_MISMATCH, TODO_TOPIC_NOT_MANAGER) answers ok: true, data.refused: true, data.code: <code>, error: <code> (kept for readers keyed on it) and a content that starts with [<code>] , so the host MCP bridge (isError: !ok) does not count it towards the MCP server's circuit breaker; nothing is done. A failure of the tool itself stays ok: false + error.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "create_todo": { "description": "Create a backlog todo. data.topicId is the topic the card was linked to and data.topicResolvedBy how it was chosen: explicit (topic_id given), caller-session, caller-tool (since 0.9.45: the Chief session that has just started this tool), active-run, chief-topic or unattended. active-run with several Chief sessions running is a guess (the latest started run): content then says 当前有 N 个总管会话在运行，无法确定建卡归属，请显式传 topic_id. unattended means no caller topic and no Chief topic was found: the card sits in a topic without a Chief session, its progress wakes nobody, content says so, and the caller should pass topic_id explicitly. #97: the card is only linked to a topic of its own project. A topic_id of another project or of no project is refused. When the calling topic is of another project (or of none) the card goes to a topic of its project: data.topicRedirectedFrom is then the calling topic id and content says 当前话题「<title>」不属于该项目，卡片已转到该项目的话题 <topicId>; that topic gets its progress, the calling topic does not. #118: in a topic that has no project and whose project was never decided (not archived, no topic-adopt row), the first card binds the calling topic to the card's project instead of redirecting the card: the card stays in the calling topic, which manages it, data.topicBoundProjectId is the project id (present only on the call that bound the topic) and content says 本话题原先没有项目，已绑定到项目 <name>（<projectId>，仓库 <repoPath>）…如挂错可在话题菜单「改挂项目」更换. This happens only for a known caller (the topic's own Chief session id, or without a session id exactly one Chief session with create_todo open under its own name and no non-Chief session beside it), never for a call through a tool_call wrapper without session id, a merely running Chief or several candidates, and never through the create-todo RPC. The tool has no caller_topic_id input. #125 (since 0.9.81): the user message that started the calling Chief's turn is marked as being about the new card (topic_messages.todo_id is set to the card id, in the card's transaction), so get_todo_detail returns what the user asked for. Written only when all of these hold: the caller is known by the same standard as the binding above (identity.sessionId, or exactly one Chief session with create_todo open under its own tool name; never a tool_call wrapper, a merely running Chief or several candidates), the turn was started by a user message (a wake turn has none), the card is managed by the caller's own topic (a card sent to another topic links nothing), and the message is of kind human with an empty todo_id (a message is about one card: of several cards created in one turn the first has it). Otherwise nothing is linked and the card is created as before. Never through the create-todo RPC; no stored row of an earlier version is rewritten. The tool output is unchanged. #192: optional acceptance (string[], 1-8 items, each 4-300 characters after whitespace is collapsed; duplicates dropped): the acceptance checklist, stored on the card as evidence.acceptance with the timeline line 验收清单 N 条; a malformed list is refused before anything is stored. data.acceptanceCount is the number stored (0 without one). A card the Chief creates in an AUTO topic without a checklist is created all the same (not refused), marked evidence.acceptanceMissing: true with a timeline line, data.acceptanceMissing: true, and content says how to add one (update_todo acceptance). Since #201 the value is also accepted when memory does not settle it but the host itself confirms, asked once per call (sessions.connect -> resumed.isWorking, 700 ms deadline, answers cached 1500 ms per userId/profile/session), that the declared topic's Chief session is running right now: the topic is of the same userId and profile, not archived, marked running, and its chiefSessionId is the confirmed session (resolver tier host-confirmed; also behind a tool_call wrapper and with several running Chiefs). The host saying not running, giving no answer or timing out, a topic of another userId or profile, an archived topic, an unknown id or a topic without a Chief session keep the refusal; a Chief session that has this tool open under its own name (by-name tier) still decides without asking the host. Since #201 every identity / scope refusal (CALLER_AMBIGUOUS, NOT_TOPIC_CHIEF, TOPIC_ARCHIVED, TOPIC_PROJECT_MISMATCH, TODO_TOPIC_NOT_MANAGER) answers ok: true, data.refused: true, data.code: <code>, error: <code> (kept for readers keyed on it) and a content that starts with [<code>] , so the host MCP bridge (isError: !ok) does not count it towards the MCP server's circuit breaker; nothing is done. A failure of the tool itself stays ok: false + error.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "update_todo": { "description": "Update an existing todo. #97: called by a Chief session, the card must belong to the project of the calling topic (own project only); otherwise nothing is done and the tool answers a refusal [TOPIC_PROJECT_MISMATCH] (ok: true, data.refused: true, data.code: TOPIC_PROJECT_MISMATCH; #201) with the topic to use. Callers that are not a Chief session are not restricted. When the call carries no session identity and several sessions may be making it, it is let through only if every Chief that may be calling owns the card's project; otherwise it answers a refusal [CALLER_AMBIGUOUS] (ok: true, data.refused: true, data.code: CALLER_AMBIGUOUS; #201) (无法确定调用方话题，请显式传 topic_id…) and nothing is done, until the Chief repeats it with caller_topic_id (optional string, the id of its own topic). Since #108 the value is accepted only when that topic is one of the candidates of the call and its Chief session has this tool open under its own tool name (openToolCalls; a tool_call wrapper hides which tool is called and is no evidence, so a value given by a Chief that calls through a wrapper is refused too); any other value, a value given while the candidates are known from running Chiefs only, and a value given when there is no candidate keep or cause the CALLER_AMBIGUOUS refusal. #117: a card has exactly one managing topic (todos.topic_id). Called by a Chief session of another topic of the card's project the tool does nothing and answers a refusal [TODO_TOPIC_NOT_MANAGER] (ok: true, data.refused: true, data.code: TODO_TOPIC_NOT_MANAGER; #201) with the managing topic to use and how to take the card over (watch_todos with take_over: true, on the user's request only); when the caller cannot be told apart, the call passes only if every Chief that may be calling manages the card, else CALLER_AMBIGUOUS. #192: optional acceptance (string[], 1-8 items, same rules as create_todo) replaces the checklist, clears acceptanceMissing (false) and voids the previous check (evidence.acceptanceResults: null), with the timeline line 验收清单已更新（N 条）. A checklist can be added or changed, never removed (an empty list is refused); refused for a card in phase done, merging (or with a merge in flight) or closed, and while another write holds the card. The list and the title / spec / kind of the same call are one card write. In AUTO a changed checklist must keep the user's own criteria word for word (it may not be made easier). A refusal answers ok: false, error: ACCEPTANCE_INVALID and writes nothing (the other fields of that call are not written either). Since #201 the value is also accepted when memory does not settle it but the host itself confirms, asked once per call (sessions.connect -> resumed.isWorking, 700 ms deadline, answers cached 1500 ms per userId/profile/session), that the declared topic's Chief session is running right now: the topic is of the same userId and profile, not archived, marked running, and its chiefSessionId is the confirmed session (resolver tier host-confirmed; also behind a tool_call wrapper and with several running Chiefs). The host saying not running, giving no answer or timing out, a topic of another userId or profile, an archived topic, an unknown id or a topic without a Chief session keep the refusal; a Chief session that has this tool open under its own name (by-name tier) still decides without asking the host. Since #201 every identity / scope refusal (CALLER_AMBIGUOUS, NOT_TOPIC_CHIEF, TOPIC_ARCHIVED, TOPIC_PROJECT_MISMATCH, TODO_TOPIC_NOT_MANAGER) answers ok: true, data.refused: true, data.code: <code>, error: <code> (kept for readers keyed on it) and a content that starts with [<code>] , so the host MCP bridge (isError: !ok) does not count it towards the MCP server's circuit breaker; nothing is done. A failure of the tool itself stays ok: false + error.", "input": "toolGenericInput", "output": "toolGenericOutput" },
@@ -1701,6 +1837,7 @@
     "configure_chief": { "description": "Update Chief binding, primary/fallback models, reasoning effort, Charter, memory flag, or concurrency.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "configure_agent": { "description": "Create or update any Agent's primary/fallback model chain, failover switch, reasoning effort, sandbox, approval, and memory config.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "delete_agent": { "description": "Remove an Agent.", "input": "toolGenericInput", "output": "toolGenericOutput" },
+    "release_agent_cooldown": { "description": "#214: release the failure / quota cooldown of an Agent's model configs (e.g. after a quota reset): `agent` (id or name) required, `config_id` optional (omitted = every config). Needs canConfigureAgents. The receipt names each released config and its former end time; nothing to release says so.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "configure_project": { "description": "Update an existing project's GitHub binding, test gate, assigned agents, or autopilot policy.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "import_github_project": { "description": "Import a GitHub repository via local link or clone and register as a project.", "input": "toolGenericInput", "output": "toolGenericOutput" },
     "list_memories": { "description": "List persistent Chief, Project, or Agent memories.", "input": "toolGenericInput", "output": "toolGenericOutput" },

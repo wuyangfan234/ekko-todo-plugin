@@ -158,7 +158,7 @@ const DANGER_COPY = {
   agent: t => ({
     title: '删除 Agent',
     name: t?.name || t?.id || '',
-    body: ['删除后这个 Agent 的配置、主备模型链和故障冷却记录一并清除，无法恢复。', '已指派给它的任务不会被删除。'],
+    body: ['删除后配置、模型链与冷却记录一并清除，无法恢复。', '已指派给它的任务不会被删除。'],
   }),
   memory: t => ({
     title: '删除记忆',
@@ -173,12 +173,18 @@ const DANGER_COPY = {
   topic: t => ({
     title: '删除话题',
     name: t?.title || '',
-    body: ['删除后话题的对话、排队消息和关注关系一并清除，无法恢复。', '话题里的任务保留在看板上。'],
+    body: ['删除后对话、排队消息与关注关系一并清除，无法恢复。', '话题里的任务保留在看板上。'],
+  }),
+  // #215: one library document; the card and its plan / report stay.
+  document: t => ({
+    title: '删除文档',
+    name: String(t?.title || '').slice(0, 60),
+    body: ['删除后这篇文档从档案移除，无法恢复。', '来源任务卡及卡上的方案与交付记录不受影响。'],
   }),
   quota: t => ({
     title: '删除配额源',
     name: t?.name || t?.id || '',
-    body: ['删除后这个自定义配额源的配置和已保存的密钥一并清除，无法恢复。'],
+    body: ['删除后配置与已存密钥一并清除，无法恢复。'],
   }),
 }
 

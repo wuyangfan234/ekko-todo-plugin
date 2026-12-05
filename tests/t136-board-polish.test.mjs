@@ -198,7 +198,8 @@ test('#136 C: landing and entrance share tilted hop-in motion, pulse <= 0.9s, re
   assert.equal(cardLayoutTransition(false).layout, CARD_SPRING, 'outer layout slot uses CARD_SPRING')
   assert.equal(cardLayoutTransition(true).duration, 0, 'reduced motion disables outer layout flight')
   const boardSrc = read('../src/client/components/KanbanBoard.jsx')
-  assert.match(boardSrc, /<m\.div[\s\S]*?layout="position"[\s\S]*?layoutId=\{`todo-card-\$\{td\.id\}`\}[\s\S]*?className="ot-card-slot"/, 'outer slot carries layout projection')
+  // Todo 225: the projection is switched off (liveLayout=false) only while the chat/board divider is dragged.
+  assert.match(boardSrc, /<m\.div[\s\S]*?layout=\{liveLayout \? 'position' : false\}[\s\S]*?layoutId=\{liveLayout \? `todo-card-\$\{td\.id\}` : undefined\}[\s\S]*?className="ot-card-slot"/, 'outer slot carries layout projection')
   assert.doesNotMatch(boardSrc, /<m\.button[^>]*layoutId=/, 'inner motion button is decoupled from layout projection so rotate is never mixed to 0')
 })
 

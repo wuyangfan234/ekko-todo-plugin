@@ -229,7 +229,7 @@ test('#175 counter-example on the source: a mutant prompts.mjs without LOOP or w
     const src = read('src/server/prompts.mjs')
     const mutants = {
       'no-loop': src.replace('    CHIEF_LOOP_SECTION,\n', ''),
-      'long-tools': src.replace("    'Available MCP tools (`ekko-todo` server — 34 tools):',\n", `    'Available MCP tools (\`ekko-todo\` server — 34 tools):',\n    '${'z'.repeat(400)}',\n`),
+      'long-tools': src.replace("    'Available MCP tools (`ekko-todo` server — 35 tools):',\n", `    'Available MCP tools (\`ekko-todo\` server — 35 tools):',\n    '${'z'.repeat(400)}',\n`),
     }
     for (const [name, body] of Object.entries(mutants)) {
       assert.notEqual(body, src, `${name}: the mutation applied`)

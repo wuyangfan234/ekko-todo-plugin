@@ -52,7 +52,7 @@ export function apply(ctx) {
   // 1. Register UI RPC handlers
   disposers.push(...registerAllRpcs(ctx, contract, orchestrator))
 
-  // 2. Register the 34 MCP tools on the dedicated `ekko-todo` server
+  // 2. Register the 35 MCP tools on the dedicated `ekko-todo` server
   const toolDisposers = registerMcpTools(ctx, { db, orchestrator })
   disposers.push(...toolDisposers)
 

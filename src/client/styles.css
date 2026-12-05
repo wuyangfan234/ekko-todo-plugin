@@ -1347,6 +1347,27 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-input { width: 100%; min-height: 32px; }
 .ot-input--sm { min-height: 28px; padding: 4px 8px; font-size: var(--ot-fs-xs); }
 .ot-field-label { display: flex; flex-direction: column; gap: var(--ot-sp-1); font-size: var(--ot-fs-xs); color: var(--ot-text-2); }
+/* Todo 217: one help line per setting (ellipsis + title), value chips and the ⓘ that holds the long text. */
+.ot-field-hint-row { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+/* The box holding a hint row may shrink, so the line ellipsizes instead of pushing a switch off the card. */
+:where(*):has(> .ot-field-hint-row) { min-width: 0; }
+.ot-field-hint { min-width: 0; font-size: var(--ot-fs-xs); font-weight: 400; color: var(--ot-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ot-pill-soft.ot-field-chip { flex: none; white-space: nowrap; line-height: inherit; padding-top: 0; padding-bottom: 0; }
+.ot-info-tip {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 16px; height: 16px; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: var(--ot-muted); cursor: pointer;
+}
+.ot-info-tip:hover, .ot-info-tip.is-open { color: var(--ot-text-2); background: var(--ot-surface-2); }
+.ot-info-tip:focus-visible { outline: 2px solid var(--ot-border-soft); outline-offset: 1px; }
+.ot-info-tip-pop {
+  position: fixed; z-index: 90; box-sizing: border-box; padding: 8px 10px;
+  background: var(--ot-surface-2); color: var(--ot-text-2);
+  border: 1px solid var(--ot-border-soft); border-radius: 8px; box-shadow: var(--ek-elev-2);
+  font-size: var(--ot-fs-xs); line-height: 1.5; white-space: normal; overflow-wrap: anywhere; text-align: left;
+}
+.ot-info-tip-title { font-weight: 600; margin-bottom: 4px; }
+.ot-info-tip-lines { margin: 0; padding-left: 14px; display: flex; flex-direction: column; gap: 2px; }
 
 .ot-switch { width: 34px; height: 20px; border-radius: 999px; background: var(--ot-subtle-hover); position: relative; flex: none; transition: background 140ms ease; }
 .ot-switch[data-state="checked"] { background: var(--ot-ink-primary); }
@@ -5395,3 +5416,400 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   mask-image: linear-gradient(to bottom, black calc(100% - 22px), transparent);
   padding-bottom: 14px;
 }
+
+/* Todo 215: 档案 (library). Full-screen view like 运行记录; list + reading pane on desktop, full-screen sheet on phone. */
+.ot-lib-filters {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--ot-border-soft);
+}
+.ot-lib-search { position: relative; flex: 1 1 220px; min-width: 0; display: block; }
+.ot-lib-search .ot-input { padding-left: 28px; width: 100%; }
+.ot-lib-search-ico { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--ot-muted); pointer-events: none; }
+.ot-lib-project { flex: 0 1 180px; width: auto; min-width: 0; max-width: 100%; }
+.ot-lib-body { flex: 1; min-height: 0; display: flex; min-width: 0; }
+.ot-lib-list { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 6px 14px 24px; }
+.ot-lib-view.is-reading .ot-lib-list { flex: 0 0 clamp(300px, 38%, 460px); border-right: 1px solid var(--ot-border-soft); }
+.ot-lib-group { margin-top: 10px; }
+.ot-lib-group-title {
+  font-size: var(--ot-fs-xs);
+  font-weight: 600;
+  color: var(--ot-meta);
+  padding: 4px 6px;
+  position: sticky;
+  top: -6px;
+  background: var(--ot-canvas);
+  z-index: 1;
+}
+.ot-lib-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--ot-r-row);
+  background: transparent;
+  color: var(--ot-text);
+  cursor: pointer;
+}
+.ot-lib-row:hover { background: var(--ot-bg-hover); }
+.ot-lib-row.is-active { background: var(--ot-bg-active); }
+.ot-lib-kind {
+  flex: none;
+  font-size: var(--ot-fs-xs);
+  line-height: 1.5;
+  padding: 0 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.ot-lib-kind.is-plan { color: var(--ek-brand); background: color-mix(in srgb, var(--ek-brand) 12%, transparent); }
+.ot-lib-kind.is-deliverable { color: var(--ek-sage); background: color-mix(in srgb, var(--ek-sage) 13%, transparent); }
+.ot-lib-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ot-lib-row-title {
+  font-size: var(--ot-fs-sm);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ot-lib-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  min-width: 0;
+  font-size: var(--ot-fs-xs);
+  color: var(--ot-meta);
+  overflow-wrap: anywhere;
+}
+.ot-lib-note { display: flex; align-items: center; gap: 6px; padding: 12px 8px; font-size: var(--ot-fs-xs); color: var(--ot-text-2); }
+.ot-lib-note.is-error { color: var(--ek-brick); flex-wrap: wrap; }
+.ot-lib-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 56px 20px;
+  text-align: center;
+  color: var(--ot-text-2);
+  font-size: var(--ot-fs-sm);
+  text-wrap: balance;
+}
+.ot-lib-more { display: block; margin: 10px auto 0; }
+.ot-lib-reader { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; background: var(--ot-canvas); }
+.ot-lib-reader-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 16px 8px;
+}
+.ot-lib-reader-back { display: none; }
+.ot-lib-reader-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ot-lib-reader-title > strong { font-size: var(--ot-fs-md); line-height: 1.35; overflow-wrap: anywhere; }
+.ot-lib-reader-actions { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 10px; border-bottom: 1px solid var(--ot-border-soft); }
+.ot-lib-reader-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 18px 32px; }
+/* Todo 215 B: document typography of the reading pane (.ot-doc-md, scoped under .ot-lib-doc; named apart from .ot-md so the chat Markdown rules stay the only .ot-md rules). Chat's clamp (.ot-md-wrap.is-clamped) is never
+   used here; headings, quotes, rules, tables and task lists get their own scale instead of browser defaults. */
+.ot-lib-reader-body.has-toc { display: grid; grid-template-columns: minmax(0, 1fr) 200px; column-gap: 24px; align-items: start; }
+.ot-lib-doc { min-width: 0; }
+.ot-lib-doc .ot-doc-md { max-width: 76ch; margin: 0 auto; line-height: 1.7; font-size: var(--ot-fs-sm); overflow-wrap: anywhere; user-select: text; }
+.ot-lib-doc .ot-doc-md h1, .ot-lib-doc .ot-doc-md h2, .ot-lib-doc .ot-doc-md h3, .ot-lib-doc .ot-doc-md h4, .ot-lib-doc .ot-doc-md h5, .ot-lib-doc .ot-doc-md h6 { font-weight: 650; line-height: 1.35; color: var(--ot-text); scroll-margin-top: 12px; }
+.ot-lib-doc .ot-doc-md h1 { font-size: 1.35rem; margin: 1.4em 0 0.6em; padding-bottom: 0.3em; border-bottom: 1px solid var(--ot-border-soft); }
+.ot-lib-doc .ot-doc-md h2 { font-size: 1.15rem; margin: 1.3em 0 0.5em; }
+.ot-lib-doc .ot-doc-md h3 { font-size: 1rem; margin: 1.15em 0 0.45em; font-weight: 600; color: var(--ot-text-2); }
+.ot-lib-doc .ot-doc-md h4 { font-size: var(--ot-fs-sm); margin: 1em 0 0.4em; }
+.ot-lib-doc .ot-doc-md h5, .ot-lib-doc .ot-doc-md h6 { font-size: var(--ot-fs-xs); margin: 0.9em 0 0.35em; color: var(--ot-text-2); }
+.ot-lib-doc .ot-doc-md > :first-child { margin-top: 0; }
+.ot-lib-doc .ot-doc-md p { margin: 0 0 0.8em; }
+.ot-lib-doc .ot-doc-md ul, .ot-lib-doc .ot-doc-md ol { margin: 0 0 0.8em; padding-left: 1.6em; }
+.ot-lib-doc .ot-doc-md li { margin: 0.2em 0; }
+.ot-lib-doc .ot-doc-md li > ul, .ot-lib-doc .ot-doc-md li > ol { margin: 0.2em 0 0; }
+.ot-lib-doc .ot-doc-md li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.35em; }
+.ot-lib-doc .ot-doc-md li > input[type="checkbox"] { margin: 0 0.45em 0 0; vertical-align: -0.12em; width: 0.95em; height: 0.95em; accent-color: var(--ek-sage); opacity: 1; }
+.ot-lib-doc .ot-doc-md blockquote { margin: 0 0 0.9em; padding: 0.5em 0.9em; border-left: 3px solid color-mix(in srgb, var(--ek-brand) 45%, var(--ot-border)); background: color-mix(in srgb, var(--ek-brand) 5%, transparent); color: var(--ot-text-2); border-radius: 0 6px 6px 0; }
+.ot-lib-doc .ot-doc-md blockquote > :last-child { margin-bottom: 0; }
+.ot-lib-doc .ot-doc-md hr { border: 0; border-top: 1px solid var(--ot-border-soft); margin: 1.4em 0; }
+.ot-lib-doc .ot-doc-md table { border-collapse: collapse; margin: 0; font-size: var(--ot-fs-xs); }
+.ot-lib-doc .ot-doc-md th, .ot-lib-doc .ot-doc-md td { padding: 6px 10px; border: 1px solid var(--ot-border-soft); text-align: left; vertical-align: top; }
+.ot-lib-doc .ot-doc-md th:first-child, .ot-lib-doc .ot-doc-md td:first-child { padding-left: 10px; }
+/* Words in a cell are not split (break-word leaves the min-content width alone); a wide table scrolls instead. */
+.ot-lib-doc .ot-doc-md th, .ot-lib-doc .ot-doc-md td { overflow-wrap: break-word; word-break: normal; }
+.ot-lib-doc .ot-doc-md thead th { background: var(--ot-surface-2); font-weight: 600; }
+.ot-lib-doc .ot-doc-md tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--ot-text) 5%, transparent); }
+.ot-doc-code { position: relative; margin: 0 0 0.9em; }
+/* Pictures of a document (design screenshots) are shown at their width, not the chat's 360px thumbnail height. */
+.ot-lib-doc .ot-doc-md .ot-local-img { max-height: 80vh; margin: 8px 0 12px; }
+/* Todo 219: adjacent pictures of a document → grid of figures (groupDocFigures). Columns follow the width of the
+   document body: the container is the body itself (.ot-doc-md, capped by max-width 76ch), not the reading pane, so
+   the grid never widens past the body. 2 columns by default; 3 for groups of 3+ when the body (.ot-doc-md, under its
+   76ch cap) is ≥760px. With today's 76ch cap the body is ~622px at most, so that 3-column rule does not apply and
+   desktop renders 2 columns; the rule is kept on purpose for the case where the body width cap is relaxed later.
+   1 column when the viewport is below 640px (phone). Grid pictures are capped at 60vh, a lone picture keeps 80vh;
+   width auto + max-width 100% + height auto keep the box at the picture's own aspect ratio (no stretch, no
+   letterbox). Pictures in table cells are capped small and never collapse to 0 or get clipped (the table wrapper
+   scrolls horizontally). */
+.ot-lib-doc .ot-doc-md { container: ot-doc-body / inline-size; }
+.ot-lib-doc .ot-doc-md .ot-doc-gallery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 10px 0 14px; align-items: start; }
+@container ot-doc-body (min-width: 760px) {
+  .ot-lib-doc .ot-doc-md .ot-doc-gallery:not([data-count="2"]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 639.98px) {
+  .ot-lib-doc .ot-doc-md .ot-doc-gallery { grid-template-columns: minmax(0, 1fr); }
+}
+.ot-lib-doc .ot-doc-md .ot-doc-fig { margin: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ot-lib-doc .ot-doc-md .ot-doc-fig--single { margin: 8px 0 12px; }
+.ot-lib-doc .ot-doc-md .ot-doc-fig .ot-local-img { margin: 0; }
+.ot-lib-doc .ot-doc-md .ot-doc-gallery .ot-doc-fig img, .ot-lib-doc .ot-doc-md .ot-doc-gallery .ot-doc-fig .ot-local-img { width: auto; max-width: 100%; height: auto; max-height: 60vh; object-fit: contain; align-self: center; }
+.ot-lib-doc .ot-doc-md .ot-doc-gallery .ot-doc-fig .ot-local-img.is-loading { height: 140px; }
+.ot-lib-doc .ot-doc-md .ot-doc-fig .ot-local-img-error { margin: 0; overflow-wrap: anywhere; }
+.ot-lib-doc .ot-doc-md .ot-doc-fig figcaption { font-size: var(--ot-fs-xs); color: var(--ot-muted); text-align: center; line-height: 1.45; overflow-wrap: anywhere; }
+.ot-lib-doc .ot-doc-md td img, .ot-lib-doc .ot-doc-md th img { max-width: 100%; min-width: 48px; height: auto; max-height: 220px; object-fit: contain; }
+.ot-lib-doc .ot-doc-md td .ot-local-img, .ot-lib-doc .ot-doc-md th .ot-local-img { margin: 2px 0; max-height: 220px; }
+.ot-lib-doc .ot-doc-md .ot-doc-code pre { margin: 0; max-width: 100%; overflow-x: auto; padding-top: 32px; }
+/* Code keeps its lines and indentation and scrolls sideways (chat wraps code; a document does not). */
+.ot-lib-doc .ot-doc-md .ot-doc-code pre code { white-space: pre; overflow-wrap: normal; word-break: normal; }
+.ot-doc-code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  font-size: var(--ot-fs-xs);
+  line-height: 1.5;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ot-border);
+  background: var(--ot-canvas);
+  color: var(--ot-text-2);
+  cursor: pointer;
+}
+.ot-doc-code-copy:hover { color: var(--ot-text); background: var(--ot-bg-hover); }
+.ot-lib-toc {
+  position: sticky;
+  top: 0;
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0 2px 12px;
+  border-left: 1px solid var(--ot-border-soft);
+  font-size: var(--ot-fs-xs);
+}
+.ot-lib-toc-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; color: var(--ot-meta); padding: 2px 6px 6px; }
+.ot-lib-toc-close { display: none; }
+.ot-lib-toc-item {
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: var(--ot-text-2);
+  padding: 3px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.5;
+}
+.ot-lib-toc-item:hover { background: var(--ot-bg-hover); color: var(--ot-text); }
+.ot-lib-toc-item.is-h1 { color: var(--ot-text); font-weight: 600; }
+.ot-lib-toc-item.is-h2 { padding-left: 16px; color: var(--ot-text); }
+.ot-lib-toc-item.is-h3 { padding-left: 26px; }
+.ot-lib-toc-btn { display: none; }
+.ot-lib-draft-note { color: var(--ek-ochre); }
+.ot-lib-kind.is-report { color: var(--ot-text-2); background: var(--ot-surface-2); }
+.ot-lib-kind.is-review { color: var(--ek-ochre); background: color-mix(in srgb, var(--ek-ochre) 13%, transparent); }
+.ot-lib-kind.is-draft { color: var(--ot-meta); background: transparent; box-shadow: inset 0 0 0 1px var(--ot-border); }
+@media (max-width: 1100px) {
+  .ot-lib-reader-body.has-toc { display: block; }
+  .ot-lib-reader-body.has-toc .ot-lib-toc:not(.is-open) { display: none; }
+  .ot-lib-toc-btn { display: inline-flex; }
+}
+
+/* Todo 215: 「记忆已更新」 badge next to 持久记忆库 and the per-row tag. */
+.ot-mem-updated-badge {
+  border: 0;
+  cursor: pointer;
+  font-size: var(--ot-fs-xs);
+  line-height: 1.5;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--ek-sage);
+  background: color-mix(in srgb, var(--ek-sage) 13%, transparent);
+}
+.ot-mem-updated-tag {
+  font-size: var(--ot-fs-xs);
+  line-height: 1.4;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--ek-sage);
+  background: color-mix(in srgb, var(--ek-sage) 13%, transparent);
+}
+
+@media (max-width: 780px) {
+  .ot-lib-filters { padding: 8px 10px; gap: 6px; }
+  .ot-lib-search { flex-basis: 100%; }
+  .ot-lib-project { flex: 1 1 140px; }
+  .ot-lib-list { padding: 4px 8px 20px; }
+  .ot-lib-view.is-reading .ot-lib-list { flex: 1 1 auto; border-right: 0; }
+  .ot-lib-row { padding: 8px 6px; }
+  /* The reading pane covers the screen; its back button returns to the list. */
+  .ot-lib-reader {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .ot-lib-reader-back { display: inline-flex; }
+  .ot-lib-reader-close { display: none; }
+  .ot-lib-reader-head { padding: 8px 10px 6px; }
+  .ot-lib-reader-actions { padding: 0 10px 8px; }
+  .ot-lib-reader-body { padding: 12px 12px 28px; }
+  .ot-lib-doc .ot-doc-md { max-width: 100%; }
+}
+/* Narrow reader (phone, or a desktop pane too narrow for a side column): the TOC is a sheet opened by 目录. */
+@media (max-width: 1100px) {
+  .ot-lib-toc.is-open {
+    position: fixed;
+    inset: auto 0 0 0;
+    z-index: 70;
+    max-height: 60vh;
+    padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    border-left: 0;
+    border-top: 1px solid var(--ot-border);
+    border-radius: 14px 14px 0 0;
+    background: var(--ot-canvas);
+    /* The rest of the reader is dimmed behind the sheet. */
+    box-shadow: var(--ot-elev-2), 0 0 0 100vmax color-mix(in srgb, var(--ot-text) 22%, transparent);
+    font-size: var(--ot-fs-sm);
+  }
+  .ot-lib-toc.is-open .ot-lib-toc-close { display: inline-flex; }
+  .ot-lib-toc.is-open .ot-lib-toc-item { padding-top: 8px; padding-bottom: 8px; }
+}
+/* ---------- Todo 221 phone tab bar: primary + 更多 ---------- */
+/* (Written "Todo 221", not with a hash sign: tests/t142-ui-audit-polish.test.mjs scans every rule after the 142 block for hex-looking text.) */
+/* The drawer foot keeps .ot-left-foot--tabs (five columns, one row): 配额 / 记录 / 档案 / Agent / 更多.
+   「更多」 opens a bottom sheet (Radix Dialog, portalled above the drawer) listing all seven destinations. */
+.ot-more-nav-overlay { position: fixed; inset: 0; z-index: 64; background: var(--ot-scrim); }
+.ot-more-nav-overlay[data-state="open"] { animation: ot-fade-in var(--ot-dur-shell) var(--ot-ease-shell); }
+.ot-more-nav-sheet {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 65;
+  width: 100%; max-width: 520px; max-height: 80vh; margin: 0 auto; overflow-y: auto;
+  display: flex; flex-direction: column;
+  padding: 6px 8px max(10px, env(safe-area-inset-bottom));
+  background: var(--ot-bg-1); color: var(--ot-text);
+  border: 1px solid var(--ot-border); border-bottom: 0; border-radius: 14px 14px 0 0;
+  box-shadow: var(--ot-shadow-lg);
+}
+.ot-more-nav-sheet:focus { outline: none; }
+.ot-more-nav-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 4px 6px 10px; }
+.ot-more-nav-title { margin: 0; font-size: var(--ot-fs-md); font-weight: 600; }
+.ot-more-nav-list { display: flex; flex-direction: column; gap: 2px; }
+.ot-more-nav-row {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 6px 10px;
+  border-radius: var(--ek-r-md); text-align: left; color: var(--ot-text-2);
+}
+.ot-more-nav-row:hover { background: var(--ek-hover); color: var(--ot-text); }
+.ot-more-nav-row:focus-visible { outline: 2px solid var(--ek-brand); outline-offset: -2px; }
+.ot-more-nav-row.is-active { color: var(--ot-text); font-weight: 600; background: var(--ek-hover); box-shadow: inset 3px 0 0 var(--ek-nav-system-rail); }
+.ot-more-nav-icon { flex: none; }
+.ot-more-nav-text { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.ot-more-nav-label { font-size: var(--ot-fs-sm); }
+.ot-more-nav-hint { font-size: var(--ot-fs-xs); font-weight: 400; color: var(--ot-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Todo 221 end */
+
+/* ---------- Todo 225: divider drag without board flicker ----------
+   While the chat/board divider is dragged the shell carries data-split-dragging: the col-resize cursor covers the
+   whole shell, text cannot be selected, and the board neither smooth-scrolls nor replays card animations or
+   colour transitions on every frame. Removing the attribute on release restores everything. */
+.ot-shell[data-split-dragging] { cursor: col-resize; user-select: none; -webkit-user-select: none; }
+.ot-shell[data-split-dragging] * { cursor: col-resize !important; }
+.ot-shell[data-split-dragging] .ot-board-grid { scroll-behavior: auto; }
+.ot-shell[data-split-dragging] .ot-card { animation: none !important; transition: none !important; }
+/* ---------- Todo 225 end ---------- */
+
+/* ---------- Todo 220: Chief aurora (方案 C) ----------
+   大总管对话栏的极光流体背景层（ChiefAurora.jsx）。参数照 docs/design/chief-visuals/CHIEF-VISUALS.md 方案 C 与
+   preview/fx.css。只动 transform / opacity，柔边全靠渐变，不用 filter。
+   层级：.ot-chat 本身是层叠上下文（isolation + 容器查询的 layout containment），光斑层 z-index:-1 画在栏背景之上、
+   所有子元素之下，因此不给 .ot-col-bar / .ot-chat-stream / .ot-composer-wrap 加 position（手机展开态输入区是
+   position:fixed，改成 relative 会把它拉回文档流）。
+   显存：元素做成设计尺寸的 1/2.3，再 scale(2.3) 放大；will-change:transform 让合成层按小尺寸光栅化。
+   --c-w 是设计稿里的光斑宽度，--c-m 把小元素的中心对齐到设计稿大光斑的中心（百分比外边距按栏宽计）。 */
+.ot-chat { position: relative; isolation: isolate; }
+.ot-aurora { position: absolute; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; contain: strict; }
+.ot-aurora-blob {
+  --c-w: 115%;
+  --c-a: 18%;
+  --c-m: calc((var(--c-w) - var(--c-w) / 2.3) / 2);
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  width: calc(var(--c-w) / 2.3);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--c-col) var(--c-a), transparent), transparent);
+  transform: scale(2.3);
+  transition: opacity 900ms var(--ek-ease);
+}
+:root[data-scheme="dark"] .ot-aurora-blob { --c-a: 30%; }
+.ot-aurora-c1 { --c-col: var(--ek-brand); left: -45%; top: -25%; margin-left: var(--c-m); margin-top: var(--c-m); animation: otAuroraDrift1 40s ease-in-out -12s infinite alternate; }
+.ot-aurora-c2 { --c-col: var(--ek-wisteria); right: -50%; top: 12%; margin-right: var(--c-m); margin-top: var(--c-m); animation: otAuroraDrift2 46s ease-in-out -14s infinite alternate; }
+.ot-aurora-c3 { --c-col: var(--ek-teal); left: -20%; top: 66%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: .75; animation: otAuroraDrift3 52s ease-in-out -16s infinite alternate; }
+/* 常驻三团只用 top 锚点：光斑尺寸随栏宽、top/bottom 百分比随栏高，bottom 锚点在窄而高的默认栏（396×800）里会把
+   c3 推出可视区（396×900 实测只剩 0%）。改后实测可见比例：396×900 为 31/56/56%，396×700 为 38/56/43%，
+   640×900 为 42/56/34%；396×1100 时 c1 为 24%。 */
+.ot-aurora-run { --c-col: var(--ot-dot-doing); --c-w: 80%; left: 10%; top: 30%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: 0; }
+.ot-aurora-wait { --c-col: var(--ot-dot-confirm); --c-w: 100%; left: 0; top: 62%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: 0; }
+/* 三态（Todo 223）：空闲也缓慢漂移。单程 40/46/52s，位移幅度与原关键帧相同；负延迟让页面一打开就处在
+   ease-in-out 曲线的中段，而不是起步最慢的那一截（从 0 起步时桌面 c3 头 8 秒只动 3.7px）。
+   运行中、等待光斑平时不挂动画，只在对应状态才有动画，所以空闲时手机只有 c1/c2 两条动画、桌面三条。
+   will-change 只挂在真正在动 transform 的元素上：opacity 为 0 的运行/等待光斑不再常驻合成层。 */
+.ot-aurora[data-state] .ot-aurora-c1, .ot-aurora[data-state] .ot-aurora-c2, .ot-aurora[data-state] .ot-aurora-c3, .ot-aurora[data-state="run"] .ot-aurora-run { will-change: transform; }
+.ot-aurora[data-state="run"] .ot-aurora-run { opacity: 1; }
+/* 回答中：运行光斑 22.4s 一个往返，同一条关键帧里叠 2.8s 一次的明暗起伏（1 ↔ .78），读起来像「正在输出」；
+   合成一条动画是为了手机运行态总共只有 3 条动画（c1 / c2 / run）。
+   c1/c2 不随运行态改 animation-duration：改周期会让已播放时长按新周期重算进度，进入和退出运行态的那一帧光斑
+   会瞬移（1440×900 实测 c1 28.7px、c2 33.2px），「加速」交给运行光斑。 */
+.ot-aurora[data-state="run"] .ot-aurora-run { animation: otAuroraRun 22.4s ease-in-out infinite; }
+.ot-aurora[data-state="wait"] .ot-aurora-c1, .ot-aurora[data-state="wait"] .ot-aurora-c2 { opacity: .55; }
+.ot-aurora[data-state="wait"] .ot-aurora-wait { opacity: 1; animation: otAuroraBreath 5s ease-in-out infinite; }
+/* 前置 scale(2.3) 后，translate 的百分比按小元素计再被放大 2.3 倍，等于设计稿大光斑的位移 */
+@keyframes otAuroraDrift1 { from { transform: scale(2.3) translate3d(0, 0, 0) scale(1); } to { transform: scale(2.3) translate3d(18%, 12%, 0) scale(1.08); } }
+@keyframes otAuroraDrift2 { from { transform: scale(2.3) translate3d(0, 0, 0) scale(1.05); } to { transform: scale(2.3) translate3d(-16%, 10%, 0) scale(.95); } }
+@keyframes otAuroraDrift3 { from { transform: scale(2.3) translate3d(0, 0, 0); } to { transform: scale(2.3) translate3d(14%, -10%, 0); } }
+@keyframes otAuroraBreath { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+/* transform 只在 0/50/100% 出现，ease-in-out 按属性分段生效：位移是平滑的一去一回（幅度同 otAuroraDrift2），
+   opacity 每 6.25%（2.8s 的一半）翻一次。 */
+@keyframes otAuroraRun { 0%, 100% { transform: scale(2.3) translate3d(0, 0, 0) scale(1.05); opacity: 1; } 50% { transform: scale(2.3) translate3d(-16%, 10%, 0) scale(.95); opacity: 1; } 12.5%, 25%, 37.5%, 62.5%, 75%, 87.5% { opacity: 1; } 6.25%, 18.75%, 31.25%, 43.75%, 56.25%, 68.75%, 81.25%, 93.75% { opacity: .78; } }
+@keyframes otAuroraGlow { 0%, 100% { opacity: 1; } 50% { opacity: .9; } }
+/* 手机（视口 ≤780px，与仓库手机断点一致）：去掉青色光斑、光斑放大。品牌与藤紫漂移 46s 一个单程：原来的 90s 在
+   手机上每秒不到 2px，看起来是静止的。不用容器查询：桌面默认对话栏轨道是 396px，按栏宽判断会让默认桌面也命中手机分支。 */
+@media (max-width: 780px) {
+  .ot-aurora-c3 { display: none; }
+  .ot-aurora-blob { --c-w: 150%; }
+  .ot-aurora-c1, .ot-aurora-c2 { animation-duration: 46s; }
+}
+/* 降级：减弱动态效果的用户要避开位移带来的前庭刺激，所以所有位移动画停掉、静态配色保留；
+   但轻微的明暗变化不引起前庭不适，保留品牌光斑 24s 一次、1 ↔ .9 的呼吸，画面不至于死板。
+   等待确认光斑固定 0.8（等待态不叠呼吸，c1 保持 .55）。 */
+@media (prefers-reduced-motion: reduce) {
+  .ot-aurora-blob { animation: none !important; transition: none !important; will-change: auto !important; }
+  .ot-aurora:not([data-state="wait"]) .ot-aurora-c1 { animation: otAuroraGlow 24s ease-in-out infinite !important; }
+  .ot-aurora[data-state="wait"] .ot-aurora-wait { opacity: .8; }
+}
+/* 头像疲劳（方案 C ③）：连续段只有首条显示头像，后续条目保留同宽占位 + 细竖线，正文左缘不动 */
+.ot-msg-chief-avatar.is-continued { width: 26px; }
+.ot-msg-chief-thread { display: block; width: 1px; height: 18px; background: var(--ot-border); margin: 2px auto 0; }
+@media (max-width: 780px) {
+  .ot-msg-chief-avatar.is-continued { width: 22px; }
+}
+/* ---------- Todo 220: Chief aurora (方案 C) end ---------- */

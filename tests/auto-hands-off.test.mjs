@@ -340,7 +340,8 @@ test('AUTO line: the board renders it from the active topic and the lane counts;
   assert.equal(board.split('data-testid="board-auto-watch"').length - 1, 2, 'one button form, one status form')
   assert.match(board, /if \(laneModes\.confirm === 'rail'\) toggleCol\('confirm'\)/)
   // On a narrow board the amber jump pill already says it: the attention form is not shown twice.
-  assert.match(board, /autoWatch && !\(autoWatch\.mode === 'attention' && boardWidth > 0 && boardWidth < 880\)/)
+  // Todo 225: the narrow test (boardWidth < 880, never at 0) moved into boardHeadNarrow() with a 24px hysteresis band.
+  assert.match(board, /autoWatch && !\(autoWatch\.mode === 'attention' && headNarrow\)/)
   assert.match(board, /data-attention=\{col\.id === 'confirm' && humanCount > 0 \? 'true' : undefined\}/)
 })
 

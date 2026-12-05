@@ -179,7 +179,7 @@ export const SETTING_EFFECT = {
   chiefModel: '即改即存。下一轮总管回复起生效，正在进行的这一轮不变。',
   chiefStrict: '即改即存（开关与思考上限都是）。下一轮总管回复起生效。',
   charter: '点「保存」后写入。下一轮总管回复起生效。',
-  chiefAuthority: '即改即存。总管下一次调用对应工具时生效；「参考宿主记忆」下一轮总管回复起生效。',
+  chiefAuthority: '即改即存；工具下次调用、宿主记忆下一轮生效。',
   concurrency: '即改即存，立刻生效，新上限仅影响排队任务。',
   cloneRoot: '点「保存」后写入。仅影响下次从 GitHub 导入的项目。',
   sessionMode: '即改即存。新会话生效，旧会话需点「整理历史会话」。',
@@ -229,14 +229,14 @@ export function autoWatchSummary({ autopilot, human = 0, chief = 0, running = 0 
       mode: 'calm',
       label: 'AUTO 值守中',
       detail: flow ? '无需你处理' : '暂无任务在跑',
-      title: `本话题已开 AUTO：方案、返工、审查与合并由总管跟进${flow ? `（${flow}）` : ''}，现在没有需要你处理的事。只有部署放行、连续失败这类关口才会来找你。`,
+      title: `AUTO 已开：方案至合并由总管跟进${flow ? `（${flow}）` : ''}，部署放行与连续失败需人工。`,
     }
   }
   return {
     mode: 'manual',
     label: 'AUTO 关',
     detail: '关口等你确认',
-    title: '本话题没有开 AUTO：方案、审查退回与合并的每个关口都会停下来等你。在输入框工具条打开 AUTO 后改由总管跟进。',
+    title: 'AUTO 关：各关口等人工确认；输入框工具条打开 AUTO 后由总管跟进。',
   }
 }
 

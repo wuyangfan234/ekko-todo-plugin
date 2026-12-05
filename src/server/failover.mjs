@@ -1,8 +1,80 @@
 import { randomUUID } from 'node:crypto'
 import { MODEL_CONFIG_LIMITS, assertMaxLength, clampText } from './diff-budget.mjs'
+export { formatShanghaiTime } from '../shared/shanghai-time.mjs'
 
-export const CONFIG_COOLDOWN_MS = 60 * 60 * 1000 // 1 hour, matching Todos failover semantics
+export const CONFIG_COOLDOWN_MS = 60 * 60 * 1000 // default 1 hour, matching Todos failover semantics
 export const MAX_MODEL_CONFIGS = 8
+// #212: per-agent cooldown after a model failure, in minutes (agents.model_cooldown_minutes).
+export const DEFAULT_MODEL_COOLDOWN_MINUTES = 60
+// #214: the upper bound of both windows is 30 days (was 1440 = 1 day in #212).
+export const MAX_MODEL_COOLDOWN_MINUTES = 43200
+// #214: a quota_spent failure (weekly / plan limit) freezes the config for 7 days by default
+// (agents.quota_cooldown_minutes; 0 = use the normal window).
+export const DEFAULT_QUOTA_COOLDOWN_MINUTES = 10080
+export const QUOTA_COOLDOWN_CATEGORY = 'quota_spent'
+
+/**
+ * #212: an agent's cooldown minutes as stored: an integer 0..43200 (#214); missing or not a number -> 60.
+ * 0 = no cooldown (a failed config may be tried again at once).
+ */
+export function normalizeCooldownMinutes(raw, fallback = DEFAULT_MODEL_COOLDOWN_MINUTES) {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(0, Math.min(MAX_MODEL_COOLDOWN_MINUTES, Math.round(n)))
+}
+
+/** #214: an agent's quota cooldown minutes as stored: integer 0..43200; missing or not a number -> 10080. */
+export function normalizeQuotaCooldownMinutes(raw, fallback = DEFAULT_QUOTA_COOLDOWN_MINUTES) {
+  return normalizeCooldownMinutes(raw, fallback)
+}
+
+/** #212: the cooldown window of an agent in milliseconds (default 1 hour for agents without the field). */
+export function agentCooldownMs(agent) {
+  return normalizeCooldownMinutes(agent?.modelCooldownMinutes) * 60 * 1000
+}
+
+/**
+ * #214: the window of a quota_spent failure in milliseconds: the agent's quotaCooldownMinutes (default 7 days);
+ * 0 = the normal window (`cooldownMs`, default agentCooldownMs(agent)).
+ */
+export function agentQuotaCooldownMs(agent, cooldownMs = agentCooldownMs(agent)) {
+  const minutes = normalizeQuotaCooldownMinutes(agent?.quotaCooldownMinutes)
+  return minutes === 0 ? cooldownMs : minutes * 60 * 1000
+}
+
+/** #214: the window that applies to one cooldown record: quota_spent -> quotaCooldownMs, any other -> cooldownMs. */
+export function cooldownWindowMs(cd, cooldownMs = CONFIG_COOLDOWN_MS, quotaCooldownMs = cooldownMs) {
+  return cd && cd.category === QUOTA_COOLDOWN_CATEGORY ? quotaCooldownMs : cooldownMs
+}
+
+/**
+ * #212: ids of the configs whose last recorded failure is still inside its cooldown window.
+ * #214: the window is per record (cooldownWindowMs); without `quotaCooldownMs` every record uses `cooldownMs`.
+ */
+export function coolingConfigIds(cooldowns = [], nowMs = Date.now(), cooldownMs = CONFIG_COOLDOWN_MS, quotaCooldownMs = cooldownMs) {
+  const ids = new Set()
+  for (const cd of Array.isArray(cooldowns) ? cooldowns : []) {
+    if (!cd || !cd.configId) continue
+    const windowMs = cooldownWindowMs(cd, cooldownMs, quotaCooldownMs)
+    if (windowMs > 0 && (nowMs - Number(cd.failedAt || 0)) < windowMs) ids.add(cd.configId)
+  }
+  return ids
+}
+
+/**
+ * #214: the agent's cooldown records for display, each with the window that applies to it (`windowMs`) and when
+ * it ends (`untilMs` = failedAt + windowMs; not later than now = not cooling). Computed by the server so the board
+ * does not repeat the rule.
+ */
+export function annotateCooldowns(cooldowns = [], agent = {}) {
+  const cooldownMs = agentCooldownMs(agent)
+  const quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs)
+  return (Array.isArray(cooldowns) ? cooldowns : []).map(cd => {
+    const windowMs = cooldownWindowMs(cd, cooldownMs, quotaCooldownMs)
+    return { ...cd, windowMs, untilMs: Number(cd?.failedAt || 0) + windowMs }
+  })
+}
 
 const NON_SWITCHABLE_PATTERNS = [
   /\b(abort(ed)?|cancel(led|ed)?|stopped by user|manually stopped|user stopped)\b/i,
@@ -177,7 +249,8 @@ export function resolveActiveConfig(agent, activeConfigId = '') {
 
 /**
  * Picks the next healthy fallback configuration in list order,
- * skipping the failed config and any config still inside its 1-hour cooldown window.
+ * skipping the failed config and any config still inside its cooldown window (`cooldownMs`, from
+ * agentCooldownMs(agent); default 1 hour).
  */
 export function selectNextFallbackConfig({
   agent,
@@ -185,17 +258,14 @@ export function selectNextFallbackConfig({
   cooldowns = [],
   nowMs = Date.now(),
   cooldownMs = CONFIG_COOLDOWN_MS,
+  // #214: window of quota_spent records; default from the agent (0 there = cooldownMs).
+  quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs),
 }) {
   const configs = normalizeModelConfigs(agent?.modelConfigs, agent || {})
   if (configs.length <= 1) return null
 
-  const cooledIds = new Set()
+  const cooledIds = coolingConfigIds(cooldowns, nowMs, cooldownMs, quotaCooldownMs)
   if (failedConfigId) cooledIds.add(failedConfigId)
-  for (const cd of cooldowns) {
-    if (cd && cd.configId && (nowMs - Number(cd.failedAt || 0)) < cooldownMs) {
-      cooledIds.add(cd.configId)
-    }
-  }
 
   for (let i = 0; i < configs.length; i += 1) {
     if (!cooledIds.has(configs[i].id)) {
@@ -203,6 +273,66 @@ export function selectNextFallbackConfig({
     }
   }
   return null
+}
+
+/**
+ * #212: the config a run starts on, skipping configs in their failure cooldown.
+ * - `preferredConfigId` found in the agent's list and `explicit` (#213: only a config_id the caller passed in
+ *   this run_build call; never the card's / topic's activeConfigId): that config is used even while cooling
+ *   (`reason: 'explicit-cooling'`).
+ * - Otherwise the preferred config (the id when found, else configs[0]) is used unless it is cooling;
+ *   then the first config in list order that is not cooling (`reason: 'skipped'`).
+ * - Every config cooling: the preferred config, as before (`reason: 'all-cooling'`); the run is never
+ *   held back or failed for it.
+ * Returns { config, index, configs, preferred, preferredIndex, reason } with reason '' when nothing was
+ * cooling for the chosen start.
+ */
+export function pickStartConfig({
+  agent,
+  preferredConfigId = '',
+  explicit = false,
+  cooldowns = [],
+  nowMs = Date.now(),
+  cooldownMs = agentCooldownMs(agent),
+  // #214: window of quota_spent records; default from the agent (0 there = cooldownMs).
+  quotaCooldownMs = agentQuotaCooldownMs(agent, cooldownMs),
+}) {
+  const resolved = resolveActiveConfig(agent, preferredConfigId)
+  const { configs } = resolved
+  // #214: the preferred config's own record says which window it is in (shown by describeStartPick).
+  const preferredRecord = (Array.isArray(cooldowns) ? cooldowns : []).find(cd => cd && cd.configId === resolved.config.id)
+  const base = {
+    configs,
+    preferred: resolved.config,
+    preferredIndex: resolved.index,
+    ...(preferredRecord?.category === QUOTA_COOLDOWN_CATEGORY ? { preferredQuotaMs: quotaCooldownMs } : {}),
+  }
+  const cooling = coolingConfigIds(cooldowns, nowMs, cooldownMs, quotaCooldownMs)
+  if (!cooling.has(resolved.config.id)) return { ...base, config: resolved.config, index: resolved.index, reason: '' }
+  const hitExplicit = explicit && preferredConfigId && configs.some(c => c.id === preferredConfigId)
+  if (hitExplicit) return { ...base, config: resolved.config, index: resolved.index, reason: 'explicit-cooling' }
+  for (let i = 0; i < configs.length; i += 1) {
+    if (!cooling.has(configs[i].id)) return { ...base, config: configs[i], index: i, reason: 'skipped' }
+  }
+  return { ...base, config: resolved.config, index: resolved.index, reason: 'all-cooling' }
+}
+
+/** #212: the timeline / topic line for a start that met a cooling config ('' when nothing to say). */
+export function describeStartPick(pick, cooldownMs) {
+  if (!pick || !pick.reason) return ''
+  const minutes = Math.round(Number(cooldownMs || 0) / 60000)
+  const from = formatConfigLabel(pick.preferred, pick.preferredIndex)
+  // #214: a quota_spent record of the preferred config is in the quota window.
+  const span = pick.preferredQuotaMs !== undefined
+    ? `额度耗尽冷却期（${Math.round(Number(pick.preferredQuotaMs || 0) / 60000)} 分钟）`
+    : `故障冷却期（${minutes} 分钟）`
+  if (pick.reason === 'skipped') {
+    return `${from} 处于${span}，直接从 ${formatConfigLabel(pick.config, pick.index)} 起跑`
+  }
+  if (pick.reason === 'explicit-cooling') {
+    return `${from} 处于${span}，但它是本卡指定的配置，仍按指定配置起跑`
+  }
+  return `全部配置都处于故障冷却期（${minutes} 分钟），按原顺序从 ${from} 起跑`
 }
 
 export function formatConfigLabel(cfg, index = 0) {

@@ -10,6 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { readBundleText } from './helpers/dist-text.mjs'
 import { createDatabase } from '../src/server/db.mjs'
 import { createOrchestrator } from '../src/server/orchestrator.mjs'
 import { registerMcpTools } from '../src/server/mcp-tools.mjs'
@@ -250,9 +251,9 @@ test('#123: the contract, the documents, the server bundle and the version carry
   assert.ok(docs.includes('before it the part after `本次未做任何改动。` read `请到话题「<title>」操作；'), 'and only as what it was before #123')
   const bundle = read('dist/server.mjs')
   for (const literal of ['three steps yourself', 'Never take a card over on your own']) assert.ok(bundle.includes(literal), `server bundle has ${literal}`)
-  // Chinese literals may be written as \uXXXX in the bundle: count both forms.
-  const esc = text => [...text].map(c => (c.charCodeAt(0) > 127 ? `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}` : c)).join('')
-  const has = text => bundle.includes(text) || bundle.toLowerCase().includes(esc(text).toLowerCase())
+  // Chinese literals are written as \uXXXX in the bundle: compare the decoded text (tests/helpers/dist-text.mjs, #218).
+  const bundleText = readBundleText('dist/server.mjs')
+  const has = text => bundleText.includes(text)
   assert.ok(has('看板') || has('话题'), 'control: the way of counting finds a text that is surely there')
   for (const literal of ['不得主动接管', '不必再调用 set_topic_project']) assert.ok(has(literal), `server bundle has ${literal}`)
   const pkg = JSON.parse(read('package.json'))

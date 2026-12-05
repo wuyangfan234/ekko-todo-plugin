@@ -38,7 +38,7 @@ import {
   KIND_LABEL,
   sortLaneCards,
 } from '../utils.js'
-import { resolveLaneModes, pickInitialLane, laneIndexFromScroll, PHONE_MAX_WIDTH } from '../layout.js'
+import { resolveLaneModes, boardHeadNarrow, pickInitialLane, laneIndexFromScroll, PHONE_MAX_WIDTH } from '../layout.js'
 import { matchesQuery, normalizeSearchQuery, todoSearchFields } from '../../shared/search-text.mjs'
 import { groupItems, useWorkspaceSearch } from '../workspace-search.jsx'
 import { LANE_LABEL, autoWatchSummary, confirmLaneCounts, doneLaneWindow, laneEmptyHint, laneEmptyView } from '../trust-view.js'
@@ -273,6 +273,8 @@ export const KanbanCard = memo(function KanbanCard({
   enterDelayMs = -1,
   doneFlash = false,
   liveTick,
+  // Todo 225: false while the chat/board divider is being dragged; the slot then has no layout animation at all.
+  liveLayout = true,
   onOpenTodo,
 }) {
   const cardMotion = useCardMotion({ enterDelayMs, justMovedCol, doneFlash })
@@ -309,8 +311,8 @@ export const KanbanCard = memo(function KanbanCard({
 
   return (
     <m.div
-      layout="position"
-      layoutId={`todo-card-${td.id}`}
+      layout={liveLayout ? 'position' : false}
+      layoutId={liveLayout ? `todo-card-${td.id}` : undefined}
       transition={cardMotion.layoutTransition}
       className="ot-card-slot"
     >
@@ -698,6 +700,9 @@ export const KanbanBoard = memo(function KanbanBoard({
   onSearch,
   // Optional clock override (ms) for deterministic 7-day done window rendering in tests.
   now: nowProp,
+  // Todo 225: true while the chat/board divider is dragged. The measured width is then frozen (lane folds and head
+  // pills keep their state) and cards drop their layout animation; the latest width is applied once on release.
+  measurePaused = false,
 }) {
   const [collapsedCols, setCollapsedCols] = useState({})
   const [showAllDone, setShowAllDone] = useState(false)
@@ -725,8 +730,16 @@ export const KanbanBoard = memo(function KanbanBoard({
   const shownLanesRef = useRef([])
   const gridRef = useRef(null)
   const laneScrollRafRef = useRef(0)
+  const prevLaneModesRef = useRef(null)
+  const headNarrowRef = useRef(false)
   // Measured width of the lane area (0 = not laid out yet, e.g. the board pane is hidden on a phone).
   const [boardWidth, setBoardWidth] = useState(0)
+  const measurePausedRef = useRef(measurePaused)
+  measurePausedRef.current = measurePaused
+  // Cards stay without layout animation until two frames after the release, so the one post-drag re-layout jumps
+  // straight to its final place instead of tweening.
+  const [layoutHold, setLayoutHold] = useState(false)
+  const liveLayout = !measurePaused && !layoutHold
   const [isPhone, setIsPhone] = useState(() => (typeof window !== 'undefined' ? window.innerWidth <= PHONE_MAX_WIDTH : false))
   // Phone: the lane currently on screen (one lane per page).
   const [phoneLane, setPhoneLane] = useState('')
@@ -743,7 +756,8 @@ export const KanbanBoard = memo(function KanbanBoard({
   useEffect(() => {
     const el = gridRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
-    const measure = () => setBoardWidth(Math.round(el.clientWidth))
+    // While a divider drag runs the width is not committed: no re-render per frame, no structural decision.
+    const measure = () => { if (!measurePausedRef.current) setBoardWidth(Math.round(el.clientWidth)) }
     measure()
     const ro = new ResizeObserver(measure)
     ro.observe(el)
@@ -753,6 +767,16 @@ export const KanbanBoard = memo(function KanbanBoard({
   useEffect(() => () => {
     if (laneScrollRafRef.current) cancelAnimationFrame(laneScrollRafRef.current)
   }, [])
+
+  // Divider released: take the final width once (before paint), then give cards their layout animation back.
+  useLayoutEffect(() => {
+    if (measurePaused) { setLayoutHold(true); return undefined }
+    const el = gridRef.current
+    if (el) setBoardWidth(Math.round(el.clientWidth))
+    let raf2 = 0
+    const raf1 = requestAnimationFrame(() => { raf2 = requestAnimationFrame(() => setLayoutHold(false)) })
+    return () => { cancelAnimationFrame(raf1); if (raf2) cancelAnimationFrame(raf2) }
+  }, [measurePaused])
 
   // Keep external `onlyHumanAttention` prop synchronized with `waitOwner`
   useEffect(() => {
@@ -1071,7 +1095,11 @@ export const KanbanBoard = memo(function KanbanBoard({
 
   // Empty lanes fold into a rail when four open lanes do not fit, so lanes holding cards stay on screen.
   // A lane the user folded or reopened keeps that state; a phone shows one full-width lane per page.
-  const laneModes = resolveLaneModes({ laneIds: LANE_IDS, counts: laneCounts, userCollapsed: collapsedCols, boardWidth, phone: isPhone })
+  // The previous result feeds the fold hysteresis (Todo 225), and so does the head's narrow form below.
+  const laneModes = resolveLaneModes({ laneIds: LANE_IDS, counts: laneCounts, userCollapsed: collapsedCols, boardWidth, phone: isPhone, prevModes: prevLaneModesRef.current })
+  prevLaneModesRef.current = laneModes
+  const headNarrow = boardHeadNarrow(headNarrowRef.current, boardWidth)
+  headNarrowRef.current = headNarrow
 
   // Read by the effect above once this render is committed.
   shownLanesRef.current = lanes
@@ -1134,7 +1162,7 @@ export const KanbanBoard = memo(function KanbanBoard({
           )}
           <ProgressRing done={doneCount} total={totalRingCount} />
           <span className="ot-board-title">看板</span>
-          {!isPhone && attentionCounts.confirm > 0 && boardWidth > 0 && boardWidth < 880 && (
+          {!isPhone && attentionCounts.confirm > 0 && headNarrow && (
             <button
               type="button"
               className="ot-board-jump-btn"
@@ -1151,7 +1179,7 @@ export const KanbanBoard = memo(function KanbanBoard({
           )}
           {/* AUTO line: calm when nothing waits for the user. The amber jump pill above already says "待处理 N" on a
               narrow board, so the attention form only shows where that pill does not. */}
-          {!isPhone && autoWatch && !(autoWatch.mode === 'attention' && boardWidth > 0 && boardWidth < 880) && (
+          {!isPhone && autoWatch && !(autoWatch.mode === 'attention' && headNarrow) && (
             autoWatch.mode === 'attention' ? (
               <button
                 type="button"
@@ -1422,6 +1450,7 @@ export const KanbanBoard = memo(function KanbanBoard({
                             enterDelayMs={entrance?.[td.id] ?? -1}
                             doneFlash={Boolean(doneFlashes[td.id])}
                             liveTick={liveTick}
+                            liveLayout={liveLayout}
                             onOpenTodo={onOpenTodo}
                           />
                         )

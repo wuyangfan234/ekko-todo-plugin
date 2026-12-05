@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
+import { readBundleText } from './helpers/dist-text.mjs'
 import {
   document as miniDoc,
   dispatch,
@@ -243,8 +244,8 @@ test('#197-6: CSS — toggle in the corner outside the tool row; expanded ≥60v
 })
 
 test('#197-7: the built client carries the expand toggle', () => {
-  const dist = read('../dist/client.mjs')
-  const decoded = dist.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+  // Chinese in the bundle is stored as \uXXXX: compare the decoded text (tests/helpers/dist-text.mjs, #218).
+  const decoded = readBundleText('dist/client.mjs')
   for (const s of ['ot-composer-expand', 'btn-composer-expand', 'composer-wrap', '--ot-composer-kb', '展开编辑', '收起编辑']) {
     assert.ok(decoded.includes(s), `dist/client.mjs contains ${s}`)
   }

@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { readBundleText } from './helpers/dist-text.mjs'
 
 // Todo #199: two layout combinations the earlier cards did not cover.
 // A. Chief running + a draft waiting adds the 「排队」 pill to the one-line tool row (#195). In a narrow chat column
@@ -187,8 +188,8 @@ test('#199 B: immersive + phone expanded editor clears the host nav button; non-
 })
 
 test('#199: the built client carries #195, #197, #198 and #199 together', () => {
-  const dist = read('../dist/client.mjs')
-  const decoded = dist.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+  // Chinese in the bundle is stored as \uXXXX: compare the decoded text (tests/helpers/dist-text.mjs, #218).
+  const decoded = readBundleText('dist/client.mjs')
   for (const s of ['flex-wrap: nowrap', 'ekko-todo-immersive', 'ot-composer-expand', 'has-queue', '.ot-composer-wrap.has-queue .ot-queue-send-pill > span', '.ot-shell[data-host-immersive="nav"] .ot-composer-wrap.is-expanded > .ot-composer-context']) {
     assert.ok(decoded.includes(s), `dist/client.mjs contains ${s}`)
   }

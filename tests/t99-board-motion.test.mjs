@@ -310,7 +310,8 @@ test('Todo #99 styles: the particle layer is click-through and clipped, gone und
   assert.equal(burst.height, '0')
   for (const tone of CONFETTI.tones) assert.match(decls(`.ot-confetti-p--${tone}`)['--c'], /^var\(--ek-(brand|sage|ochre)\)$/)
 
-  const reduce = sectionCode.slice(sectionCode.lastIndexOf('@media (prefers-reduced-motion: reduce)'))
+  // The confetti's own reduced-motion block (later sections, e.g. Todo 220, append their own blocks after it).
+  const reduce = sectionCode.slice(sectionCode.lastIndexOf('@media (prefers-reduced-motion: reduce)', sectionCode.indexOf('.ot-confetti-layer { display: none; }')))
   assert.match(reduce, /\.ot-confetti-layer \{ display: none; \}/)
   assert.match(reduce, /\.ot-board-grid \.ot-card \{ transition: none; \}/)
 
@@ -492,13 +493,26 @@ test('Todo #99 board: under reduced motion a completion gives no confetti, only 
   const b = await mountBoard({ reduced: true })
   try {
     const done = [card('t1', 'done', { updatedAt: 2000 }), ...b.first.slice(1)]
-    await b.render(done)
+    // Hold the highlight's own timer (delay === doneFlashMs) until the highlight has been checked: under full-suite
+    // load the render alone can take longer than 150ms, and a real timer would clear the class before we look.
+    const realSetTimeout = globalThis.setTimeout
+    const held = []
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === CARD_MOTION.doneFlashMs) { held.push(fn); return realSetTimeout(() => {}, 0) }
+      return realSetTimeout(fn, ms, ...args)
+    }
+    try {
+      await b.render(done)
+    } finally {
+      globalThis.setTimeout = realSetTimeout
+    }
     assert.equal(b.count('ot-confetti-burst'), 0, 'no confetti')
     assert.equal(b.count('ot-confetti-p'), 0)
     assert.ok(hasClass(b.card('t1'), 'is-done-flash'), 'the completed card is highlighted')
     assert.equal(b.count('is-done-flash'), 1, 'only that card')
     assert.equal(CARD_MOTION.doneFlashMs, 150)
-    await b.mod.React.act(async () => { await sleep(CARD_MOTION.doneFlashMs + 100) })
+    assert.equal(held.length, 1, 'one highlight timer of doneFlashMs was scheduled')
+    await b.mod.React.act(async () => { for (const fn of held.splice(0)) fn() })
     await b.view.settle()
     assert.equal(b.count('is-done-flash'), 0, 'and the highlight ends')
     await b.render(done.map(t => ({ ...t })))

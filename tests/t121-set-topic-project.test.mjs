@@ -501,7 +501,7 @@ test('#121 instructions: every branch names set_topic_project and none sends the
     assert.match(owned, /actually belongs to another project, call set_topic_project/)
     assert.match(owned, /refused/)
     const whole = prompt(ctx.topicOf(topicA.id))
-    assert.match(whole, /`ekko-todo` server — 34 tools/)
+    assert.match(whole, /`ekko-todo` server — 35 tools/)
     assert.match(whole, /`rename_topic`[^\n]*`set_topic_project`[^\n]*`update_topic_brief`|`rename_topic`[^\n]*`update_topic_brief`[^\n]*`set_topic_project`/, 'listed with the topic governance tools')
   } finally { ctx.cleanup() }
 })
@@ -518,7 +518,7 @@ test('#121 contract: the tool, its schema, the documents, the server bundle and 
     assert.equal(ctx.tools.size, Object.keys(contract.tools).length)
   } finally { ctx.cleanup() }
   // 33 with set_topic_project (#121); #125 (0.9.81) added get_todo_detail.
-  assert.equal(Object.keys(contract.tools).length, 34)
+  assert.equal(Object.keys(contract.tools).length, 35)
   const declared = contract.tools.set_topic_project
   assert.ok(declared, 'declared in contracts/plugin.json')
   for (const word of ['#121', 'CALLER_AMBIGUOUS', 'NOT_TOPIC_CHIEF', 'PROJECT_NOT_FOUND', 'TOPIC_ARCHIVED', 'TOPIC_HAS_OTHER_CARDS', 'topic-adopt', 'previousProjectId', 'changed']) assert.ok(declared.description.includes(word), `contract description has ${word}`)

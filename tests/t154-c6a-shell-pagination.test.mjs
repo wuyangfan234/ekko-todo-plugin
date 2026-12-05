@@ -233,7 +233,7 @@ function median(values) {
 // budget: it only turns a hung get-state red. Keep it orders of magnitude above any real measurement.
 const HANG_GUARD_MS = 3000
 
-test('C6A (#154) case 1: O(1) cap holds between 262 and 1000 cards (bytes <= 220 KB, byte ratio <= 1.2x, p50 ratio <= 2.5x; 3000 ms only guards against a hang, not a perf budget)', async t => {
+test('C6A (#154) case 1: O(1) cap holds between 262 and 1000 cards (bytes <= 220 KB, byte ratio <= 1.2x, min CPU-time ratio <= 2.25x; 3000 ms only guards against a hang, not a perf budget)', async t => {
   const env262 = makeEnv('ekko-todo-t154-262-')
   const env1000 = makeEnv('ekko-todo-t154-1000-')
   try {
@@ -242,46 +242,62 @@ test('C6A (#154) case 1: O(1) cap holds between 262 and 1000 cards (bytes <= 220
     await env262.warmRuntime()
     await env1000.warmRuntime()
 
-    const measure = async env => {
-      const times = []
-      const sizes = []
-      let lastSnap = null
-      for (let i = 0; i < 9; i += 1) {
-        const t0 = performance.now()
-        let guardTimer = null
-        // Async hang (a promise that never settles) -> rejected by the guard timer instead of stalling the run.
-        const snap = await Promise.race([
-          env.callRpc('get-state', null),
-          new Promise((_, reject) => {
-            guardTimer = setTimeout(() => reject(new Error(`get-state did not return within ${HANG_GUARD_MS} ms (hang guard, not a perf budget)`)), HANG_GUARD_MS)
-          }),
-        ]).finally(() => clearTimeout(guardTimer))
-        const dt = performance.now() - t0
-        times.push(dt)
-        sizes.push(Buffer.byteLength(JSON.stringify(snap)))
-        lastSnap = snap
-      }
-      return { p50Ms: median(times), times, p50Bytes: median(sizes), sizes, snap: lastSnap }
+    // Each call records its wall time and the CPU time this process spent on it (process.cpuUsage). get-state is
+    // synchronous SQLite work in this process, so its CPU time measures the work done and does not grow while other
+    // processes hold the CPU (the full suite runs test files in parallel). Wall time does: under CPU stress the
+    // wall-clock p50 ratio of healthy code swung 0.35–2.75x (main too) and crossed the old 2.5x gate about 1 run in 10.
+    // The fastest sample of each size is compared: a slower one only means the call ran on a slower core or was
+    // interrupted, never that it did less work.
+    const sampleOnce = async (env, acc) => {
+      const t0 = performance.now()
+      const c0 = process.cpuUsage()
+      let guardTimer = null
+      // Async hang (a promise that never settles) -> rejected by the guard timer instead of stalling the run.
+      const snap = await Promise.race([
+        env.callRpc('get-state', null),
+        new Promise((_, reject) => {
+          guardTimer = setTimeout(() => reject(new Error(`get-state did not return within ${HANG_GUARD_MS} ms (hang guard, not a perf budget)`)), HANG_GUARD_MS)
+        }),
+      ]).finally(() => clearTimeout(guardTimer))
+      const c = process.cpuUsage(c0)
+      acc.cpu.push((c.user + c.system) / 1000)
+      acc.times.push(performance.now() - t0)
+      acc.sizes.push(Buffer.byteLength(JSON.stringify(snap)))
+      acc.snap = snap
     }
-
-    const r262 = await measure(env262)
-    const r1000 = await measure(env1000)
+    // The two sizes are sampled alternately (262, 1000, 1000, 262, …), not as two blocks one after the other, so a
+    // burst of load or a GC falls on both sides.
+    const SAMPLES = 31
+    const a262 = { times: [], cpu: [], sizes: [], snap: null }
+    const a1000 = { times: [], cpu: [], sizes: [], snap: null }
+    for (let i = 0; i < SAMPLES; i += 1) {
+      const order = i % 2 ? [[env1000, a1000], [env262, a262]] : [[env262, a262], [env1000, a1000]]
+      for (const [env, acc] of order) await sampleOnce(env, acc)
+    }
+    const summary = acc => ({ p50Ms: median(acc.times), p50CpuMs: median(acc.cpu), minCpuMs: Math.min(...acc.cpu), times: acc.times, p50Bytes: median(acc.sizes), sizes: acc.sizes, snap: acc.snap })
+    const r262 = summary(a262)
+    const r1000 = summary(a1000)
 
     const byteRatio = r1000.p50Bytes / r262.p50Bytes
     const p50Ratio = r1000.p50Ms / Math.max(0.01, r262.p50Ms)
+    const cpuRatio = r1000.p50CpuMs / Math.max(0.001, r262.p50CpuMs)
+    const cpuMinRatio = r1000.minCpuMs / Math.max(0.001, r262.minCpuMs)
 
-    // Observed numbers go to the log for humans (CI shows them); they are not a gate.
-    t.diagnostic(`[#154 perf] 262 cards: p50=${r262.p50Ms.toFixed(2)} ms bytes=${r262.p50Bytes} | 1000 cards: p50=${r1000.p50Ms.toFixed(2)} ms bytes=${r1000.p50Bytes} | p50Ratio=${p50Ratio.toFixed(2)} byteRatio=${byteRatio.toFixed(3)} | samples262=[${r262.times.map(v => v.toFixed(1)).join(',')}] samples1000=[${r1000.times.map(v => v.toFixed(1)).join(',')}]`)
+    // Observed numbers go to the log for humans (CI shows them); only cpuMinRatio, the bytes and the hang guard gate.
+    t.diagnostic(`[#154 perf] 262 cards: p50=${r262.p50Ms.toFixed(2)} ms cpu p50/min=${r262.p50CpuMs.toFixed(2)}/${r262.minCpuMs.toFixed(2)} ms bytes=${r262.p50Bytes} | 1000 cards: p50=${r1000.p50Ms.toFixed(2)} ms cpu p50/min=${r1000.p50CpuMs.toFixed(2)}/${r1000.minCpuMs.toFixed(2)} ms bytes=${r1000.p50Bytes} | cpuMinRatio=${cpuMinRatio.toFixed(2)} cpuRatio=${cpuRatio.toFixed(2)} p50Ratio=${p50Ratio.toFixed(2)} byteRatio=${byteRatio.toFixed(3)} | samples262=[${r262.times.map(v => v.toFixed(1)).join(',')}] samples1000=[${r1000.times.map(v => v.toFixed(1)).join(',')}]`)
 
     assert.ok(r262.p50Bytes <= 220 * 1024, `262-card snapshot must be <= 220 KB, got ${r262.p50Bytes} B`)
     assert.ok(r1000.p50Bytes <= 220 * 1024, `1000-card snapshot must be <= 220 KB, got ${r1000.p50Bytes} B`)
     assert.ok(byteRatio <= 1.2, `O(1) byte ratio 1000/262 must be <= 1.2, got ${byteRatio.toFixed(3)} (${r1000.p50Bytes} / ${r262.p50Bytes})`)
-    // Hang guard only (a synchronous stall still returns, so it is caught here); performance is judged by p50Ratio.
+    // Hang guard only (a synchronous stall still returns, so it is caught here); performance is judged by cpuMinRatio.
     assert.ok(r262.p50Ms <= HANG_GUARD_MS, `262-card get-state p50 ${r262.p50Ms.toFixed(2)} ms exceeds the ${HANG_GUARD_MS} ms hang guard (not a perf budget)`)
     assert.ok(r1000.p50Ms <= HANG_GUARD_MS, `1000-card get-state p50 ${r1000.p50Ms.toFixed(2)} ms exceeds the ${HANG_GUARD_MS} ms hang guard (not a perf budget)`)
-    // The latency O(1) proof: machine speed cancels out in the ratio. Healthy runs measure ~0.5-1.5x; returning all
-    // terminal cards (O(N)) measures ~2.9-3.3x, so 3.0 let it slip through 1 run in 3 (#161 mutation A) -> 2.5.
-    assert.ok(p50Ratio <= 2.5, `O(1) latency: p50 ratio 1000/262 must be <= 2.5, got ${p50Ratio.toFixed(2)} (${r1000.p50Ms.toFixed(2)} / ${r262.p50Ms.toFixed(2)} ms)`)
+    // The O(1) proof: machine speed cancels out in the ratio of the fastest CPU time per call. Under CPU stress
+    // (2 busy loops per core) with 31 samples per size healthy code measured 1.11–1.34x (10 runs; with 21 samples the
+    // worst of 24 runs was 1.99x); one extra full scan of the todos per call (an O(N) mutation with the same output)
+    // measured 2.51–2.80x (6 of 6 caught); returning every terminal card (#161 mutation A) is larger still and also
+    // fails the count / byte checks -> 2.25.
+    assert.ok(cpuMinRatio <= 2.25, `O(1) work: fastest CPU-time ratio 1000/262 must be <= 2.25, got ${cpuMinRatio.toFixed(2)} (${r1000.minCpuMs.toFixed(2)} / ${r262.minCpuMs.toFixed(2)} ms CPU)`)
     assert.equal(r262.snap.snapshotTrimmed, undefined, '262-card shell snapshot must not trigger fitSnapshotBudget')
     assert.equal(r1000.snap.snapshotTrimmed, undefined, '1000-card shell snapshot must not trigger fitSnapshotBudget')
     assert.equal(r262.snap.todos.length, 54, '4 active + 50 newest terminal cards')
