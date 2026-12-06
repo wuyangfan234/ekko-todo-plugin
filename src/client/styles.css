@@ -5186,6 +5186,19 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   .ot-shell[data-host-immersive="nav"] { padding-top: var(--ot-host-safe-top, 0px); }
   .ot-shell[data-host-immersive="nav"] .ot-mobile-bar { padding-left: var(--ot-host-nav-inset, 56px); min-height: 56px; }
 }
+/* Todo 228: the sidebar drawer and the full-screen phone command palette are Radix portals on <body>, outside
+   .ot-shell, so App writes the same attribute + variables on their Dialog.Content. Measured before this rule at
+   390x844: Studio's button 12..48 covered the drawer's 「新建」 (8..89) and the palette's search icon + input
+   (input 38..375). Only those two layers start at the frame's top-left corner; centred dialogs are left alone.
+   Without a visible host button (769-780px: Studio hides it, plugin is already in phone layout) App writes nothing,
+   so these rules never leave an empty gap. */
+@media (max-width: 780px) {
+  .ot-drawer--left[data-host-immersive="nav"] { padding-top: var(--ot-host-safe-top, 0px); }
+  /* + 2px pays back .ot-new-topic-btn's margin-left: -2px, so the button's box starts exactly at the inset. */
+  .ot-drawer--left[data-host-immersive="nav"] .ot-col-bar { padding-left: calc(var(--ot-host-nav-inset, 56px) + 2px); }
+  .ot-cmdk-modal[data-host-immersive="nav"] { padding-top: var(--ot-host-safe-top, 0px); }
+  .ot-cmdk-modal[data-host-immersive="nav"] .ot-cmdk-input-wrap { padding-left: var(--ot-host-nav-inset, 56px); }
+}
 
 /* ---------- Todo 197: expand the composer into a large editing surface ----------
    (card number written without the hash sign, see the Todo 195 block above.)

@@ -60,6 +60,9 @@ export function CommandPalette({
   onOpenOnboarding,
   onSetChiefEffort,
   touch,
+  // Todo 228: `{ 'data-host-immersive': 'nav', style: { --ot-host-* } }` while Studio's phone nav button floats
+  // over the frame, else null. The full-screen phone palette uses it to keep its search row clear of that button.
+  hostNavLayerProps = null,
 }) {
   const [input, setInput] = useState('')
   const [composing, setComposing] = useState(false)
@@ -169,7 +172,7 @@ export function CommandPalette({
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="ot-overlay" />
-        <Dialog.Content className="ot-cmdk-modal" aria-label={MODE_TITLE[mode] || MODE_TITLE.all} data-testid="command-palette" data-mode={mode}>
+        <Dialog.Content className="ot-cmdk-modal" aria-label={MODE_TITLE[mode] || MODE_TITLE.all} data-testid="command-palette" data-mode={mode} {...hostNavLayerProps}>
           <Dialog.Title className="ot-sr-only">{MODE_TITLE[mode] || MODE_TITLE.all}</Dialog.Title>
           {/* #100: Ctrl+J/K/N/P list navigation only where Ctrl is not the global modifier (see interaction.js). */}
           <Command

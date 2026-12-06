@@ -355,6 +355,10 @@ export function App({ ctx }) {
   const shellImmersiveStyle = immersive.status === 'on' && immersive.hostNav
     ? { '--ot-host-nav-inset': `${immersive.hostNav.right + 8}px`, '--ot-host-safe-top': `${Math.max(0, immersive.hostNav.top - 10)}px` }
     : undefined
+  // Todo 228: Radix portals mount on <body>, outside .ot-shell, so they cannot inherit the inset variables. The
+  // phone layers that start at the frame's top-left corner (sidebar drawer, full-screen command palette) get the
+  // same attribute + variables directly; the CSS rules only act inside the phone media query.
+  const hostNavLayerProps = shellImmersiveStyle ? { 'data-host-immersive': 'nav', style: shellImmersiveStyle } : null
 
   // Responsive viewport tracker so narrow desktop & mobile always expose a working sidebar drawer
   useEffect(() => {
@@ -2046,6 +2050,7 @@ export function App({ ctx }) {
                   aria-label="项目与话题侧边栏"
                   onOpenAutoFocus={e => e.preventDefault()}
                   data-testid="sidebar-drawer-content"
+                  {...hostNavLayerProps}
                 >
                   <Dialog.Title className="ot-sr-only">项目与话题</Dialog.Title>
                   <Sidebar
@@ -2082,6 +2087,7 @@ export function App({ ctx }) {
 
             <CommandPalette
               open={cmdkOpen}
+              hostNavLayerProps={hostNavLayerProps}
               mode={cmdkMode}
               onOpenChange={setCmdkOpen}
               onSwitchMode={setCmdkMode}
