@@ -5746,74 +5746,69 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 /* ---------- Todo 225 end ---------- */
 
 /* ---------- Todo 220: Chief aurora (\u65B9\u6848 C) ----------
-   \u5927\u603B\u7BA1\u5BF9\u8BDD\u680F\u7684\u6781\u5149\u6D41\u4F53\u80CC\u666F\u5C42\uFF08ChiefAurora.jsx\uFF09\u3002\u53C2\u6570\u7167 docs/design/chief-visuals/CHIEF-VISUALS.md \u65B9\u6848 C \u4E0E
-   preview/fx.css\u3002\u53EA\u52A8 transform / opacity\uFF0C\u67D4\u8FB9\u5168\u9760\u6E10\u53D8\uFF0C\u4E0D\u7528 filter\u3002
-   \u5C42\u7EA7\uFF1A.ot-chat \u672C\u8EAB\u662F\u5C42\u53E0\u4E0A\u4E0B\u6587\uFF08isolation + \u5BB9\u5668\u67E5\u8BE2\u7684 layout containment\uFF09\uFF0C\u5149\u6591\u5C42 z-index:-1 \u753B\u5728\u680F\u80CC\u666F\u4E4B\u4E0A\u3001
+   \u5927\u603B\u7BA1\u5BF9\u8BDD\u680F\u7684\u6781\u5149\u80CC\u666F\u5C42\uFF08ChiefAurora.jsx\uFF09\u3002\u53EA\u52A8 transform / opacity\uFF0C\u67D4\u8FB9\u5168\u9760\u6E10\u53D8\uFF0C\u4E0D\u7528 filter\u3002
+   \u5C42\u7EA7\uFF1A.ot-chat \u672C\u8EAB\u662F\u5C42\u53E0\u4E0A\u4E0B\u6587\uFF08isolation + \u5BB9\u5668\u67E5\u8BE2\u7684 layout containment\uFF09\uFF0C\u5149\u5E26\u5C42 z-index:-1 \u753B\u5728\u680F\u80CC\u666F\u4E4B\u4E0A\u3001
    \u6240\u6709\u5B50\u5143\u7D20\u4E4B\u4E0B\uFF0C\u56E0\u6B64\u4E0D\u7ED9 .ot-col-bar / .ot-chat-stream / .ot-composer-wrap \u52A0 position\uFF08\u624B\u673A\u5C55\u5F00\u6001\u8F93\u5165\u533A\u662F
    position:fixed\uFF0C\u6539\u6210 relative \u4F1A\u628A\u5B83\u62C9\u56DE\u6587\u6863\u6D41\uFF09\u3002
+   Todo 226\uFF1A\u539F\u6765\u7684\u4E09\u56E2\u5706\u5F62\u5149\u6591\u6BCF\u79D2\u53EA\u6F02\u7EA6 2px\u3001\u4E24\u7AEF\u8FD8\u66F4\u6162\uFF0C\u7528\u6237\u770B\u5230\u7684\u662F\u9759\u6B62\u753B\u9762\u3002\u6539\u6210\u4E09\u6761\u503E\u659C\u7684\u7AD6\u957F\u6781\u5149\u5E26\uFF0C
+   \u4ECE\u680F\u7684\u4E00\u4FA7\u5300\u901F\u6A2A\u5411\u6D41\u5230\u53E6\u4E00\u4FA7\u518D\u5FAA\u73AF\uFF08linear\uFF0C\u65E0\u8D77\u6B65\u6B7B\u533A\uFF09\uFF0C396px \u680F\u7EA6 31px/s\u3002
+   \u5C3A\u5BF8\uFF1A--b-w \u662F\u5149\u5E26\u5BBD\u5EA6\uFF08\u6309\u680F\u5BBD\uFF09\uFF0C--b-h \u662F\u9AD8\u5EA6\uFF08\u6309\u680F\u9AD8\uFF09\uFF0C--b-y \u662F\u5149\u5E26\u4E2D\u5FC3\u7684\u7EB5\u5411\u4F4D\u7F6E\uFF1B--b-t \u662F\u5355\u7A0B\u884C\u7A0B\u7684\u4E00\u534A
+   \uFF08\u6309\u5149\u5E26\u81EA\u8EAB\u5BBD\u5EA6\u8BA1\uFF0C216% \xD7 44% \u2248 0.95 \u4E2A\u680F\u5BBD\uFF09\uFF0C\u4E24\u7AEF\u5149\u5E26\u5B8C\u5168\u5728\u680F\u5916\uFF0C\u6240\u4EE5\u5FAA\u73AF\u56DE\u8D77\u70B9\u90A3\u4E00\u5E27\u770B\u4E0D\u5230\u8DF3\u53D8\u3002
+   \u6D53\u5EA6\uFF1A\u4EAE\u8272 30%\u3001\u6697\u8272 20%\uFF0C\u662F\u5BF9\u6BD4\u5EA6\u63A2\u9488\u7ED9\u7684\u4E0A\u9650\uFF1A\u518D\u9AD8\uFF0C\u680F\u5E95\u8272\u4E0A\u7684\u7CFB\u7EDF\u6D88\u606F\u6D45\u7070\u5C0F\u5B57\u5BF9\u6BD4\u5EA6\u5C31\u6BD4\u6539\u524D\u66F4\u4F4E\u3002
    \u663E\u5B58\uFF1A\u5143\u7D20\u505A\u6210\u8BBE\u8BA1\u5C3A\u5BF8\u7684 1/2.3\uFF0C\u518D scale(2.3) \u653E\u5927\uFF1Bwill-change:transform \u8BA9\u5408\u6210\u5C42\u6309\u5C0F\u5C3A\u5BF8\u5149\u6805\u5316\u3002
-   --c-w \u662F\u8BBE\u8BA1\u7A3F\u91CC\u7684\u5149\u6591\u5BBD\u5EA6\uFF0C--c-m \u628A\u5C0F\u5143\u7D20\u7684\u4E2D\u5FC3\u5BF9\u9F50\u5230\u8BBE\u8BA1\u7A3F\u5927\u5149\u6591\u7684\u4E2D\u5FC3\uFF08\u767E\u5206\u6BD4\u5916\u8FB9\u8DDD\u6309\u680F\u5BBD\u8BA1\uFF09\u3002 */
+   \u524D\u7F6E scale(2.3) \u540E\uFF0Ctranslate \u7684\u767E\u5206\u6BD4\u6309\u5C0F\u5143\u7D20\u8BA1\u518D\u88AB\u653E\u5927 2.3 \u500D\uFF0C\u7B49\u4E8E\u8BBE\u8BA1\u5C3A\u5BF8\u5149\u5E26\u7684\u4F4D\u79FB\uFF1Brotate \u5199\u5728
+   translate \u4E4B\u540E\uFF0C\u4F4D\u79FB\u59CB\u7EC8\u662F\u6C34\u5E73\u7684\u3002 */
 .ot-chat { position: relative; isolation: isolate; }
 .ot-aurora { position: absolute; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; contain: strict; }
 .ot-aurora-blob {
-  --c-w: 115%;
-  --c-a: 18%;
-  --c-m: calc((var(--c-w) - var(--c-w) / 2.3) / 2);
+  --b-w: 44%;
+  --b-h: 72%;
+  --b-y: 50%;
+  --b-r: 0deg;
+  --b-x: 0%;
+  --b-t: 216%;
+  --c-a: 30%;
   position: absolute;
   display: block;
   pointer-events: none;
-  width: calc(var(--c-w) / 2.3);
-  aspect-ratio: 1;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, color-mix(in srgb, var(--c-col) var(--c-a), transparent), transparent);
-  transform: scale(2.3);
+  left: calc(50% - var(--b-w) / 4.6);
+  top: calc(var(--b-y) - var(--b-h) / 4.6);
+  width: calc(var(--b-w) / 2.3);
+  height: calc(var(--b-h) / 2.3);
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--c-col) var(--c-a), transparent), color-mix(in srgb, var(--c-col) calc(var(--c-a) * .55), transparent) 55%, transparent);
+  transform: scale(2.3) translate3d(var(--b-x), 0, 0) rotate(var(--b-r));
   transition: opacity 900ms var(--ek-ease);
 }
-:root[data-scheme="dark"] .ot-aurora-blob { --c-a: 30%; }
-.ot-aurora-c1 { --c-col: var(--ek-brand); left: -45%; top: -25%; margin-left: var(--c-m); margin-top: var(--c-m); animation: otAuroraDrift1 40s ease-in-out -12s infinite alternate; }
-.ot-aurora-c2 { --c-col: var(--ek-wisteria); right: -50%; top: 12%; margin-right: var(--c-m); margin-top: var(--c-m); animation: otAuroraDrift2 46s ease-in-out -14s infinite alternate; }
-.ot-aurora-c3 { --c-col: var(--ek-teal); left: -20%; top: 66%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: .75; animation: otAuroraDrift3 52s ease-in-out -16s infinite alternate; }
-/* \u5E38\u9A7B\u4E09\u56E2\u53EA\u7528 top \u951A\u70B9\uFF1A\u5149\u6591\u5C3A\u5BF8\u968F\u680F\u5BBD\u3001top/bottom \u767E\u5206\u6BD4\u968F\u680F\u9AD8\uFF0Cbottom \u951A\u70B9\u5728\u7A84\u800C\u9AD8\u7684\u9ED8\u8BA4\u680F\uFF08396\xD7800\uFF09\u91CC\u4F1A\u628A
-   c3 \u63A8\u51FA\u53EF\u89C6\u533A\uFF08396\xD7900 \u5B9E\u6D4B\u53EA\u5269 0%\uFF09\u3002\u6539\u540E\u5B9E\u6D4B\u53EF\u89C1\u6BD4\u4F8B\uFF1A396\xD7900 \u4E3A 31/56/56%\uFF0C396\xD7700 \u4E3A 38/56/43%\uFF0C
-   640\xD7900 \u4E3A 42/56/34%\uFF1B396\xD71100 \u65F6 c1 \u4E3A 24%\u3002 */
-.ot-aurora-run { --c-col: var(--ot-dot-doing); --c-w: 80%; left: 10%; top: 30%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: 0; }
-.ot-aurora-wait { --c-col: var(--ot-dot-confirm); --c-w: 100%; left: 0; top: 62%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: 0; }
-/* \u4E09\u6001\uFF08Todo 223\uFF09\uFF1A\u7A7A\u95F2\u4E5F\u7F13\u6162\u6F02\u79FB\u3002\u5355\u7A0B 40/46/52s\uFF0C\u4F4D\u79FB\u5E45\u5EA6\u4E0E\u539F\u5173\u952E\u5E27\u76F8\u540C\uFF1B\u8D1F\u5EF6\u8FDF\u8BA9\u9875\u9762\u4E00\u6253\u5F00\u5C31\u5904\u5728
-   ease-in-out \u66F2\u7EBF\u7684\u4E2D\u6BB5\uFF0C\u800C\u4E0D\u662F\u8D77\u6B65\u6700\u6162\u7684\u90A3\u4E00\u622A\uFF08\u4ECE 0 \u8D77\u6B65\u65F6\u684C\u9762 c3 \u5934 8 \u79D2\u53EA\u52A8 3.7px\uFF09\u3002
-   \u8FD0\u884C\u4E2D\u3001\u7B49\u5F85\u5149\u6591\u5E73\u65F6\u4E0D\u6302\u52A8\u753B\uFF0C\u53EA\u5728\u5BF9\u5E94\u72B6\u6001\u624D\u6709\u52A8\u753B\uFF0C\u6240\u4EE5\u7A7A\u95F2\u65F6\u624B\u673A\u53EA\u6709 c1/c2 \u4E24\u6761\u52A8\u753B\u3001\u684C\u9762\u4E09\u6761\u3002
-   will-change \u53EA\u6302\u5728\u771F\u6B63\u5728\u52A8 transform \u7684\u5143\u7D20\u4E0A\uFF1Aopacity \u4E3A 0 \u7684\u8FD0\u884C/\u7B49\u5F85\u5149\u6591\u4E0D\u518D\u5E38\u9A7B\u5408\u6210\u5C42\u3002 */
+:root[data-scheme="dark"] .ot-aurora-blob { --c-a: 20%; }
+/* \u5E38\u9A7B\u4E09\u6761\u540C\u4E00\u5468\u671F 24s\u3001\u5C45\u4E2D\u65F6\u523B\u9519\u5F00 1/3 \u5468\u671F\uFF08\u8D1F\u5EF6\u8FDF -10.8 / -18.8 / -2.8s\uFF09\uFF1A\u4EFB\u4F55\u65F6\u523B\u603B\u6709\u4E00\u6761\u5728\u680F\u4E2D\u6BB5\u5300\u901F\u6A2A\u79FB\u3002
+   c2 \u53CD\u5411\u6D41\u52A8\uFF08reverse\uFF09\u3002--b-x \u662F\u4E0D\u6302\u52A8\u753B\u65F6\uFF08\u51CF\u5F31\u52A8\u6001\u6548\u679C\uFF09\u5149\u5E26\u505C\u7559\u7684\u4F4D\u7F6E\u3002 */
+.ot-aurora-c1 { --c-col: var(--ek-brand); --b-y: 24%; --b-r: 14deg; --b-x: -40%; animation: otAuroraFlow 24s linear -10.8s infinite; }
+.ot-aurora-c2 { --c-col: var(--ek-wisteria); --b-y: 52%; --b-r: -16deg; --b-x: 45%; animation: otAuroraFlow 24s linear -18.8s infinite reverse; }
+.ot-aurora-c3 { --c-col: var(--ek-teal); --b-y: 80%; --b-r: 10deg; --b-x: -5%; opacity: .85; animation: otAuroraFlow 24s linear -2.8s infinite; }
+.ot-aurora-run { --c-col: var(--ot-dot-doing); --b-w: 56%; --b-h: 72%; --b-y: 44%; --b-r: 8deg; --b-t: 214%; --c-a: 36%; opacity: 0; }
+.ot-aurora-wait { --c-col: var(--ot-dot-confirm); --b-w: 130%; --b-h: 40%; --b-y: 80%; --b-r: -6deg; opacity: 0; }
+:root[data-scheme="dark"] .ot-aurora-run { --c-a: 28%; }
+/* \u4E09\u6001\uFF1A\u8FD0\u884C\u4E2D\u3001\u7B49\u5F85\u5149\u5E26\u5E73\u65F6\u4E0D\u6302\u52A8\u753B\uFF0C\u53EA\u5728\u5BF9\u5E94\u72B6\u6001\u624D\u6709\u52A8\u753B\uFF0C\u6240\u4EE5\u7A7A\u95F2\u65F6\u53EA\u6709 c1/c2/c3 \u4E09\u6761\u52A8\u753B\u3002
+   will-change \u53EA\u6302\u5728\u771F\u6B63\u5728\u52A8 transform \u7684\u5143\u7D20\u4E0A\uFF1Aopacity \u4E3A 0 \u7684\u8FD0\u884C/\u7B49\u5F85\u5149\u5E26\u4E0D\u5E38\u9A7B\u5408\u6210\u5C42\u3002 */
 .ot-aurora[data-state] .ot-aurora-c1, .ot-aurora[data-state] .ot-aurora-c2, .ot-aurora[data-state] .ot-aurora-c3, .ot-aurora[data-state="run"] .ot-aurora-run { will-change: transform; }
 .ot-aurora[data-state="run"] .ot-aurora-run { opacity: 1; }
-/* \u56DE\u7B54\u4E2D\uFF1A\u8FD0\u884C\u5149\u6591 22.4s \u4E00\u4E2A\u5F80\u8FD4\uFF0C\u540C\u4E00\u6761\u5173\u952E\u5E27\u91CC\u53E0 2.8s \u4E00\u6B21\u7684\u660E\u6697\u8D77\u4F0F\uFF081 \u2194 .78\uFF09\uFF0C\u8BFB\u8D77\u6765\u50CF\u300C\u6B63\u5728\u8F93\u51FA\u300D\uFF1B
-   \u5408\u6210\u4E00\u6761\u52A8\u753B\u662F\u4E3A\u4E86\u624B\u673A\u8FD0\u884C\u6001\u603B\u5171\u53EA\u6709 3 \u6761\u52A8\u753B\uFF08c1 / c2 / run\uFF09\u3002
-   c1/c2 \u4E0D\u968F\u8FD0\u884C\u6001\u6539 animation-duration\uFF1A\u6539\u5468\u671F\u4F1A\u8BA9\u5DF2\u64AD\u653E\u65F6\u957F\u6309\u65B0\u5468\u671F\u91CD\u7B97\u8FDB\u5EA6\uFF0C\u8FDB\u5165\u548C\u9000\u51FA\u8FD0\u884C\u6001\u7684\u90A3\u4E00\u5E27\u5149\u6591
-   \u4F1A\u77AC\u79FB\uFF081440\xD7900 \u5B9E\u6D4B c1 28.7px\u3001c2 33.2px\uFF09\uFF0C\u300C\u52A0\u901F\u300D\u4EA4\u7ED9\u8FD0\u884C\u5149\u6591\u3002 */
-.ot-aurora[data-state="run"] .ot-aurora-run { animation: otAuroraRun 22.4s ease-in-out infinite; }
+/* \u56DE\u7B54\u4E2D\uFF1A\u591A\u4E00\u6761\u66F4\u4EAE\u3001\u66F4\u5FEB\u7684\u8FD0\u884C\u5149\u5E26\uFF0820s \u4E00\u4E2A\u5355\u7A0B\uFF0C396px \u680F\u7EA6 47px/s\uFF09\uFF0C\u540C\u4E00\u6761\u5173\u952E\u5E27\u91CC\u53E0 2.8s \u4E00\u6B21\u7684\u660E\u6697\u8D77\u4F0F\uFF081 \u2194 .7\uFF09\uFF1B
+   \u8D1F\u5EF6\u8FDF\u8BA9\u5B83\u4E00\u8FDB\u5165\u8FD0\u884C\u6001\u5C31\u5728\u680F\u4E2D\u6BB5\uFF0C\u800C\u4E0D\u662F\u4ECE\u680F\u5916\u5F00\u59CB\u3002
+   c1/c2/c3 \u4E0D\u968F\u8FD0\u884C\u6001\u6539 animation-duration\uFF1A\u6539\u5468\u671F\u4F1A\u8BA9\u5DF2\u64AD\u653E\u65F6\u957F\u6309\u65B0\u5468\u671F\u91CD\u7B97\u8FDB\u5EA6\uFF0C\u8FDB\u51FA\u8FD0\u884C\u6001\u90A3\u4E00\u5E27\u5149\u5E26\u4F1A\u77AC\u79FB\u3002 */
+.ot-aurora[data-state="run"] .ot-aurora-run { animation: otAuroraRun 20s linear -8s infinite; }
 .ot-aurora[data-state="wait"] .ot-aurora-c1, .ot-aurora[data-state="wait"] .ot-aurora-c2 { opacity: .55; }
 .ot-aurora[data-state="wait"] .ot-aurora-wait { opacity: 1; animation: otAuroraBreath 5s ease-in-out infinite; }
-/* \u524D\u7F6E scale(2.3) \u540E\uFF0Ctranslate \u7684\u767E\u5206\u6BD4\u6309\u5C0F\u5143\u7D20\u8BA1\u518D\u88AB\u653E\u5927 2.3 \u500D\uFF0C\u7B49\u4E8E\u8BBE\u8BA1\u7A3F\u5927\u5149\u6591\u7684\u4F4D\u79FB */
-@keyframes otAuroraDrift1 { from { transform: scale(2.3) translate3d(0, 0, 0) scale(1); } to { transform: scale(2.3) translate3d(18%, 12%, 0) scale(1.08); } }
-@keyframes otAuroraDrift2 { from { transform: scale(2.3) translate3d(0, 0, 0) scale(1.05); } to { transform: scale(2.3) translate3d(-16%, 10%, 0) scale(.95); } }
-@keyframes otAuroraDrift3 { from { transform: scale(2.3) translate3d(0, 0, 0); } to { transform: scale(2.3) translate3d(14%, -10%, 0); } }
-@keyframes otAuroraBreath { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
-/* transform \u53EA\u5728 0/50/100% \u51FA\u73B0\uFF0Cease-in-out \u6309\u5C5E\u6027\u5206\u6BB5\u751F\u6548\uFF1A\u4F4D\u79FB\u662F\u5E73\u6ED1\u7684\u4E00\u53BB\u4E00\u56DE\uFF08\u5E45\u5EA6\u540C otAuroraDrift2\uFF09\uFF0C
-   opacity \u6BCF 6.25%\uFF082.8s \u7684\u4E00\u534A\uFF09\u7FFB\u4E00\u6B21\u3002 */
-@keyframes otAuroraRun { 0%, 100% { transform: scale(2.3) translate3d(0, 0, 0) scale(1.05); opacity: 1; } 50% { transform: scale(2.3) translate3d(-16%, 10%, 0) scale(.95); opacity: 1; } 12.5%, 25%, 37.5%, 62.5%, 75%, 87.5% { opacity: 1; } 6.25%, 18.75%, 31.25%, 43.75%, 56.25%, 68.75%, 81.25%, 93.75% { opacity: .78; } }
-@keyframes otAuroraGlow { 0%, 100% { opacity: 1; } 50% { opacity: .9; } }
-/* \u624B\u673A\uFF08\u89C6\u53E3 \u2264780px\uFF0C\u4E0E\u4ED3\u5E93\u624B\u673A\u65AD\u70B9\u4E00\u81F4\uFF09\uFF1A\u53BB\u6389\u9752\u8272\u5149\u6591\u3001\u5149\u6591\u653E\u5927\u3002\u54C1\u724C\u4E0E\u85E4\u7D2B\u6F02\u79FB 46s \u4E00\u4E2A\u5355\u7A0B\uFF1A\u539F\u6765\u7684 90s \u5728
-   \u624B\u673A\u4E0A\u6BCF\u79D2\u4E0D\u5230 2px\uFF0C\u770B\u8D77\u6765\u662F\u9759\u6B62\u7684\u3002\u4E0D\u7528\u5BB9\u5668\u67E5\u8BE2\uFF1A\u684C\u9762\u9ED8\u8BA4\u5BF9\u8BDD\u680F\u8F68\u9053\u662F 396px\uFF0C\u6309\u680F\u5BBD\u5224\u65AD\u4F1A\u8BA9\u9ED8\u8BA4\u684C\u9762\u4E5F\u547D\u4E2D\u624B\u673A\u5206\u652F\u3002 */
-@media (max-width: 780px) {
-  .ot-aurora-c3 { display: none; }
-  .ot-aurora-blob { --c-w: 150%; }
-  .ot-aurora-c1, .ot-aurora-c2 { animation-duration: 46s; }
-}
-/* \u964D\u7EA7\uFF1A\u51CF\u5F31\u52A8\u6001\u6548\u679C\u7684\u7528\u6237\u8981\u907F\u5F00\u4F4D\u79FB\u5E26\u6765\u7684\u524D\u5EAD\u523A\u6FC0\uFF0C\u6240\u4EE5\u6240\u6709\u4F4D\u79FB\u52A8\u753B\u505C\u6389\u3001\u9759\u6001\u914D\u8272\u4FDD\u7559\uFF1B
-   \u4F46\u8F7B\u5FAE\u7684\u660E\u6697\u53D8\u5316\u4E0D\u5F15\u8D77\u524D\u5EAD\u4E0D\u9002\uFF0C\u4FDD\u7559\u54C1\u724C\u5149\u6591 24s \u4E00\u6B21\u30011 \u2194 .9 \u7684\u547C\u5438\uFF0C\u753B\u9762\u4E0D\u81F3\u4E8E\u6B7B\u677F\u3002
-   \u7B49\u5F85\u786E\u8BA4\u5149\u6591\u56FA\u5B9A 0.8\uFF08\u7B49\u5F85\u6001\u4E0D\u53E0\u547C\u5438\uFF0Cc1 \u4FDD\u6301 .55\uFF09\u3002 */
+@keyframes otAuroraFlow { from { transform: scale(2.3) translate3d(calc(var(--b-t) * -1), 0, 0) rotate(var(--b-r)); } to { transform: scale(2.3) translate3d(var(--b-t), 0, 0) rotate(var(--b-r)); } }
+@keyframes otAuroraBreath { 0%, 100% { opacity: .4; } 50% { opacity: 1; } }
+/* transform \u53EA\u5728 0/100% \u51FA\u73B0\uFF08linear \u5300\u901F\uFF09\uFF0Copacity \u6BCF 7%\uFF081.4s\uFF0C2.8s \u547C\u5438\u7684\u4E00\u534A\uFF09\u7FFB\u4E00\u6B21\u3002 */
+@keyframes otAuroraRun { 0% { transform: scale(2.3) translate3d(calc(var(--b-t) * -1), 0, 0) rotate(var(--b-r)); opacity: 1; } 100% { transform: scale(2.3) translate3d(var(--b-t), 0, 0) rotate(var(--b-r)); opacity: 1; } 14%, 28%, 42%, 56%, 70%, 84% { opacity: 1; } 7%, 21%, 35%, 49%, 63%, 77%, 91% { opacity: .7; } }
+@keyframes otAuroraGlow { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+/* \u964D\u7EA7\uFF1A\u51CF\u5F31\u52A8\u6001\u6548\u679C\u7684\u7528\u6237\u8981\u907F\u5F00\u4F4D\u79FB\u5E26\u6765\u7684\u524D\u5EAD\u523A\u6FC0\uFF0C\u6240\u4EE5\u6240\u6709\u4F4D\u79FB\u52A8\u753B\u505C\u6389\uFF0C\u5149\u5E26\u505C\u5728 --b-x \u7684\u4F4D\u7F6E\uFF1B
+   \u660E\u6697\u53D8\u5316\u4E0D\u5F15\u8D77\u524D\u5EAD\u4E0D\u9002\uFF0C\u4FDD\u7559\u54C1\u724C\u5149\u5E26 12s \u4E00\u6B21\u30011 \u2194 .55 \u7684\u660E\u6697\u6CE2\uFF08\u7B49\u5F85\u6001\u6539\u7531\u7B49\u5F85\u5149\u5E26\u505A\u660E\u6697\u6CE2\uFF09\uFF0C\u753B\u9762\u4E0D\u81F3\u4E8E\u6B7B\u677F\u3002 */
 @media (prefers-reduced-motion: reduce) {
   .ot-aurora-blob { animation: none !important; transition: none !important; will-change: auto !important; }
-  .ot-aurora:not([data-state="wait"]) .ot-aurora-c1 { animation: otAuroraGlow 24s ease-in-out infinite !important; }
-  .ot-aurora[data-state="wait"] .ot-aurora-wait { opacity: .8; }
+  .ot-aurora:not([data-state="wait"]) .ot-aurora-c1 { animation: otAuroraGlow 12s ease-in-out infinite !important; }
+  .ot-aurora[data-state="wait"] .ot-aurora-wait { animation: otAuroraGlow 12s ease-in-out infinite !important; }
 }
 /* \u5934\u50CF\u75B2\u52B3\uFF08\u65B9\u6848 C \u2462\uFF09\uFF1A\u8FDE\u7EED\u6BB5\u53EA\u6709\u9996\u6761\u663E\u793A\u5934\u50CF\uFF0C\u540E\u7EED\u6761\u76EE\u4FDD\u7559\u540C\u5BBD\u5360\u4F4D + \u7EC6\u7AD6\u7EBF\uFF0C\u6B63\u6587\u5DE6\u7F18\u4E0D\u52A8 */
 .ot-msg-chief-avatar.is-continued { width: 26px; }

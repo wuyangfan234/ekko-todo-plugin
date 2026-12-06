@@ -5737,74 +5737,69 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 /* ---------- Todo 225 end ---------- */
 
 /* ---------- Todo 220: Chief aurora (方案 C) ----------
-   大总管对话栏的极光流体背景层（ChiefAurora.jsx）。参数照 docs/design/chief-visuals/CHIEF-VISUALS.md 方案 C 与
-   preview/fx.css。只动 transform / opacity，柔边全靠渐变，不用 filter。
-   层级：.ot-chat 本身是层叠上下文（isolation + 容器查询的 layout containment），光斑层 z-index:-1 画在栏背景之上、
+   大总管对话栏的极光背景层（ChiefAurora.jsx）。只动 transform / opacity，柔边全靠渐变，不用 filter。
+   层级：.ot-chat 本身是层叠上下文（isolation + 容器查询的 layout containment），光带层 z-index:-1 画在栏背景之上、
    所有子元素之下，因此不给 .ot-col-bar / .ot-chat-stream / .ot-composer-wrap 加 position（手机展开态输入区是
    position:fixed，改成 relative 会把它拉回文档流）。
+   Todo 226：原来的三团圆形光斑每秒只漂约 2px、两端还更慢，用户看到的是静止画面。改成三条倾斜的竖长极光带，
+   从栏的一侧匀速横向流到另一侧再循环（linear，无起步死区），396px 栏约 31px/s。
+   尺寸：--b-w 是光带宽度（按栏宽），--b-h 是高度（按栏高），--b-y 是光带中心的纵向位置；--b-t 是单程行程的一半
+   （按光带自身宽度计，216% × 44% ≈ 0.95 个栏宽），两端光带完全在栏外，所以循环回起点那一帧看不到跳变。
+   浓度：亮色 30%、暗色 20%，是对比度探针给的上限：再高，栏底色上的系统消息浅灰小字对比度就比改前更低。
    显存：元素做成设计尺寸的 1/2.3，再 scale(2.3) 放大；will-change:transform 让合成层按小尺寸光栅化。
-   --c-w 是设计稿里的光斑宽度，--c-m 把小元素的中心对齐到设计稿大光斑的中心（百分比外边距按栏宽计）。 */
+   前置 scale(2.3) 后，translate 的百分比按小元素计再被放大 2.3 倍，等于设计尺寸光带的位移；rotate 写在
+   translate 之后，位移始终是水平的。 */
 .ot-chat { position: relative; isolation: isolate; }
 .ot-aurora { position: absolute; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; contain: strict; }
 .ot-aurora-blob {
-  --c-w: 115%;
-  --c-a: 18%;
-  --c-m: calc((var(--c-w) - var(--c-w) / 2.3) / 2);
+  --b-w: 44%;
+  --b-h: 72%;
+  --b-y: 50%;
+  --b-r: 0deg;
+  --b-x: 0%;
+  --b-t: 216%;
+  --c-a: 30%;
   position: absolute;
   display: block;
   pointer-events: none;
-  width: calc(var(--c-w) / 2.3);
-  aspect-ratio: 1;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, color-mix(in srgb, var(--c-col) var(--c-a), transparent), transparent);
-  transform: scale(2.3);
+  left: calc(50% - var(--b-w) / 4.6);
+  top: calc(var(--b-y) - var(--b-h) / 4.6);
+  width: calc(var(--b-w) / 2.3);
+  height: calc(var(--b-h) / 2.3);
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--c-col) var(--c-a), transparent), color-mix(in srgb, var(--c-col) calc(var(--c-a) * .55), transparent) 55%, transparent);
+  transform: scale(2.3) translate3d(var(--b-x), 0, 0) rotate(var(--b-r));
   transition: opacity 900ms var(--ek-ease);
 }
-:root[data-scheme="dark"] .ot-aurora-blob { --c-a: 30%; }
-.ot-aurora-c1 { --c-col: var(--ek-brand); left: -45%; top: -25%; margin-left: var(--c-m); margin-top: var(--c-m); animation: otAuroraDrift1 40s ease-in-out -12s infinite alternate; }
-.ot-aurora-c2 { --c-col: var(--ek-wisteria); right: -50%; top: 12%; margin-right: var(--c-m); margin-top: var(--c-m); animation: otAuroraDrift2 46s ease-in-out -14s infinite alternate; }
-.ot-aurora-c3 { --c-col: var(--ek-teal); left: -20%; top: 66%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: .75; animation: otAuroraDrift3 52s ease-in-out -16s infinite alternate; }
-/* 常驻三团只用 top 锚点：光斑尺寸随栏宽、top/bottom 百分比随栏高，bottom 锚点在窄而高的默认栏（396×800）里会把
-   c3 推出可视区（396×900 实测只剩 0%）。改后实测可见比例：396×900 为 31/56/56%，396×700 为 38/56/43%，
-   640×900 为 42/56/34%；396×1100 时 c1 为 24%。 */
-.ot-aurora-run { --c-col: var(--ot-dot-doing); --c-w: 80%; left: 10%; top: 30%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: 0; }
-.ot-aurora-wait { --c-col: var(--ot-dot-confirm); --c-w: 100%; left: 0; top: 62%; margin-left: var(--c-m); margin-top: var(--c-m); opacity: 0; }
-/* 三态（Todo 223）：空闲也缓慢漂移。单程 40/46/52s，位移幅度与原关键帧相同；负延迟让页面一打开就处在
-   ease-in-out 曲线的中段，而不是起步最慢的那一截（从 0 起步时桌面 c3 头 8 秒只动 3.7px）。
-   运行中、等待光斑平时不挂动画，只在对应状态才有动画，所以空闲时手机只有 c1/c2 两条动画、桌面三条。
-   will-change 只挂在真正在动 transform 的元素上：opacity 为 0 的运行/等待光斑不再常驻合成层。 */
+:root[data-scheme="dark"] .ot-aurora-blob { --c-a: 20%; }
+/* 常驻三条同一周期 24s、居中时刻错开 1/3 周期（负延迟 -10.8 / -18.8 / -2.8s）：任何时刻总有一条在栏中段匀速横移。
+   c2 反向流动（reverse）。--b-x 是不挂动画时（减弱动态效果）光带停留的位置。 */
+.ot-aurora-c1 { --c-col: var(--ek-brand); --b-y: 24%; --b-r: 14deg; --b-x: -40%; animation: otAuroraFlow 24s linear -10.8s infinite; }
+.ot-aurora-c2 { --c-col: var(--ek-wisteria); --b-y: 52%; --b-r: -16deg; --b-x: 45%; animation: otAuroraFlow 24s linear -18.8s infinite reverse; }
+.ot-aurora-c3 { --c-col: var(--ek-teal); --b-y: 80%; --b-r: 10deg; --b-x: -5%; opacity: .85; animation: otAuroraFlow 24s linear -2.8s infinite; }
+.ot-aurora-run { --c-col: var(--ot-dot-doing); --b-w: 56%; --b-h: 72%; --b-y: 44%; --b-r: 8deg; --b-t: 214%; --c-a: 36%; opacity: 0; }
+.ot-aurora-wait { --c-col: var(--ot-dot-confirm); --b-w: 130%; --b-h: 40%; --b-y: 80%; --b-r: -6deg; opacity: 0; }
+:root[data-scheme="dark"] .ot-aurora-run { --c-a: 28%; }
+/* 三态：运行中、等待光带平时不挂动画，只在对应状态才有动画，所以空闲时只有 c1/c2/c3 三条动画。
+   will-change 只挂在真正在动 transform 的元素上：opacity 为 0 的运行/等待光带不常驻合成层。 */
 .ot-aurora[data-state] .ot-aurora-c1, .ot-aurora[data-state] .ot-aurora-c2, .ot-aurora[data-state] .ot-aurora-c3, .ot-aurora[data-state="run"] .ot-aurora-run { will-change: transform; }
 .ot-aurora[data-state="run"] .ot-aurora-run { opacity: 1; }
-/* 回答中：运行光斑 22.4s 一个往返，同一条关键帧里叠 2.8s 一次的明暗起伏（1 ↔ .78），读起来像「正在输出」；
-   合成一条动画是为了手机运行态总共只有 3 条动画（c1 / c2 / run）。
-   c1/c2 不随运行态改 animation-duration：改周期会让已播放时长按新周期重算进度，进入和退出运行态的那一帧光斑
-   会瞬移（1440×900 实测 c1 28.7px、c2 33.2px），「加速」交给运行光斑。 */
-.ot-aurora[data-state="run"] .ot-aurora-run { animation: otAuroraRun 22.4s ease-in-out infinite; }
+/* 回答中：多一条更亮、更快的运行光带（20s 一个单程，396px 栏约 47px/s），同一条关键帧里叠 2.8s 一次的明暗起伏（1 ↔ .7）；
+   负延迟让它一进入运行态就在栏中段，而不是从栏外开始。
+   c1/c2/c3 不随运行态改 animation-duration：改周期会让已播放时长按新周期重算进度，进出运行态那一帧光带会瞬移。 */
+.ot-aurora[data-state="run"] .ot-aurora-run { animation: otAuroraRun 20s linear -8s infinite; }
 .ot-aurora[data-state="wait"] .ot-aurora-c1, .ot-aurora[data-state="wait"] .ot-aurora-c2 { opacity: .55; }
 .ot-aurora[data-state="wait"] .ot-aurora-wait { opacity: 1; animation: otAuroraBreath 5s ease-in-out infinite; }
-/* 前置 scale(2.3) 后，translate 的百分比按小元素计再被放大 2.3 倍，等于设计稿大光斑的位移 */
-@keyframes otAuroraDrift1 { from { transform: scale(2.3) translate3d(0, 0, 0) scale(1); } to { transform: scale(2.3) translate3d(18%, 12%, 0) scale(1.08); } }
-@keyframes otAuroraDrift2 { from { transform: scale(2.3) translate3d(0, 0, 0) scale(1.05); } to { transform: scale(2.3) translate3d(-16%, 10%, 0) scale(.95); } }
-@keyframes otAuroraDrift3 { from { transform: scale(2.3) translate3d(0, 0, 0); } to { transform: scale(2.3) translate3d(14%, -10%, 0); } }
-@keyframes otAuroraBreath { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
-/* transform 只在 0/50/100% 出现，ease-in-out 按属性分段生效：位移是平滑的一去一回（幅度同 otAuroraDrift2），
-   opacity 每 6.25%（2.8s 的一半）翻一次。 */
-@keyframes otAuroraRun { 0%, 100% { transform: scale(2.3) translate3d(0, 0, 0) scale(1.05); opacity: 1; } 50% { transform: scale(2.3) translate3d(-16%, 10%, 0) scale(.95); opacity: 1; } 12.5%, 25%, 37.5%, 62.5%, 75%, 87.5% { opacity: 1; } 6.25%, 18.75%, 31.25%, 43.75%, 56.25%, 68.75%, 81.25%, 93.75% { opacity: .78; } }
-@keyframes otAuroraGlow { 0%, 100% { opacity: 1; } 50% { opacity: .9; } }
-/* 手机（视口 ≤780px，与仓库手机断点一致）：去掉青色光斑、光斑放大。品牌与藤紫漂移 46s 一个单程：原来的 90s 在
-   手机上每秒不到 2px，看起来是静止的。不用容器查询：桌面默认对话栏轨道是 396px，按栏宽判断会让默认桌面也命中手机分支。 */
-@media (max-width: 780px) {
-  .ot-aurora-c3 { display: none; }
-  .ot-aurora-blob { --c-w: 150%; }
-  .ot-aurora-c1, .ot-aurora-c2 { animation-duration: 46s; }
-}
-/* 降级：减弱动态效果的用户要避开位移带来的前庭刺激，所以所有位移动画停掉、静态配色保留；
-   但轻微的明暗变化不引起前庭不适，保留品牌光斑 24s 一次、1 ↔ .9 的呼吸，画面不至于死板。
-   等待确认光斑固定 0.8（等待态不叠呼吸，c1 保持 .55）。 */
+@keyframes otAuroraFlow { from { transform: scale(2.3) translate3d(calc(var(--b-t) * -1), 0, 0) rotate(var(--b-r)); } to { transform: scale(2.3) translate3d(var(--b-t), 0, 0) rotate(var(--b-r)); } }
+@keyframes otAuroraBreath { 0%, 100% { opacity: .4; } 50% { opacity: 1; } }
+/* transform 只在 0/100% 出现（linear 匀速），opacity 每 7%（1.4s，2.8s 呼吸的一半）翻一次。 */
+@keyframes otAuroraRun { 0% { transform: scale(2.3) translate3d(calc(var(--b-t) * -1), 0, 0) rotate(var(--b-r)); opacity: 1; } 100% { transform: scale(2.3) translate3d(var(--b-t), 0, 0) rotate(var(--b-r)); opacity: 1; } 14%, 28%, 42%, 56%, 70%, 84% { opacity: 1; } 7%, 21%, 35%, 49%, 63%, 77%, 91% { opacity: .7; } }
+@keyframes otAuroraGlow { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+/* 降级：减弱动态效果的用户要避开位移带来的前庭刺激，所以所有位移动画停掉，光带停在 --b-x 的位置；
+   明暗变化不引起前庭不适，保留品牌光带 12s 一次、1 ↔ .55 的明暗波（等待态改由等待光带做明暗波），画面不至于死板。 */
 @media (prefers-reduced-motion: reduce) {
   .ot-aurora-blob { animation: none !important; transition: none !important; will-change: auto !important; }
-  .ot-aurora:not([data-state="wait"]) .ot-aurora-c1 { animation: otAuroraGlow 24s ease-in-out infinite !important; }
-  .ot-aurora[data-state="wait"] .ot-aurora-wait { opacity: .8; }
+  .ot-aurora:not([data-state="wait"]) .ot-aurora-c1 { animation: otAuroraGlow 12s ease-in-out infinite !important; }
+  .ot-aurora[data-state="wait"] .ot-aurora-wait { animation: otAuroraGlow 12s ease-in-out infinite !important; }
 }
 /* 头像疲劳（方案 C ③）：连续段只有首条显示头像，后续条目保留同宽占位 + 细竖线，正文左缘不动 */
 .ot-msg-chief-avatar.is-continued { width: 26px; }
