@@ -94,6 +94,7 @@ test('first Chief message on a host without a runtime stores and throws the read
 
 test('the files a recipient gets (git-tracked only, no node_modules) pass the host install checks and load', async t => {
   const files = trackedFiles()
+  // Skip convention (Todo #229, see t228): allowed because CI always runs from a git checkout (actions/checkout).
   if (!files) return t.skip('not a git checkout')
   // A bare `node_modules` entry is what a symlink to a shared install looks like in the index: `.gitignore` with
   // a trailing slash only matches directories, so such a link gets committed and then breaks this copy on a

@@ -217,7 +217,8 @@ test('v0.9.49: a .node-version without read permission fails the gate and runs n
     chmodSync(probe, 0o000)
     let readable = true
     try { readFileSync(probe, 'utf8') } catch { readable = false }
-    // root and Windows read the file whatever its mode says.
+    // root and Windows read the file whatever its mode says. Skip convention (Todo #229, see t228): allowed because
+    // this is a property of the account, not a missing tool; CI runs as the non-root `runner` user.
     if (readable) { t.skip('this account reads a mode 000 file'); return }
     const r = await unreadableGate(s, file => { writeFileSync(file, '22\n'); chmodSync(file, 0o000) })
     assert.match(r.summary, /EACCES/)

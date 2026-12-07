@@ -46,7 +46,13 @@ test('#228 rules: phone only, scoped to [data-host-immersive="nav"], only the tw
 
 // ---- rendered check: real Chrome, the real stylesheet, getComputedStyle + getBoundingClientRect ----
 
-function findChrome() {
+// Convention (Todo #229): a browser-backed test may skip only on a developer machine. Under CI (env CI truthy, as
+// GitHub Actions sets CI=true) a missing browser is a hard failure, otherwise an image change would skip the
+// assertions silently and the gate would stay green. Any new `skip:` in tests/ must follow the same rule.
+// CHROME_BIN, when set, is the only candidate (no fallback probing), so `CI=1 CHROME_BIN=/nonexistent` forces the
+// "no browser" path deterministically on any machine.
+function findChrome(env = process.env) {
+  if (env.CHROME_BIN) return existsSync(env.CHROME_BIN) ? env.CHROME_BIN : null
   // Headless shells first: `--dump-dom` exits as soon as the page has loaded. (Chrome for Testing on macOS was seen
   // to hang on --dump-dom, so it is not on the list.) CI (ubuntu-latest) ships /usr/bin/google-chrome.
   const home = homedir()
@@ -61,11 +67,20 @@ function findChrome() {
     }
   }
   const list = [
-    process.env.CHROME_BIN,
     ...shells,
     '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   ]
-  return list.find(p => p && existsSync(p)) || null
+  return list.find(p => existsSync(p)) || null
+}
+
+const isCI = env => !!env.CI && !/^(0|false)$/i.test(String(env.CI).trim())
+
+// Returns the node:test options for a browser-backed test plus, under CI, the reason it must fail.
+function browserGate(bin, env = process.env) {
+  if (bin) return { options: { skip: false }, missing: null }
+  const why = 'no Chrome/Chromium binary found (set CHROME_BIN)'
+  if (isCI(env)) return { options: { skip: false }, missing: `${why}; CI must not skip browser-backed tests (Todo #229)` }
+  return { options: { skip: why }, missing: null }
 }
 
 const PAGE = (inset, safeTop) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -120,8 +135,29 @@ function render(chrome, width, inset, safeTop) {
 }
 
 const chrome = findChrome()
+const gate = browserGate(chrome)
 
-test('#228 rendered: phone drawer head and palette row start at the injected inset (getComputedStyle)', { skip: chrome ? false : 'no Chrome/Chromium binary found (set CHROME_BIN)' }, () => {
+test('#229 browser gate: CI fails on a missing browser, a developer machine skips, CHROME_BIN is authoritative', () => {
+  const missing = '/nonexistent/chrome-for-t229'
+  assert.equal(findChrome({ CHROME_BIN: missing }), null, 'an explicit CHROME_BIN that does not exist disables auto-probing')
+  assert.equal(findChrome({ CHROME_BIN: process.execPath }), process.execPath, 'an existing CHROME_BIN is used as is')
+  for (const CI of ['true', '1', 'TRUE', 'yes']) {
+    const g = browserGate(null, { CI })
+    assert.equal(g.options.skip, false, `CI=${CI}: the rendered tests are not skipped`)
+    assert.match(g.missing, /CI must not skip/, `CI=${CI}: they fail with a reason`)
+  }
+  for (const env of [{}, { CI: '' }, { CI: 'false' }, { CI: '0' }]) {
+    const g = browserGate(null, env)
+    assert.equal(typeof g.options.skip, 'string', `local ${JSON.stringify(env)}: skipped with a reason`)
+    assert.equal(g.missing, null)
+  }
+  assert.deepEqual(browserGate('/usr/bin/google-chrome', { CI: 'true' }), { options: { skip: false }, missing: null })
+  assert.deepEqual(browserGate('/usr/bin/google-chrome', {}), { options: { skip: false }, missing: null })
+})
+
+test('#228 rendered: phone drawer head and palette row start at the injected inset (getComputedStyle)', gate.options, t => {
+  if (gate.missing) assert.fail(gate.missing)
+  t.diagnostic(`browser: ${chrome}`) // names the binary in CI logs, so a runner image change is visible
   // Inset 61 / safe top 7 deliberately differ from the 56px fallback so a rule that ignores the variable fails.
   const r = render(chrome, 390, 61, 7)
   assert.equal(r.w, 390, 'viewport is the phone width')
@@ -138,7 +174,9 @@ test('#228 rendered: phone drawer head and palette row start at the injected ins
   assert.equal(r.cmdk0PadT, '0px')
 })
 
-test('#228 rendered: above the phone breakpoint the attribute changes nothing', { skip: chrome ? false : 'no Chrome/Chromium binary found (set CHROME_BIN)' }, () => {
+test('#228 rendered: above the phone breakpoint the attribute changes nothing', gate.options, t => {
+  if (gate.missing) assert.fail(gate.missing)
+  t.diagnostic(`browser: ${chrome}`) // names the binary in CI logs, so a runner image change is visible
   for (const width of [781, 1024]) {
     const r = render(chrome, width, 61, 7)
     assert.equal(r.w, width)
