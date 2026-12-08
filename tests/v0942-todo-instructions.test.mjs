@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDatabase } from '../src/server/db.mjs'
 import { createOrchestrator } from '../src/server/orchestrator.mjs'
+import { withoutCardToken } from './helpers/card-token.mjs'
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const until = async (cond, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (cond()) return true; await sleep(20) } return cond() }
@@ -196,7 +197,7 @@ test('v0.9.42: an instruction to a busy worker is queued, no run is sent, and it
     sessions.get(sid).is_running = false
     await orch.handleHostEvent({ type: 'chat.run.completed', data: { session_id: sid } }, run)
     assert.equal(calls.run, runs + 1)
-    assert.equal(calls.inputs.at(-1), '顺便改 README')
+    assert.equal(withoutCardToken(calls.inputs.at(-1)), '顺便改 README')
     assert.equal(db.getTodo(1, 'default', todo.id).phase, 'building', 'not settled as finished')
     assert.equal(db.listTodoQueue(1, 'default', todo.id).length, 1)
     sessions.get(sid).is_running = false

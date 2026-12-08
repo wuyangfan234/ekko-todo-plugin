@@ -5749,6 +5749,34 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 .ot-shell[data-split-dragging] .ot-card { animation: none !important; transition: none !important; }
 /* ---------- Todo 225 end ---------- */
 
+/* ---------- Todo 240: memory review state + card skills ---------- */
+.ot-mem-item.is-pending { border-color: var(--ot-dot-confirm); box-shadow: inset 3px 0 0 var(--ot-dot-confirm); }
+.ot-mem-item.is-rejected { border-style: dashed; }
+.ot-mem-status { font-size: var(--ot-fs-xs); line-height: 1.4; padding: 0 6px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
+.ot-mem-status--pending { color: var(--ot-tag-question-fg); background: var(--ot-tag-question-bg); }
+.ot-mem-status--rejected { color: var(--ot-tag-bug-fg); background: var(--ot-tag-bug-bg); }
+.ot-mem-status-note { font-size: var(--ot-fs-xs); line-height: 1.5; color: var(--ot-text-2); margin-top: 4px; overflow-wrap: anywhere; }
+.ot-mem-review { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.ot-mem-review-msg { font-size: var(--ot-fs-xs); line-height: 1.5; overflow-wrap: anywhere; min-width: 0; }
+.ot-mem-review-msg.is-ok { color: var(--ek-sage); }
+.ot-mem-review-msg.is-error { color: var(--ot-tag-bug-fg); }
+.ot-mem-filter-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.ot-card-skills { display: flex; flex-direction: column; gap: 6px; }
+.ot-card-skills-head { font-size: var(--ot-fs-xs); font-weight: 600; color: var(--ot-text-2); }
+.ot-card-skills-empty { font-size: var(--ot-fs-xs); line-height: 1.5; color: var(--ot-muted); overflow-wrap: anywhere; }
+.ot-card-skill { padding: 7px 10px; border: 1px solid var(--ot-border-soft); border-radius: var(--ot-r-row); background: var(--ot-card); min-width: 0; }
+.ot-card-skill-name { font-size: var(--ot-fs-sm); font-weight: 600; overflow-wrap: anywhere; }
+.ot-card-skill-desc { font-size: var(--ot-fs-xs); line-height: 1.5; color: var(--ot-text-2); margin-top: 2px; overflow-wrap: anywhere; }
+.ot-card-skill-path { font-family: var(--ot-mono, ui-monospace, monospace); font-size: var(--ot-fs-xs); line-height: 1.5; color: var(--ot-muted); margin-top: 2px; overflow-wrap: anywhere; }
+@media (max-width: 780px) {
+  /* The row's text takes the full width; the switches wrap to their own line under it (the row's inline
+     `flex: 1` would otherwise leave the text a ~80px column beside them). */
+  .ot-mem-item { flex-wrap: wrap; }
+  .ot-mem-item > :first-child { flex-basis: 100% !important; }
+  .ot-mem-filter-row .ot-seg { max-width: 100%; overflow-x: auto; }
+}
+/* ---------- Todo 240 end ---------- */
+
 /* ---------- Todo 220: Chief aurora (方案 C) ----------
    大总管对话栏的极光背景层（ChiefAurora.jsx）。只动 transform / opacity，柔边全靠渐变，不用 filter。
    层级：.ot-chat 本身是层叠上下文（isolation + 容器查询的 layout containment），光带层 z-index:-1 画在栏背景之上、

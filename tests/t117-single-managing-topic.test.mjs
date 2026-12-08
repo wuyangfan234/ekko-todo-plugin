@@ -262,7 +262,8 @@ test('#117 Chief prompt and list_todos: the task list and the digest hold the ca
     assert.ok(lineOf(theirs.id).includes(`| 只读·由话题「话题甲」（${topicA.id}）管理]`), lineOf(theirs.id))
     assert.deepEqual(listed.data.todos.map(t => t.topicId).sort(), [topicA.id, topicB.id].sort())
     const prompt = buildChiefInstructions({ topic: topicB, projects: [], agents: [], activeTodos: [], chiefAgent: {}, settings: {}, memories: [] })
-    assert.match(prompt, /every card has exactly one managing topic/)
+    // #246: the rule is SCOPE's one line (the DATA table header no longer repeats it).
+    assert.match(prompt, /每张卡只有一个管理话题（`list_todos` 显示），别的话题管的卡只读/)
     assert.match(prompt, /TODO_TOPIC_NOT_MANAGER/)
   } finally { ctx.cleanup() }
 })

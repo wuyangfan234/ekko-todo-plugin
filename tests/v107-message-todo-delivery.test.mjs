@@ -11,6 +11,7 @@ import { createDatabase } from '../src/server/db.mjs'
 import { createOrchestrator } from '../src/server/orchestrator.mjs'
 import { registerMcpTools } from '../src/server/mcp-tools.mjs'
 import { FOLLOW_UP_HEADING, FOLLOW_UP_REPORT_HEADING, FOLLOW_UP_SPEC_HEADING, buildFollowUpPrompt } from '../src/server/prompts.mjs'
+import { withoutCardToken } from './helpers/card-token.mjs'
 
 const SPEC = 'SPEC-ORIGINAL-107：把导出按钮接到后端'
 const REPORT = 'REPORT-ROUND-1：改了 a.txt，门禁 rc=0'
@@ -196,7 +197,7 @@ test('#107: a message to a building card goes into its session as it is (idle) o
     assert.equal(res.buildSessionId, sid, 'same session')
     assert.equal(calls.run, runs + 1)
     assert.equal(calls.sessionIds.at(-1), sid)
-    assert.equal(calls.inputs.at(-1), MESSAGE, 'the bare message, no task prompt again')
+    assert.equal(withoutCardToken(calls.inputs.at(-1)), MESSAGE, 'the bare message, no task prompt again')
     assert.ok(timeline(ctx, todo.id).some(t => t.startsWith('本轮由 message_todo 触发') && t.includes('已投递到当前会话（未重启）')))
 
     // Busy now (the run above is going on): the next message waits, nothing is sent.

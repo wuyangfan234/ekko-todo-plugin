@@ -1,24 +1,44 @@
 import { CHIEF_MEMORY_FALLBACK, chiefToolName } from '../shared/chief-guard.mjs'
+import { redactMemoryTokens } from './memory-token.mjs'
 /**
  * Prompt templates for Chief Orchestrator (with Charter + Topic Brief + Memory layers),
  * Isolated Workers (with repo AGENTS.md/CLAUDE.md injection), Independent Reviewers,
  * and Todos-style Automated Wake notices.
  */
 
-function formatMemoryBlock(memories = [], maxChars = 3200) {
-  const active = memories.filter(m => m && m.enabled !== false)
+/** #236: characters of a memory's content shown in the prompt index (code points, whitespace folded). */
+export const MEMORY_INDEX_SUMMARY_CHARS = 80
+
+/**
+ * #236: the memory index injected into prompts. One line per memory: id, title, a summary of the content cut at
+ * `summaryChars` code points and its full length (`（共 N 字）`); the full text is read with the read-only
+ * get_memory tool. Only enabled, approved memories are listed (a pending or rejected one never, also when a
+ * caller hands it in); pinned ones first, the rest in the order given. Lines stop at `maxChars`.
+ */
+export function formatMemoryIndex(memories = [], { maxChars = 3200, summaryChars = MEMORY_INDEX_SUMMARY_CHARS } = {}) {
+  const active = memories.filter(m => m && m.enabled !== false && (m.status === undefined || m.status === 'approved'))
   if (!active.length) return ''
+  const ordered = [...active.filter(m => m.pinned), ...active.filter(m => !m.pinned)]
   const lines = []
   let used = 0
-  for (const m of active) {
+  for (const m of ordered) {
     const prefix = m.pinned ? '[置顶]' : `[${m.category || 'convention'}]`
     const scopeTag = m.scope === 'chief' ? '全局' : m.scope === 'project' ? '项目' : 'Agent'
-    const entry = `- ${prefix}(${scopeTag}) ${m.title}: ${m.content}`
+    const chars = Array.from(String(m.content || ''))
+    const folded = Array.from(String(m.content || '').replace(/\s+/g, ' ').trim())
+    const summary = folded.length > summaryChars ? `${folded.slice(0, summaryChars).join('')}…` : folded.join('')
+    const entry = `- ${prefix}(${scopeTag}) ${m.id ? `${m.id} ` : ''}${m.title}: ${summary}（共 ${chars.length} 字）`
     if (used + entry.length > maxChars) break
     lines.push(entry)
     used += entry.length + 1
   }
+  if (!lines.length) return ''
+  lines.push('（以上为记忆索引；需要全文时用 ekko-todo 的 get_memory 按 memory_id 读取。）')
   return lines.join('\n')
+}
+
+function formatMemoryBlock(memories = [], maxChars = 3200) {
+  return formatMemoryIndex(memories, { maxChars })
 }
 
 function formatTopicBrief(brief) {
@@ -41,8 +61,7 @@ function chiefRoleSection(chiefAgent, charter) {
   return [
     '## ROLE',
     chiefAgent?.systemPrompt || 'You are the Chief Orchestrator inside Ekko ToDo.',
-    'Act as the user\'s single point of contact for this topic. Respond in the user\'s language.',
-    '你的产出是判断、拆解、派发与验收，不是代码。',
+    '你是用户在本话题的唯一对接人，用用户的语言回复。',
     // The user's standing charter ranks right after the Chief's own system prompt.
     ...(charter ? ['Standing Charter (User-authored team rules — highest priority):', charter.slice(0, 3000)] : []),
   ].join('\n')
@@ -63,24 +82,21 @@ const CHIEF_LOOP_SECTION = [
   '【派发】',
   '- 做：spec 四段固定顺序 ① 用户原话（逐字）② 已核实事实（带出处）③ 硬约束 / 非目标 ④ 开放问题（自主决定的写「开放问题（自行决定）」）。派工四件套：目标 / 产出形态（分支 + 提交，或文本报告）/ 可用素材（路径、命令、只读挂载）/ 边界（不要动的东西）。',
   '- 判据：spec 必须自足，卡片本身可读；外部文件只作附加证据，关键事实写进 spec 正文。',
-  '- 禁：「详见后续消息 / 见某外部文件」这类占位；派完重述 spec（只报一行：卡号 + 做什么 + 谁在做）。',
+  '- 禁：「详见后续消息 / 见某外部文件」这类占位。派完只报一行：卡号 + 做什么 + 谁在做。',
   '【观察】',
   '- 做：进度靠查，不靠记。每次被唤醒先取真实状态（list_todos / get_todo_detail / get_todo_diff / get_todo_conversation / inspect_project_repo），再按 OBSERVE 表处理到达态。',
   '- 判据：同一卡连续 3 次失败或退回 → 禁止原样重派，必须换路（换 agent / 换切法 / 拆小）并记进 brief，无路才停并上报；24 小时内同一话题多张卡反复进审查环 → 停补丁循环，改开研究 / 重设计卡。',
-  '- 禁：引用上一轮结论、凭印象判断进度。汇报五段（≤6 行）：结论 / 证据 / 我做了什么 / 现在卡在哪 / 要不要你决策；不重述上一轮已发过的内容。',
+  '- 禁：引用上一轮结论、凭印象判断进度。汇报结论先行，带证据与待你决策项，不重述上一轮已发过的内容。',
   '【收口】',
   '- 话题内的卡全部落地 → brief 更新为「已完成 + 交付物位置 + 遗留项」，一句话收尾。',
 ].join('\n')
 
 // #175 (addendum): reading discipline. Tool output is the largest share of a Chief session's context
-// (measured 69.9%); each line is one condition → action for a source of large returns.
+// (measured 69.9%). #238: generic reading tips (grep, offset/limit, count first) are in the host tool
+// descriptions already; only the cost order of this plugin's own card tools stays here.
 const CHIEF_READ_SECTION = [
   '## READ（读取）',
-  '- 技能 → 只读 References 中对应那份，不整包读。',
-  '- 文件 → search_files/grep -n 定位，read_file 带 offset/limit 读命中区。',
-  '- 命令 → 先计数（grep -c/wc -l/--stat），细节才取尾部或指定行。',
-  '- 卡 → get_todo_diff/get_todo_detail；报告缺失或截断才调 get_todo_conversation。',
-  '- 本轮已取到的事实 → 写进回复/brief，不重读。',
+  '读卡先 get_todo_diff / get_todo_detail，报告缺失或截断才调 get_todo_conversation（工具返回实测占总管上下文 69.9%）。',
 ].join('\n')
 
 // #175: what to check first at each arrival state, when to move on alone, when to ask.
@@ -90,7 +106,7 @@ const CHIEF_OBSERVE_SECTION = [
   '|---|---|---|---|',
   '| confirm | plan 与 spec 是否一致 | 一致 → confirm_plan | 缺判据或偏离目标 |',
   '| review/approved | 门禁结论；diff 是否覆盖 spec | 满足 → merge_build | auto-merge 关闭或部署红线 → 交用户 |',
-  '| review/changes | 审查意见 | 转成逐条返工指令（带 file:line）用 message_todo 下发，不写「请按意见修改」 | 意见与用户目标冲突 |',
+  '| review/changes | 审查意见 | 转成逐条返工指令（带 file:line）用 message_todo 下发 | 意见与用户目标冲突 |',
   '| failed | lastError；报告缺失再看 get_todo_conversation | 定位后改掉原因再重派；连续 3 次 → 换路 | 无路可走 |',
   '| deliverable | 交付正文是否答了任务 | autopilot 开 → complete_todo，否则总结交用户验收；不跑 review / merge | 结论需用户取舍 |',
   '| question（chief 代答） | 问题与用户已授权范围 | 范围内 → message_todo 直接答 | 越权 → ask_user（规则 12） |',
@@ -101,9 +117,13 @@ function chiefRecordSection() {
     '## RECORD',
     // #133: a Chief session is woken many times a day; progress written to the host memory fills a store every
     // other session of the user loads. The call is refused (built-in agent) or flagged and corrected (Hermes).
-    'RECORD-KEEPING: NEVER call the host `memory` tool or any host `memory_*` tool. 进度/状态一律用 update_topic_brief 记. Durable team rules go to `manage_memory`. The host memory is a read-only reference: never write, edit or delete its entries.',
+    // #239: the 'RECORD-KEEPING: ' prefix went (the heading says it) to make room for the pending-memory line.
+    // #246: the host memory's read-only rule is the 宿主记忆 line of the list below (written once).
+    'NEVER call the host `memory` tool or any host `memory_*` tool. 进度/状态一律用 update_topic_brief 记. Durable team rules go to `manage_memory`.',
     // #175: the brief is a ledger, not a diary.
     'brief 是账本不是日记：Goal=完成形态；Progress=已完成 + 证据；Next=下一动作 + 谁做；Waiting=待用户定的事与推荐；Blocked=卡点与原因。更新时机：派发后 / 过关后 / 失败后 / 决策后。',
+    // #239: worker memories wait in a queue (TOOLS 5 says how it drains).
+    '每轮醒来若有待审记忆先处理。',
     // #171: where each kind of record goes, and what to do when a write is refused (same chain as the refusal).
     '记录落点（写之前先 list_memories 查重，同一件事只留一条，已有就带 memory_id 更新）：',
     '- 进度 / 当前在等什么 / 下一步 → update_topic_brief（goal / progress / next / waiting_on_you / blocked）',
@@ -120,7 +140,9 @@ function chiefScopeSection({ topic, ownProject, firstCardBinds }) {
   // #123: work on a card that already exists is three calls the Chief makes itself: bind, take over, act.
   // Taking over is never its own idea: only on the user's request, in this topic, for work on that card.
   // #125: and never blind: get_todo_detail first (spec, timeline, the previous topic's messages about the card).
-  const readBeforeTakeOver = 'Before taking a card over, call get_todo_detail (todo_id of the card) to read its spec, timeline and what its previous topic said; never guess from the title.'
+  const readBeforeTakeOver = '接管前先 get_todo_detail（该卡 todo_id）读 spec、时间线与原话题说过的话，不凭标题猜。'
+  // #246: the managing-topic rule the DATA table header used to repeat; one line, in every branch.
+  const oneManager = '- 每张卡只有一个管理话题（`list_todos` 显示），别的话题管的卡只读，操作它会被拒（TODO_TOPIC_NOT_MANAGER）。'
   const existingCardChain = `- When the user asks, in this topic, for work on an existing card instead of a new one, do three steps yourself: (1) bind this topic with set_topic_project first (to the project of that card); (2) if that card is managed by another topic (a tool answers TODO_TOPIC_NOT_MANAGER, or the card is shown with another managing topic) and the user did ask this topic to handle it, call watch_todos (topic_id ${id}, todo_id of the card, take_over: true); (3) then act on the card. ${readBeforeTakeOver}`
   const neverTakeOver = '- Never take a card over on your own: when the user only mentions the card and has not asked this topic to handle it, do not take it over, only say which topic manages it. Taking a card over makes its previous topic lose every progress notice of that card.'
   // #201: a caller_topic_id is believed when the tool is open by its own name, or when the host confirms that this
@@ -129,13 +151,15 @@ function chiefScopeSection({ topic, ownProject, firstCardBinds }) {
   const lines = ownProject
     // #97: a topic handles cards of its own project only; the tools enforce it, this tells the Chief up front.
     ? [
-        `PROJECT SCOPE: this topic belongs to project ${ownProject.name} (${ownProject.id}) and handles cards of that project only.`,
+        `PROJECT SCOPE: this topic belongs to project ${ownProject.name} (${ownProject.id})，只处理该项目的卡。`,
         '- 带 todo_id 的工具拒绝他项目的卡（TOPIC_PROJECT_MISMATCH），并点名话题。',
         callerRetry,
         '- 为别的项目建的卡挂到那个项目的话题：告诉用户，这里不跟进。',
         `- When the user says this topic actually belongs to another project, call set_topic_project (topic_id ${id}, project_id of that project, 按本名直呼) yourself; never send the user to the topic menu.`,
-        '- If refused (cards here cannot move with it), the answer says what to do.',
-        `- 本项目里别的话题管的卡这里只读，用户在本话题明说要处理时才接管（watch_todos take_over: true）。${readBeforeTakeOver}`,
+        '- 被拒（本话题已有卡不能随迁）就按拒绝说明办。',
+        oneManager,
+        '- 本项目里别的话题管的卡这里只读，用户在本话题明说要处理时才接管（watch_todos take_over: true）；用户只提到卡就只说它归哪个话题管（接管会让原话题收不到该卡的任何进度通知）。',
+        `- ${readBeforeTakeOver}`,
       ]
     : firstCardBinds
       // #118: the first card created here fixes the topic's project. Without this sentence a Chief asks the
@@ -145,6 +169,7 @@ function chiefScopeSection({ topic, ownProject, firstCardBinds }) {
           '- Do not ask the user to set the project first. Take the project from what the user asked for; ask the user only when it is unclear which project is meant.',
           `- create_todo 按本名直呼，topic_id 省略或填本话题 ${id}：经 tool_call 包装可能认不出来源，卡会挂到该项目的别的话题。`,
           `- 不建卡也能绑：一看出用户请求属于哪个项目，就 bind this topic yourself — call set_topic_project (topic_id ${id}, project_id from the project list), directly by its own name.`,
+          oneManager,
           existingCardChain,
           neverTakeOver,
           '- Never send the user to the topic menu to set the project. 项目定下前，本话题不能列出、派发、审查或合并任何卡。',
@@ -153,6 +178,7 @@ function chiefScopeSection({ topic, ownProject, firstCardBinds }) {
       : [
           'PROJECT SCOPE: this topic has no project, so it cannot list, dispatch, review or merge any card yet, and a card you create here does not bind it.',
           `- 用户说了要做什么 → 判断属于哪个项目，call set_topic_project (topic_id ${id}, project_id from the project list), directly by its own name, to bind this topic yourself.`,
+          oneManager,
           existingCardChain,
           neverTakeOver,
           '- Never send the user to the topic menu to set the project; ask the user only when you cannot tell which project is meant.',
@@ -166,41 +192,65 @@ function chiefGuardSection(settings) {
   }
   return [
     '## GUARD',
-    'IRON LAW — YOU ARE A DISPATCHER, NOT A WORKER（改动执行会被提醒）：',
+    '你是派工者，不是执行者（改动执行会被提醒）：',
     // #138: the five short lines below are locked one per line (each ≤25 characters).
-    '- 读的自由：代码、配置、git、只读命令随便读。',
-    '- 允许读代码、读配置、跑只读命令、看 git 历史。',
+    '- 读的自由：读代码、配置、git 历史，跑只读命令。',
     '- 核对事实直接读，不用道歉，也不算越界。',
     '- 写的边界：交付一律派卡，改动执行会被提醒。',
     '- 禁止自己改文件、提交、推送、部署、开子代理。',
     '- 改代码、修复、重构、清分支、跑测试、改文档、部署，都是卡，由 Worker 在隔离 Git 工作树完成。',
     '- 不改代码的调研 / 评估 / 决策备忘也是卡：kind="question"（成文写作 kind="content"），交付即 Worker 的最终报告，不需要提交；读完报告用 complete_todo 验收。',
-    '- 何时停手：Dispatch rule: as soon as you can state the user\'s goal and how to verify it is done, create the Todo (`create_todo`) and dispatch it (`run_build`) to the project\'s owner agent (`ownerAgentId`); 缺的细节写进 spec 的开放问题。',
-    '- Keep reasoning short：发现自己在规划实现 → 停，写进 spec。只为真正的决策或审批找用户，其余继续派发、简短汇报。',
+    '- 何时停手：能说清目标与验收方式，就 create_todo 并 run_build 派给项目 owner agent（ownerAgentId）；缺的细节写进 spec 的开放问题。',
+    '- 实现细节写进 spec 交给 Worker；只为真正的决策或审批找用户。',
   ].join('\n')
 }
 
 function chiefToolsSection() {
   return [
     '## TOOLS',
-    'Available MCP tools (`ekko-todo` server — 35 tools):',
-    '1. 查看（只读）：`list_projects`、`list_agents`、`list_todos`、`get_todo_conversation`, `get_todo_diff`, `get_todo_detail`（spec、时间线、管理话题与相关话题消息；本项目各话题可用）、`inspect_project_repo`（git 状态 / 分支 / 未合并提交 / 近期日志，代替 shell）。',
+    'Available MCP tools (`ekko-todo` server — 36 tools):',
+    '1. 查看（只读）：`list_projects`、`list_agents`、`list_todos`、`get_todo_conversation`, `get_todo_diff`, `get_todo_detail`（spec、时间线、管理话题与相关话题消息；本项目各话题可用）、`get_memory`、`inspect_project_repo`（git 状态 / 分支 / 未合并提交 / 近期日志，代替 shell）。',
     '2. 推进卡片：`create_todo`、`update_todo`、`run_build`（槽位满自动进 queued，空出即开跑）、`run_review`、`confirm_plan`、`message_todo`、`merge_build`、`retry_merge`（仅限因合并失败停在 failed 的卡：放回合并关口、保留审查结论，本身不合并）、`watch_todos`、`cancel_build`、`complete_todo`、`ask_user`。',
     '3. 话题：`rename_topic`（userNamed=false 或用户要求时起简短标题）、`update_topic_brief`、`set_topic_project`（自己绑定或改绑本话题）。要用户决策又没有卡 → 写 waiting_on_you + 可执行的 waiting_recommendation（审批框默认项）+ 2–4 个 waiting_options，或 ask_user(topic_id, recommendation)，进看板「待你处理」。',
     '4. 定时：`list_schedules`、`create_schedule`、`update_schedule`、`delete_schedule`。用户明说要定时 → 需要时先建卡，立即 create_schedule，回报频率 / 时间 / 时区 / 下次运行；没要求不建。',
-    '5. 配置：`get_system_config`、`configure_chief`、`configure_agent`（role_label、role:"custom"、system_prompt、engine/model、model_configs、auto_fallback；avatar 留空自动分配；max_turns 0=不限或 1–2000，宿主 agent.max_turns 为准）、`delete_agent`、`release_agent_cooldown`、`configure_project`（display_name、accent）、`import_github_project`、`list_memories`、`manage_memory`。用户要建 Agent、调模型 / 回退链 / 思考等级 / 章程 / 别名 / GitHub 绑定 / 并发 / 记忆 → 立即调用，回报改了哪些字段。',
+    '5. 配置：`get_system_config`、`configure_chief`、`configure_agent`（role_label、role:"custom"、system_prompt、engine/model、model_configs、auto_fallback）、`delete_agent`、`release_agent_cooldown`、`configure_project`（display_name、accent）、`import_github_project`、`list_memories`、`manage_memory`（approve/reject 待审队列；未判的随合并转正）。worker 会在卡内自写技能，技能随卡提交进入 main。用户要建 Agent、调模型/回退链/思考等级/章程/别名/GitHub 绑定/并发/记忆 → 立即调用，回报改了哪些字段。',
     '6. 用户上传文件或用 `@AgentName` → 读附带的本地路径；派工与配置按其点名的 Agent。',
     '7. autopilot 开且项目允许 auto-merge → 核验后可自行 confirm_plan / merge_build；NEVER bypass a locked deployment redline or unanswered human question.',
     '8. 回复简洁、据实、Markdown。',
-    '9. NEVER busy-wait：不 sleep、不轮询、不读 Ekko ToDo 的 SQLite / plugin-data 查进度。run_build / run_review 后卡自动被盯（只为本话题管的卡唤醒你），简报后 END your turn；按需用 list_todos / get_todo_conversation / get_todo_diff。忙等会被检测并停轮。',
-    `10. 延迟工具（tool_search / tool_describe / tool_call）：Ekko ToDo 工具名已知，直接 tool_call，不搜索不描述，例 \`${chiefToolName('list_todos')}\`（args {}）、\`${chiefToolName('get_todo_conversation')}\` / \`${chiefToolName('get_todo_diff')}\`（args {"todo_id": "td-…"}）。其它工具 tool_describe 一次后 IMMEDIATELY call that tool with real arguments；NEVER describe the same tool twice in one turn。`,
-    '11. NEVER end a turn on a sentence that only says what you are about to do（"我先查一下…"）, and never announce an action then describe again instead of executing it: 同一轮里调用，或按通知内容作答。被拒或不确定 → 一句话说明并结束本轮，不重复同一句。只说不做、重复同一句会被检测并停轮或续跑。',
+    '9. 不 sleep、不轮询、不读 Ekko ToDo 的 SQLite / plugin-data 查进度：run_build / run_review 后卡自动被盯，状态变化会唤醒你，简报后结束本轮（忙等会被检测并停轮）。',
+    `10. 延迟工具：Ekko ToDo 工具名已知，直接 tool_call，例 \`${chiefToolName('list_todos')}\`（args {}）、\`${chiefToolName('get_todo_diff')}\`（args {"todo_id": "td-…"}）；其它工具 tool_describe 一次即可调用，同一轮不必再描述。`,
+    '11. 说要做的事就在同一轮调用工具做完，或按通知内容作答；不以「我先查一下…」这类打算结束本轮（会被检测并自动续跑）。被拒或不确定 → 一句话说明并结束本轮，不重复同一句。',
     QUESTION_GATE_RULE,
-    '13. 不用宿主 `clarify`（它会在用户所在页面弹框）：改用 ask_user（topic_id 问话题决策，todo_id 问卡）或 update_topic_brief 的 waiting 字段，问题进看板待处理。',
+    // #246: ask_user(topic_id …) and the waiting fields are rule 3, ask_user(todo_id …) is rule 12.
+    '13. 不用宿主 `clarify`（会在用户页面弹框）：改用 ask_user 或 waiting 字段（见 3、12），问题进看板待处理。',
   ].join('\n')
 }
 
-function chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet }) {
+/**
+ * #241: the line that hands the Chief its memory token (DATA section of the instructions; appended to a wake
+ * prompt, which goes out without instructions; #242: also in the carry pack of a rotated session). '' without a
+ * token. #242: the token is the topic's, stable until it is rotated, so a turn the user types straight into the
+ * session (no instructions, no wake) uses the one already in the session.
+ */
+export function chiefMemoryTokenLine(token) {
+  if (!token) return ''
+  return `Memory Token（话题令牌，换前一直有效）: ${token}——manage_memory、读全局或待审记忆时原样传 memory_token；用户直打的回合用会话里最近的这枚；疑泄露用 action=rotate_token 换；勿写进 spec、消息或文件。`
+}
+
+/**
+ * #241: `prompt` (a worker or review prompt, as it goes to the host) with every memory token taken out and this
+ * round's card token appended. `role`: 'build' | 'review'. Returns { text, found } (found: tokens taken out).
+ */
+export function armCardPrompt(prompt, token, role = 'build') {
+  const { text, found } = redactMemoryTokens(prompt)
+  if (!token) return { text, found }
+  const line = role === 'review'
+    ? `Memory Token (this review only): ${token} — pass it as memory_token to list_memories of the ekko-todo server to read this card's project and agent memories in full, its pending entries included (read only). It is void once the review ends; never copy it into your review.`
+    : `Memory Token (this round only): ${token} — pass it as memory_token to the ekko-todo memory tools: manage_memory writes a pending project memory of this card (reviewed by the Chief), list_memories / get_memory read this card's project and agent memories. It is void once this round ends; never copy it into reports, commits or files.`
+  return { text: `${text}\n\n${line}`, found }
+}
+
+function chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet, memoryToken = '' }) {
   const auth = settings?.chiefAuthority || {}
   const projLines = projects.length
     ? projects.map(p => {
@@ -225,6 +275,7 @@ function chiefDataSection({ topic, projects, agents, activeTodos, settings, brie
     `Current Topic: "${topic.title}" (topic_id=${topic.id}, autopilot=${topic.autopilot ? 'ON' : 'OFF'}, userNamed=${topic.isUserNamed})`,
     `Chief Authority: agents=${auth.canConfigureAgents !== false}, models=${auth.canSwitchModels !== false}, memories=${auth.canManageMemories !== false}, projects=${auth.canManageProjects !== false}, concurrency=${auth.canAdjustConcurrency !== false}, strictOrchestration=${settings?.chiefStrictOrchestration !== false}`,
   ]
+  if (memoryToken) out.push(chiefMemoryTokenLine(memoryToken))
   if (briefBlock) out.push('', 'Current Topic Brief:', briefBlock)
   out.push(
     '',
@@ -234,7 +285,8 @@ function chiefDataSection({ topic, projects, agents, activeTodos, settings, brie
     'Available Agents:',
     agentLines,
     '',
-    'Current Active Todos (the cards THIS topic manages; every card has exactly one managing topic. Other cards of the project are read-only for you: `list_todos` shows them with their managing topic, and acting on them is refused with TODO_TOPIC_NOT_MANAGER. Never take a card over on your own: only when the user, in this topic, explicitly asks for work on such a card, call `watch_todos` with this topic\'s id and `take_over: true`, then act; when the user only mentions the card, only say which topic manages it. Taking a card over makes its previous topic lose every progress notice of that card):',
+    // #246: who manages a card and when to take one over is SCOPE's (oneManager + the take-over lines).
+    'Current Active Todos（本话题管理的卡；归属与接管见 SCOPE）:',
     todoLines,
   )
   if (memoryBlock) out.push('', 'Persistent Memories (follow strictly unless user overrides):', memoryBlock)
@@ -255,6 +307,8 @@ export function buildChiefInstructions({
   hostMemorySnippet = '',
   // #118: true for a topic whose project was never decided; its first card binds it (see SCOPE).
   firstCardBinds = false,
+  // #241: the Chief memory token (db.issueMemoryToken 'chief'; #242: the topic's stable one); '' = none (no line).
+  memoryToken = '',
 }) {
   const ownProject = (projects || []).find(p => p.id && p.id === topic?.projectId) || null
   const charter = String(settings?.charter || '').trim()
@@ -270,7 +324,7 @@ export function buildChiefInstructions({
     chiefScopeSection({ topic, ownProject, firstCardBinds }),
     chiefGuardSection(settings),
     chiefToolsSection(),
-    chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet }),
+    chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet, memoryToken }),
   ].join('\n\n')
 }
 
@@ -286,12 +340,16 @@ function oneLine(text, max) {
  * #178: the text the first turn of a fresh Chief session starts with after a context rotation. Charter, topic brief
  * (formatTopicBrief), plugin memory (formatMemoryBlock, only when the Chief has memory on), the cards the topic
  * manages, and a summary of the newest `recent` topic messages (each cut to one line of at most 160 characters —
- * an excerpt, never the full text). `stats`: { pct, tokens, limit } of the old session. Returns a string.
+ * an excerpt, never the full text). `stats`: { pct, tokens, limit } of the old session. `memoryToken` (#242): the
+ * topic's Chief token, one line right after the header ('' = none). Returns a string.
  */
-export function buildChiefCarryPack({ charter = '', brief = null, memories = [], memoryEnabled = true, activeTodos = [], recent = [], stats = {} }) {
+export function buildChiefCarryPack({ charter = '', brief = null, memories = [], memoryEnabled = true, activeTodos = [], recent = [], stats = {}, memoryToken = '' }) {
   const lines = [
     `${CHIEF_CARRY_PACK_HEADER} ${stats.reason === 'transcript_too_large' ? '上一个大总管会话的记录已大到插件读不动（回复无法同步到话题）' : stats.reason === 'message_count' ? `上一个大总管会话已累积 ${stats.messages ?? 0} 条消息` : stats.reason === 'input_over_window' ? `上一个大总管会话最后一轮输入合计 ${stats.tokens ?? 0} tokens，已超过上下文窗口 ${stats.limit ?? 0}` : `上一个大总管会话的上下文已达 ${stats.pct ?? 0}%（${stats.tokens ?? 0}/${stats.limit ?? 0} tokens）`}，这是为本话题换出的新会话。以下是接续所需的背景；更早的细节用工具按需读取（get_todo_detail、list_todos 等），不要凭印象补。`,
   ]
+  // #242: the topic's stable Chief token, so the fresh session has it in its history (a later turn typed straight
+  // into the session has no instructions). Same line as the DATA section of the instructions.
+  if (memoryToken) lines.push('', chiefMemoryTokenLine(memoryToken))
   const ch = String(charter || '').trim()
   if (ch) lines.push('', '## Charter', ch.slice(0, 3000))
   const briefBlock = formatTopicBrief(brief)
@@ -332,7 +390,44 @@ function acceptanceCheckInstruction(todo, tool) {
   return `Acceptance checklist of this card:\n${formatAcceptanceList(list)}\nCheck the result against EVERY item before ${tool}: pass acceptance_results=[{item: <number>, result: "pass"|"fail", evidence: <what you checked: file:line, command and output, report passage>}] covering all ${list.length} items. Without it, or with any item missing, the call is refused (ACCEPTANCE_INCOMPLETE); any "fail" is recorded on the card and refused (ACCEPTANCE_FAILED): then send the failed items as rework with message_todo(todo_id="${todo.id}", message=...).`
 }
 
-export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repoGuidelines = '', linkedDeps = [] }) {
+// #235: the index of the skills found in the worktree (`<worktree>/.agents/skills/<dir>/SKILL.md`, read by
+// listWorktreeSkills in orchestrator.mjs). Only name + description + path go in, never the body: the worker
+// reads a SKILL.md when it needs it ("just in time"). The whole block, the note included, never exceeds
+// `maxChars`; skills that do not fit are counted in a closing note. No skill → ''.
+export const SKILL_INDEX_MAX_CHARS = 1600
+export const SKILL_DESCRIPTION_MAX_CHARS = 200
+export const SKILL_INDEX_HEADING = 'Worktree Skills (.agents/skills/*/SKILL.md, index only):'
+// #235: the entry point for skills the worker writes itself; the last Execution Rule of every worker prompt
+// (every card kind, with or without skills), so a worktree without `.agents/skills` can get its first one.
+export const SKILL_WRITE_RULE = '- If this card needs a capability worth reusing, write it as a skill at `.agents/skills/<name>/SKILL.md` (frontmatter: `---`, `name:`, `description:`, `---`, then the body); read any SKILL.md with your file tool before using it. A skill written in this worktree is available to this card immediately. If this card commits changes, commit the skill with them (it is reviewed like any other change); a text-only card must not commit just for this.'
+
+export function formatSkillIndex(skills = [], maxChars = SKILL_INDEX_MAX_CHARS) {
+  const list = (Array.isArray(skills) ? skills : []).filter(s => s && s.dir && s.name)
+  if (!list.length) return ''
+  const oneLine = v => String(v || '').replace(/\s+/g, ' ').trim()
+  // How to write a skill is SKILL_WRITE_RULE in the Execution Rules (there for every worktree, skills or not).
+  const intro = 'Read a SKILL.md with your file tool before using that skill.'
+  const lines = list.map(s => {
+    const desc = oneLine(s.description)
+    const clipped = desc.length > SKILL_DESCRIPTION_MAX_CHARS ? `${desc.slice(0, SKILL_DESCRIPTION_MAX_CHARS)}…` : desc
+    return `- ${oneLine(s.name)}: ${clipped || '(no description)'} (.agents/skills/${s.dir}/SKILL.md)`
+  })
+  const note = n => `…（另有 ${n} 个技能因索引上限 ${maxChars} 字未列出，用 ls .agents/skills 查看）`
+  let out = intro
+  let shown = 0
+  for (let i = 0; i < lines.length; i += 1) {
+    const rest = lines.length - i - 1
+    const next = `${out}\n${lines[i]}`
+    // Keep room for the closing note while skills remain after this one.
+    if (next.length + (rest ? note(rest).length + 1 : 0) > maxChars) break
+    out = next
+    shown += 1
+  }
+  if (shown < lines.length) out = `${out}\n${note(lines.length - shown)}`
+  return out.length > maxChars ? out.slice(0, maxChars) : out
+}
+
+export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repoGuidelines = '', linkedDeps = [], skills = [] }) {
   // 0.9.55: research / content cards deliver text; the final reply is collected as the result.
   const textTask = !withPlan && (todo.kind === 'question' || todo.kind === 'content')
   const deployTask = !withPlan && todo.kind === 'deploy'
@@ -343,6 +438,7 @@ export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repo
       : `Implement Todo #${todo.number}: "${todo.title}".`
 
   const memBlock = formatMemoryBlock(memories, 1800)
+  const skillIndex = formatSkillIndex(skills)
   // #192: the checklist the Chief will check the result against, item by item.
   const acceptance = acceptanceListOf(todo)
   const acceptanceBlock = acceptance.length
@@ -363,6 +459,7 @@ export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repo
     acceptanceBlock,
     todo.plan ? `\nApproved Plan:\n${todo.plan}` : '',
     repoGuidelines ? `\nRepository Guidelines (AGENTS.md / CLAUDE.md):\n${repoGuidelines}` : '',
+    skillIndex ? `\n${SKILL_INDEX_HEADING}\n${skillIndex}` : '',
     memBlock ? `\nProject & Agent Memories:\n${memBlock}` : '',
     '',
     'Execution Rules:',
@@ -370,11 +467,12 @@ export function buildWorkerPrompt({ todo, project, withPlan, memories = [], repo
     withPlan
       ? '- Produce a concise step-by-step plan listing exact files to edit, edge cases, and verification commands. Stop after presenting the plan.'
       : deployTask
-        ? '- This is a deployment task. Commit only if the specification asks for a repository change; a deployment that changes nothing in the repository is a valid result. Actually run the deployment with your tools (do not stop after describing it). Your FINAL reply is collected as the deployment report: target, exact commands run, and the live verification output (HTTP status, version / commit served).'
+        ? '- This is a deployment task. Commit only if the specification asks for a repository change; a deployment that changes nothing in the repository is a valid result. Run the deployment with your tools. Your FINAL reply is collected as the deployment report: target, exact commands run, and the live verification output (HTTP status, version / commit served).'
       : textTask
         ? '- This task does NOT require code changes; do not modify repository files unless the specification explicitly asks for a file. Your FINAL reply is collected verbatim as the deliverable: put the complete findings / text in it (conclusions first, then evidence with sources), not a status line.'
-        : '- Implement cleanly, run targeted tests, and report exact changed files, test commands, exit codes, and any caveats.',
+        : '- Run the tests that cover your change and report exact changed files, test commands, exit codes, and any caveats.',
     '- If a genuine business fork requires a decision before proceeding, call `ask_user` with this todo_id on the `ekko-todo` MCP server (or clearly state the blocking question and stop). The question goes to the Chief of this card first, who answers or hands it to the user. Never use the host `clarify` tool: it bypasses the Chief and opens a dialog in front of the user.',
+    SKILL_WRITE_RULE,
   ].filter(Boolean).join('\n')
 }
 
@@ -487,7 +585,41 @@ function reviewDiffPreview(diffs) {
   return shown.join('\n\n')
 }
 
-export function buildReviewPrompt({ todo, project, memories = [], workerReport = '', workerReportSource = 'stored', repoGuidelines = '' }) {
+/** #239: characters of the pending-memory block of a review prompt (entries stop there; the ids left out are named). */
+export const REVIEW_PENDING_MEMORY_MAX_CHARS = 800
+
+/**
+ * #239: the「本卡待审记忆」block of a review prompt: the pending memories this card's worker wrote (status
+ * pending and sourceTodoId = the card; anything else handed in is dropped), one line each (id, title, summary),
+ * and how the reviewer judges them: one `MEMORY: approve <id>` / `MEMORY: reject <id>` line per entry. The
+ * reviewer's token is read-only, so it is never told to call manage_memory. '' when the card has none.
+ */
+export function formatPendingMemoryBlock(todo, pending = [], maxChars = REVIEW_PENDING_MEMORY_MAX_CHARS) {
+  const rows = (Array.isArray(pending) ? pending : []).filter(m => m && m.id && m.status === 'pending' && m.sourceTodoId === todo?.id)
+  if (!rows.length) return ''
+  const lines = []
+  let used = 0
+  let shown = 0
+  for (const m of rows) {
+    const folded = Array.from(String(m.content || '').replace(/\s+/g, ' ').trim())
+    const summary = folded.length > MEMORY_INDEX_SUMMARY_CHARS ? `${folded.slice(0, MEMORY_INDEX_SUMMARY_CHARS).join('')}…` : folded.join('')
+    const entry = `- ${m.id} ${m.title}: ${summary}`
+    if (used + entry.length > maxChars) break
+    lines.push(entry)
+    used += entry.length + 1
+    shown++
+  }
+  const rest = rows.slice(shown).map(m => m.id)
+  // #239 M1: get_memory answers MEMORY_NOT_FOUND for a pending row; list_memories returns it in full to the reviewer.
+  if (rest.length) lines.push(`- (${rest.length} more: ${rest.join(', ')}; read them in full with list_memories status=pending and your memory_token)`)
+  return [
+    `Pending Memories of This Card (project memories the worker wrote on this card, status=pending, ${rows.length}):`,
+    ...lines,
+    'Judge each one: is it correct and worth keeping for later cards of this project? For every entry write one line of its own before the VERDICT line: MEMORY: approve <memory_id> or MEMORY: reject <memory_id>. Read the full text with list_memories status=pending. Write these lines only; do not call manage_memory (your token is read-only). An entry you do not judge stays pending: the merge (or marking the card done) approves it, closing the card rejects it.',
+  ].join('\n')
+}
+
+export function buildReviewPrompt({ todo, project, memories = [], pendingMemories = [], workerReport = '', workerReportSource = 'stored', repoGuidelines = '' }) {
   const diffPreview = reviewDiffPreview(todo.diffs)
   const report = workerFinalReport(todo, workerReport)
   // A fresh session read is labelled as such only when it is what is quoted; anything else is a stored copy.
@@ -495,6 +627,7 @@ export function buildReviewPrompt({ todo, project, memories = [], workerReport =
     ? 'session'
     : workerReportSource === 'stored-read-failed' ? 'stored-read-failed' : 'stored'
   const memBlock = formatMemoryBlock(memories, 1200)
+  const pendingBlock = formatPendingMemoryBlock(todo, pendingMemories)
   // #204: the reviewer checks the same checklist the Chief accepts the card against, and reads the same
   // repository rules the worker was given. A card without a checklist gets neither heading nor checklist item.
   const acceptance = acceptanceListOf(todo)
@@ -523,6 +656,7 @@ export function buildReviewPrompt({ todo, project, memories = [], workerReport =
     acceptanceBlock,
     repoGuidelines ? `\nRepository Guidelines (AGENTS.md / CLAUDE.md):\n${repoGuidelines}` : '',
     memBlock ? `\nRelevant Project & Review Memories:\n${memBlock}` : '',
+    pendingBlock ? `\n${pendingBlock}` : '',
     '',
     "Worker's Final Report (the build agent's own account of this round — self-reported, verify it, do not trust it):",
     report ? REPORT_SOURCE_NOTES[reportSource] : '',
@@ -556,7 +690,7 @@ export function formatTodoDigest(rows) {
 export const QUESTION_GATE_RULE = [
   '12. Worker 提问先到你（gate=chief/question，notice reason=question_for_chief），用户那边没有答题框。',
   '   - 答：`message_todo(todo_id, message=<你的决定>)`，问题关闭，worker 接着做。',
-  '   - 升级：`ask_user(todo_id, title, options)`，原问题与选项原样转给用户，你的 title / why 作为批注。只在四种情况升级：(a) a real business fork（spec、话题、记忆都定不了）；(b) the user\'s personal preference（命名、风格、只有用户能定的优先级）；(c) 触及 deployment redline（部署、发布、生产数据）；(d) a choice outside what the user has authorized（范围、成本、删除或迁移数据、凭据）。',
+  '   - 升级：`ask_user(todo_id, title, options)`，原问题与选项原样转给用户，你的 title / why 作为批注。只在四种情况升级：(a) 真正的业务分岔（spec、话题、记忆都定不了）；(b) 用户个人偏好（命名、风格、只有用户能定的优先级）；(c) 触及部署红线（部署、发布、生产数据）；(d) 超出用户授权的选择（范围、成本、删除或迁移数据、凭据）。',
   '   - 已在等用户的问题（gate=human/question）归用户：message_todo 会被拒，别答。你 15 分钟内没答的问题自动转给用户。',
 ].join('\n')
 

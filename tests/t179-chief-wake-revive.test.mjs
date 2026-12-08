@@ -411,8 +411,10 @@ async function failThenRetry(ctx, made) {
   return t0
 }
 
+// #247 changed what a stop nobody asked for does (the wake stays pending and keeps its retry count, see
+// tests/chief-wake-reliability.test.mjs); the #179 behaviour below is the rollback, chiefWakeLedger: false.
 test('#179 R1: failure → retry → the retry run ends with chat.run.stopped → the resweep still wakes after 10 minutes', async () => {
-  const ctx = setup({ chiefGateResweepMinutes: 10 })
+  const ctx = setup({ chiefGateResweepMinutes: 10, chiefWakeLedger: false })
   try {
     const made = await gateCard(ctx)
     const t0 = await failThenRetry(ctx, made)

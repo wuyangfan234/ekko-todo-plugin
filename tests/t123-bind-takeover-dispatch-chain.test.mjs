@@ -138,11 +138,12 @@ test('#123 instructions: taking over is never the Chief\'s own idea, in every br
     // A topic that has a project: the sentence that was there is brought in line, and not written twice.
     const owned = prompt(topicOf(t2.id))
     const header = owned.split('\n').find(line => line.startsWith('Current Active Todos'))
-    assert.match(header, /Never take a card over on your own/)
-    assert.match(header, /only when the user, in this topic, explicitly asks for work on such a card[^.]*`watch_todos`[^.]*`take_over: true`[^.]*then act/)
-    assert.match(header, /only mentions the card[^.]*only say which topic manages it/)
-    assert.match(header, /lose every progress notice of that card/)
-    assert.doesNotMatch(header, /unless the user explicitly asks this topic to manage it/, 'the old condition asked for more than "work on this card here"')
+    // #238 R11 / #246: the take-over condition and its consequences are SCOPE's (one place); the header only points there.
+    assert.equal(header, 'Current Active Todos（本话题管理的卡；归属与接管见 SCOPE）:')
+    assert.match(scope(owned), /用户在本话题明说要处理时才接管（watch_todos take_over: true）/)
+    assert.match(scope(owned), /用户只提到卡就只说它归哪个话题管（接管会让原话题收不到该卡的任何进度通知）/)
+    assert.match(scope(owned), /TODO_TOPIC_NOT_MANAGER/)
+    assert.doesNotMatch(owned, /unless the user explicitly asks this topic to manage it/, 'the old condition asked for more than "work on this card here"')
     assert.doesNotMatch(scope(owned), /three steps yourself/, 'not repeated in the scope of a topic that has a project')
     // The same header is part of the instructions of the two other branches.
     assert.ok(prompt(topicOf(t1.id)).includes(header))

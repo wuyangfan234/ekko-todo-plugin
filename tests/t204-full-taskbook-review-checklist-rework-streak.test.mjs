@@ -23,6 +23,7 @@ import {
   buildReviewPrompt,
   consecutiveReworkRounds,
 } from '../src/server/prompts.mjs'
+import { withoutCardToken } from './helpers/card-token.mjs'
 
 const SPEC = 'SPEC-204-BODY：把导出按钮接到后端'
 const CHECKLIST = ['导出按钮点击后发出 POST /export 请求', '空列表时按钮置灰并有提示文案', '失败时界面出现可读的错误提示']
@@ -128,6 +129,14 @@ async function idleRound(ctx, todoId, text = 'Base is current. Now set up the pl
   return after
 }
 
+// #235: the worker prompt points at AGENTS.md: section heading, the path of the file, its size (= the fixture's
+// GUIDE, trimmed, as written by makeRepo) and the read-it-first instruction, all at once; the text itself is absent.
+function assertGuidePointer(prompt, size = GUIDE.length) {
+  assert.ok(prompt.includes('Repository Guidelines (AGENTS.md / CLAUDE.md):\n[AGENTS.md] '), 'the Repository Guidelines section, pointer form')
+  assert.match(prompt, new RegExp(`\\[AGENTS\\.md\\] (/\\S*/AGENTS\\.md)（共 ${size} 字，此处不内嵌正文）\\n动手前先用读文件工具把 \\1 读完（共 ${size} 字）`), 'path + size + read-first instruction')
+  assert.ok(!prompt.includes(GUIDE), 'the AGENTS.md text is not in the worker prompt')
+}
+
 // The three blocks that only the full task prompt (buildWorkerPrompt) carries.
 function assertFullTaskBook(prompt, { instruction } = {}) {
   assert.ok(prompt.includes(FOLLOW_UP_HEADING), 'the instruction is under the follow-up heading')
@@ -136,7 +145,8 @@ function assertFullTaskBook(prompt, { instruction } = {}) {
   assert.ok(prompt.includes('Task Specification:') && prompt.includes(SPEC), 'with the specification')
   assert.ok(prompt.includes('Acceptance Checklist ('), 'the Acceptance Checklist section')
   CHECKLIST.forEach((item, i) => assert.ok(prompt.includes(`${i + 1}. ${item}`), `checklist item ${i + 1}`))
-  assert.ok(prompt.includes('Repository Guidelines (AGENTS.md / CLAUDE.md):') && prompt.includes(GUIDE), 'the Repository Guidelines section')
+  // #235: the guidelines travel as a pointer (heading + path + size of the fixture file), not as the text.
+  assertGuidePointer(prompt)
   assert.ok(prompt.includes('Project & Agent Memories:') && prompt.includes(MEMORY_TITLE) && prompt.includes(MEMORY_BODY), 'the Project & Agent Memories section')
   if (instruction) assert.ok(prompt.indexOf(instruction) < prompt.indexOf(FOLLOW_UP_SPEC_HEADING), 'the instruction comes before the task prompt')
 }
@@ -232,7 +242,7 @@ test('#204 (unchanged): an instruction into the SAME session of a building card 
       ctx.sessions.get(todo.buildSessionId).is_running = false
       const res = await ctx.orch.startBuild(ctx.run, { todoId: todo.id, extraMessage: `SAME-204-${kind || 'none'}`, instructionKind: kind })
       assert.equal(res.buildSessionId, todo.buildSessionId, 'same session')
-      assert.equal(ctx.calls.inputs.at(-1), `SAME-204-${kind || 'none'}`, 'the bare instruction, no task prompt again')
+      assert.equal(withoutCardToken(ctx.calls.inputs.at(-1)), `SAME-204-${kind || 'none'}`, 'the bare instruction, no task prompt again')
     }
   } finally { ctx.cleanup() }
 })
@@ -297,15 +307,22 @@ test('#204: readRepoGuidelines says when the file is cut (and where the full tex
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('#204: the worker prompt carries the cut note for a long AGENTS.md and none for a short one', async () => {
+// #235: the worker prompt no longer quotes AGENTS.md (it points at it), so the cut note is checked where it still
+// lives: readRepoGuidelines, which the review prompt uses. The worker prompt of both files is a pointer, no cut note.
+test('#204: readRepoGuidelines carries the cut note for a long AGENTS.md and none for a short one; the worker prompt points at both', async () => {
   for (const [guidelines, cut] of [[`${GUIDE}\n${'长'.repeat(3000)}`, true], [GUIDE, false]]) {
     const ctx = setup()
     try {
+      const repoPath = makeRepo(ctx.root, guidelines)
+      const quoted = readRepoGuidelines(repoPath)
+      assert.ok(quoted.startsWith(`[AGENTS.md]\n${GUIDE}`))
+      if (cut) assert.match(quoted, CUT_NOTE)
+      else assert.doesNotMatch(quoted, /已截断/)
+      rmSync(repoPath, { recursive: true, force: true })
       await buildingTodo(ctx, { guidelines })
       const prompt = ctx.calls.inputs.at(-1)
-      assert.ok(prompt.includes('Repository Guidelines (AGENTS.md / CLAUDE.md):') && prompt.includes(GUIDE))
-      if (cut) assert.match(prompt, CUT_NOTE)
-      else assert.doesNotMatch(prompt, /已截断/)
+      assertGuidePointer(prompt, guidelines.length)
+      assert.doesNotMatch(prompt, /已截断/)
     } finally { ctx.cleanup() }
   }
 })

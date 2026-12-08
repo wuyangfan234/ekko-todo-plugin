@@ -301,7 +301,8 @@ test('#138 C: Chief instructions grant read freedom, keep write boundary, and dr
     memories: [],
   })
   assert.match(text, /读的自由/)
-  assert.match(text, /允许读代码、读配置、跑只读命令、看 git 历史/)
+  // #246: the two read-freedom lines are one.
+  assert.match(text, /读的自由：读代码、配置、git 历史，跑只读命令/)
   assert.match(text, /写的边界：交付一律派卡，改动执行会被提醒/)
   assert.match(text, /禁止自己改文件、提交、推送、部署、开子代理/)
   assert.match(text, /不用道歉/)
@@ -310,7 +311,7 @@ test('#138 C: Chief instructions grant read freedom, keep write boundary, and dr
   assert.doesNotMatch(text, /Every such call is shown to the user as a boundary violation/i)
   // Check concise Chinese rule lines (<= 25 chars each after "- ")
   const cnLines = text.split('\n').filter(l => /^- (读的自由|允许|写的边界|禁止|核对事实)/.test(l))
-  assert.equal(cnLines.length, 5)
+  assert.equal(cnLines.length, 4)
   for (const line of cnLines) {
     const body = line.slice(2)
     assert.ok(body.length <= 25, `Chinese rule line exceeds 25 chars (${body.length}): ${body}`)

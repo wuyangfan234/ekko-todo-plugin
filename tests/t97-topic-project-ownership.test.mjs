@@ -1245,7 +1245,13 @@ test('#108: the contract, the tool schema and CONTRACTS.md say when caller_topic
   for (const literal of ['#108', 'no-open-tool', 'not-candidate', '仅凭「总管正在运行」不接受自报', 'Known cost of fail-closed', 'in one transaction', 'under its own tool name only', 'in the wrapper tier `caller_topic_id` is always refused', '请改为直呼工具名后重试']) assert.ok(docs.includes(literal), `CONTRACTS.md has ${literal}`)
   const ctx = await setup()
   try {
-    assert.match(ctx.tools.get('run_build').inputSchema.properties.caller_topic_id.description, /has this tool open under its own name, or \(#201\) when the host confirms that this topic's Chief session is running right now/)
+    // #245: the schema text names when to pass it and points at the refusal, which carries the full rule of when it is
+    // believed (CALLER_DECLARATION_RULE, appended to every CALLER_AMBIGUOUS refusal).
+    const callerField = ctx.tools.get('run_build').inputSchema.properties.caller_topic_id.description
+    assert.match(callerField, /^Only after CALLER_AMBIGUOUS: your own topic id; the refusal says when it counts \(#201\)\. #202: read-only tools ignore it\.$/)
+    const orch = read('src/server/orchestrator.mjs')
+    assert.match(orch, /const CALLER_DECLARATION_RULE = '[^']*按工具名直接开着本工具[^']*宿主核实该话题的总管会话此刻正在运行[^']*'/)
+    assert.match(orch, /已拒绝，未做任何改动。\$\{CALLER_DECLARATION_RULE\}/)
     assert.doesNotMatch(docs, /or behind a `tool_call` wrapper/)
     for (const name of ['list_todos', 'run_build']) assert.match(contract.tools[name].description, /a tool_call wrapper hides which tool is called and is no evidence/, name)
   } finally { ctx.cleanup() }

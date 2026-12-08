@@ -75,7 +75,40 @@ export function ManagingTopicTag({ todo, topics }) {
   )
 }
 
-export function TodoDrawer({ todo: snapTodo, todoId = '', project: propProject, projects = [], topics = [], agents = [], busy, onClose, onAction, onRetryMerge, onOpenSchedule, onOpenTrace, onLoadDiffs, onLoadDetail }) {
+// #240: the skills in this card's worktree (.agents/skills/<dir>/SKILL.md), read-only. `result` is the
+// list-card-skills answer; a missing worktree (merged / cleaned up / never created) is said so, never shown as
+// "no skills", and loading / errors have their own line, so the block is never blank.
+export function CardSkillsList({ state, result, error }) {
+  let body
+  if (state === 'loading') body = <div className="ot-card-skills-empty" data-testid="card-skills-loading">正在读取本卡工作树里的技能…</div>
+  else if (state === 'error') body = <div className="ot-card-skills-empty" role="alert" data-testid="card-skills-error">读取技能失败：{error || '未知错误'}</div>
+  else if (!result?.worktreePresent) {
+    body = (
+      <div className="ot-card-skills-empty" data-testid="card-skills-no-worktree">
+        {result?.worktreePath ? `本卡工作树已不存在（合并或清理后会删除）：${result.worktreePath}，无法列出技能。` : '本卡还没有工作树，无法列出技能。'}
+      </div>
+    )
+  } else if (!result.skills?.length) {
+    body = <div className="ot-card-skills-empty" data-testid="card-skills-empty">本卡工作树里没有技能（.agents/skills/ 下没有 SKILL.md）。</div>
+  } else {
+    body = result.skills.map(sk => (
+      <div key={sk.dir} className="ot-card-skill" data-testid={`card-skill-${sk.dir}`}>
+        <div className="ot-card-skill-name">{sk.name}</div>
+        <div className="ot-card-skill-desc">{sk.description || '（没有写描述）'}</div>
+        <div className="ot-card-skill-path">{sk.path}</div>
+      </div>
+    ))
+  }
+  const count = state === 'ready' && result?.worktreePresent ? `（${result.skills?.length || 0} 个）` : ''
+  return (
+    <div className="ot-card-skills" data-testid="card-skills">
+      <div className="ot-card-skills-head">本卡技能{count}</div>
+      {body}
+    </div>
+  )
+}
+
+export function TodoDrawer({ todo: snapTodo, todoId = '', project: propProject, projects = [], topics = [], agents = [], busy, onClose, onAction, onRetryMerge, onOpenSchedule, onOpenTrace, onLoadDiffs, onLoadDetail, onLoadSkills }) {
   const [detail, setDetail] = useState(null)
   const [detailError, setDetailError] = useState('')
   const [detailReload, setDetailReload] = useState(0)
@@ -160,6 +193,19 @@ export function TodoDrawer({ todo: snapTodo, todoId = '', project: propProject, 
   }, [todo?.id, todo?.revision, diffsOmitted, tab])
 
   const open = Boolean(todo)
+  // #240: skills of the worktree, read when the drawer opens a card and again when the card is written.
+  const [skills, setSkills] = useState({ state: 'loading', result: null, error: '' })
+  useEffect(() => {
+    if (!targetTodoId) return
+    if (!onLoadSkills) { setSkills({ state: 'error', result: null, error: '当前页面无法读取技能' }); return }
+    let alive = true
+    setSkills(prev => (prev.result?.todoId === targetTodoId ? prev : { state: 'loading', result: null, error: '' }))
+    Promise.resolve()
+      .then(() => onLoadSkills(targetTodoId))
+      .then(res => { if (alive) setSkills(res && res.todoId === targetTodoId ? { state: 'ready', result: res, error: '' } : { state: 'error', result: null, error: '服务端没有返回这张卡的技能' }) })
+      .catch(err => { if (alive) setSkills({ state: 'error', result: null, error: String(err?.message || err).slice(0, 200) }) })
+    return () => { alive = false }
+  }, [targetTodoId, snapTodo?.revision])
   const assignedAgent = todo ? agents.find(a => a.id === todo.agentId) : null
   const modelConfigs = assignedAgent?.modelConfigs || []
   const stateMeta = getTodoCardStateMeta(todo)
@@ -471,6 +517,7 @@ export function TodoDrawer({ todo: snapTodo, todoId = '', project: propProject, 
                       <LocalAwareHtml className="ot-pre ot-md ot-drawer-md" html={renderChatMarkdown(todo.plan)} thumbnails={false} />
                     </div>
                   )}
+                  <CardSkillsList state={skills.state} result={skills.result} error={skills.error} />
                 </Tabs.Content>
 
                 <Tabs.Content value="chat" className="ot-dialog-body">

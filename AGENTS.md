@@ -2,6 +2,7 @@
 
 先读 README.md、docs/ARCHITECTURE.md、docs/STUDIO_CTX.md、docs/STUDIO_RETURNS.md、
 docs/FIELD_REFERENCE.md、docs/HOST_API.md、docs/DEVELOPMENT.md 和 docs/CONTRACTS.md。
+改技能、记忆、令牌、晋级机制前，先读 docs/INFINITE-MODE.md（总览与失效条件）。
 精确宿主类型见 sdk/src/index.ts 及其导出的模块；可选 JSON 字段不用时省略，不传 undefined。
 
 - 跨边界及持久化数据结构声明在 contracts/plugin.json，写清每个字段及操作的含义。

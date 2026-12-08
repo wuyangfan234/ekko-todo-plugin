@@ -98,10 +98,12 @@ test('audit#11 r7: manage_memory with a 1.2 MB scope_id or memory_id is refused 
     const props = tools.get('manage_memory').inputSchema.properties
     assert.deepEqual([props.memory_id.maxLength, props.scope_id.maxLength], [120, 120])
     const kept = db.upsertMemory(1, 'default', { title: 'kept', content: 'c' })
+    // #241: the call comes from a Chief (its turn's memory token), so it reaches the write and the id limit.
+    const memory_token = db.issueMemoryToken(1, 'default', 'chief', db.createTopic(1, 'default', { title: 'chief' }).id)
     for (let i = 0; i < 2; i += 1) {
-      await assert.rejects(tools.get('manage_memory').execute({ action: 'upsert', scope: 'project', scope_id: 's'.repeat(MB12), title: `m${i}`, content: 'c' }, run), /scopeId.*120/)
+      await assert.rejects(tools.get('manage_memory').execute({ action: 'upsert', scope: 'project', scope_id: 's'.repeat(MB12), title: `m${i}`, content: 'c', memory_token }, run), /scopeId.*120/)
     }
-    await assert.rejects(tools.get('manage_memory').execute({ action: 'upsert', memory_id: 'i'.repeat(MB12), title: 'm', content: 'c' }, run), /id.*120/)
+    await assert.rejects(tools.get('manage_memory').execute({ action: 'upsert', memory_id: 'i'.repeat(MB12), title: 'm', content: 'c', memory_token }, run), /id.*120/)
     assert.equal(db.listMemories(1, 'default').length, 1, 'nothing was stored')
     const snap = await loadFull(ctx, 'refused memory ids')
     assert.deepEqual(snap.memories.map(m => m.id), [kept.id])

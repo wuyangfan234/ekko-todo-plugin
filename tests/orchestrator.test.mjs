@@ -155,7 +155,9 @@ test('full Chief -> auto-title -> worktree build with AGENTS.md -> test gate -> 
     const { todo } = await orch.createTodo(run, { projectId: project.id, topicId: topic.id, title: 'Implement mul(a, b)', spec: 'Export mul' })
     const building = await orch.startBuild(run, { todoId: todo.id })
     assert.equal(building.phase, 'building')
-    assert.ok(fake.runs.at(-1).input.includes('Always keep calc.mjs pure ESM'), 'AGENTS.md must auto-load into worker prompt')
+    // #235: the worker prompt points at AGENTS.md (path + size + read-first instruction) instead of quoting it.
+    assert.match(fake.runs.at(-1).input, /\[AGENTS\.md\] \/\S*\/AGENTS\.md（共 30 字，此处不内嵌正文）\n动手前先用读文件工具把 \S*\/AGENTS\.md 读完（共 30 字）/, 'AGENTS.md must be pointed at in the worker prompt')
+    assert.ok(!fake.runs.at(-1).input.includes('Always keep calc.mjs pure ESM'), 'the AGENTS.md text is not quoted in the worker prompt')
 
     const { todo: todo2 } = await orch.createTodo(run, { projectId: project.id, topicId: topic.id, title: 'Second queued task' })
     const queuedTodo = await orch.startBuild(run, { todoId: todo2.id })

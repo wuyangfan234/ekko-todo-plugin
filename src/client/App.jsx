@@ -25,6 +25,7 @@ import { useConfirm } from './components/ConfirmDialog.jsx'
 import { LocalFilePreview } from './components/LocalFilePreview.jsx'
 import { computeStateFingerprint } from './state-fingerprint.js'
 import { diffMemoryUpdates, memoryNoticeTitle, saveMemoryPayload } from './memory-notice.js'
+import { memoryReviewPayload } from './memory-review.js'
 import { createVisibilityPoller, isDocumentVisible } from './state-poller.js'
 import {
   mergeArchivedTodos,
@@ -1509,6 +1510,14 @@ export function App({ ctx }) {
     onQuickConfigureChief: input => callQuickRpc('quick-configure-chief', input, '总管配置已更新'),
     onSaveMemory: input => localMemoryWrite(() => callQuickRpc('save-memory', saveMemoryPayload(input), '记忆已保存')),
     onDeleteMemory: id => localMemoryWrite(() => callRpc('delete-memory', { id }, '记忆已删除')),
+    // #240: 批准 / 驳回 a pending memory: save-memory with { id, status } only. The snapshot it returns is applied by
+    // callRpc and handed back, so the row's result is read from the server, not from local state; a refusal is thrown.
+    onReviewMemory: async (id, status) => {
+      let refused = null
+      const next = await localMemoryWrite(() => callRpc('save-memory', memoryReviewPayload(id, status), status === 'approved' ? '记忆已批准' : '记忆已驳回', { onError: err => { refused = err } }))
+      if (refused) throw refused
+      return next
+    },
     recentMemoryUpdates,
     onClearMemoryBadge: () => setRecentMemoryUpdates({}),
     onFetchModelCatalog: fetchModelCatalog,
@@ -1984,6 +1993,7 @@ export function App({ ctx }) {
               onOpenTrace={openTrace}
               onLoadDiffs={todoId => ctx.rpc.call('get-todo-diffs', { todoId })}
               onLoadDetail={todoId => ctx.rpc.call('get-todo-detail', { todoId })}
+              onLoadSkills={todoId => ctx.rpc.call('list-card-skills', { todoId })}
               onRetryMerge={async todoId => {
                 let refused = null
                 const next = await callRpc('retry-merge', { todoId }, '已回到合并关口，审查结论保留', { onError: err => { refused = err } })

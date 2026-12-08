@@ -241,7 +241,8 @@ test('v0.9.55: create_todo without kind infers it; the MCP schema lists content 
     const { todo } = await buildingTodo(ctx, { title: '调研 Windows 凭据路径' })
     assert.equal(todo.kind, 'question')
     const mcp = readFileSync(new URL('../src/server/mcp-tools.mjs', import.meta.url), 'utf8')
-    assert.match(mcp, /enum: \['feature', 'bug', 'question', 'deploy', 'content'\], description: "Task type\. Use 'question' for research/)
+    // #245: the description was shortened; it still lists content and explains question.
+    assert.match(mcp, /enum: \['feature', 'bug', 'question', 'deploy', 'content'\], description: "'question' = research report, no code; 'content' = writing\."/)
     assert.match(mcp, /kind: input\.kind \|\| '',/)
   } finally { ctx.cleanup() }
 })

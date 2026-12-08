@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { basename, extname, join, resolve } from 'node:path'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { transitionTodoPhase, canTransition } from './state-machine.mjs'
@@ -35,6 +35,7 @@ import {
   readProjectCommitDiff,
   isCommitMergedInto,
 } from './git-engine.mjs'
+import { readBranchTip, skillsChangedBetween, skillsMergedTimelineText, listTeamSkills } from './skill-ledger.mjs'
 import {
   MAX_CHARTER_CHARS, MAX_CHAT_ENTRIES, MAX_CHAT_ENTRY_CHARS, MAX_LAST_ERROR_CHARS, MAX_PLAN_BYTES, MAX_QUEUED_ITEMS_IN_VIEW,
   MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_TITLE_CHARS, MAX_QUESTION_TEXT_CHARS, MAX_QUEUED_TEXT_CHARS,
@@ -86,6 +87,8 @@ import {
   buildAutomatedWakePrompt,
   buildChiefCarryPack,
   formatTodoDigest,
+  armCardPrompt,
+  chiefMemoryTokenLine,
 } from './prompts.mjs'
 
 let sqliteProbeCache = null
@@ -119,6 +122,67 @@ export function readRepoGuidelines(worktreePath, maxChars = 2400) {
     }
   }
   return ''
+}
+
+// #235: the worker prompt names the guideline file instead of quoting it (the reviewer and the Chief still get
+// readRepoGuidelines above). The pointer gives the path, the size (characters of the trimmed text, as
+// readRepoGuidelines counts them) and the instruction to read it all before changing anything.
+export function readRepoGuidelinePointer(worktreePath) {
+  if (!worktreePath) return ''
+  for (const fname of ['AGENTS.md', 'CLAUDE.md']) {
+    const p = join(worktreePath, fname)
+    if (!existsSync(p)) continue
+    try {
+      const size = readFileSync(p, 'utf8').trim().length
+      if (size) return `[${fname}] ${p}（共 ${size} 字，此处不内嵌正文）\n动手前先用读文件工具把 ${p} 读完（共 ${size} 字），再按其中的规则工作。`
+    } catch {
+      // ignore unreadable guideline file
+    }
+  }
+  return ''
+}
+
+// #235: the skills of a worktree, `<worktree>/.agents/skills/<dir>/SKILL.md`, for formatSkillIndex (prompts.mjs).
+// Only the frontmatter (`---` / `name: x` / `description: y` / `---`, within the first 4 KB) is read, never the
+// body. A directory name or a frontmatter name with `..`, `/`, `\` or a leading dot, and any SKILL.md whose real
+// path (symlinks resolved) lies outside the worktree, is skipped. Sorted by directory name. Errors → skipped.
+const SKILL_HEAD_BYTES = 4096
+const SKILL_LIST_MAX = 200
+const unsafeSkillName = n => !n || n.includes('..') || /[\\/]/.test(n) || n.startsWith('.') || isAbsolute(n)
+
+export function listWorktreeSkills(worktreePath) {
+  if (!worktreePath) return []
+  let root
+  try { root = realpathSync(worktreePath) } catch { return [] }
+  const skillsDir = join(worktreePath, '.agents', 'skills')
+  let entries
+  try { entries = readdirSync(skillsDir) } catch { return [] }
+  const inside = p => { const rel = relative(root, p); return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel) }
+  const out = []
+  for (const dir of entries.sort().slice(0, SKILL_LIST_MAX)) {
+    if (unsafeSkillName(dir)) continue
+    let real
+    try { real = realpathSync(join(skillsDir, dir, 'SKILL.md')) } catch { continue }
+    if (!inside(real)) continue
+    let head = ''
+    let fd
+    try {
+      if (!statSync(real).isFile()) continue
+      fd = openSync(real, 'r')
+      const buf = Buffer.alloc(SKILL_HEAD_BYTES)
+      head = buf.subarray(0, readSync(fd, buf, 0, SKILL_HEAD_BYTES, 0)).toString('utf8')
+    } catch { continue } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+    const m = head.replace(/^\uFEFF/, '').match(/^---\r?\n([\s\S]*?)\r?\n---/)
+    const fields = {}
+    for (const line of (m ? m[1] : '').split(/\r?\n/)) {
+      const kv = line.match(/^(name|description)\s*:\s*(.*)$/)
+      if (kv) fields[kv[1]] = kv[2].trim().replace(/^(['"])(.*)\1$/, '$2')
+    }
+    const name = fields.name || dir
+    if (unsafeSkillName(name)) continue
+    out.push({ dir, name, description: fields.description || '' })
+  }
+  return out
 }
 
 function extractTextFromContent(content) {
@@ -352,6 +416,35 @@ const REVIEW_VERDICT_NUDGE = [
   '本条回复里只写这一行结论，不要再引用或复述另一种结论行：两种结论行同时出现时平台不会记为通过。',
 ].join('\n')
 
+/**
+ * #239: the reviewer's judgements of the card's pending memories, read from its reply. Independent of the
+ * VERDICT (parseReviewVerdict never sees these lines and this never reads a verdict). A judgement is a line of
+ * its own, anywhere outside a ``` code fence: `MEMORY: approve <id>` or `MEMORY: reject <id>` (ASCII or
+ * full-width colon, any case; one leading list marker `-` / `*` and wrapping backticks are tolerated). The id is
+ * one token of [A-Za-z0-9_.-]. Anything else on a MEMORY line (no id, a placeholder such as `<memory_id>`, two
+ * ids, an unknown action) counts as malformed and judges nothing. Several lines for one id: the LAST one counts
+ * (the reviewer corrected itself). Returns { verdicts: [{ id, action: 'approve'|'reject' }], malformed: n }.
+ */
+const MEMORY_VERDICT_LINE_RE = /^MEMORY\s*[:：]/i
+const MEMORY_VERDICT_RE = /^MEMORY\s*[:：]\s*(approve|reject)\s+([A-Za-z0-9_.-]+)$/i
+export function parseMemoryVerdicts(text) {
+  const byId = new Map()
+  let malformed = 0
+  let fenced = false
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line.startsWith('```')) { fenced = !fenced; continue }
+    if (fenced) continue
+    const row = line.replace(/^[-*]\s+/, '').replace(/^`(.*)`$/, '$1').trim()
+    if (!MEMORY_VERDICT_LINE_RE.test(row)) continue
+    const m = MEMORY_VERDICT_RE.exec(row)
+    if (!m) { malformed++; continue }
+    byId.delete(m[2])
+    byId.set(m[2], m[1].toLowerCase())
+  }
+  return { verdicts: [...byId].map(([id, action]) => ({ id, action })), malformed }
+}
+
 // #84: honour HERMES_HOME (the host's own config root) before ~/.hermes, so the panel reports the cap
 // of the config the host really reads. Returns null when no agent.max_turns is found.
 export function readHostHermesMaxTurns(profile = 'default') {
@@ -581,6 +674,35 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   const GATE_RESWEEP_MS = configInt(config.chiefGateResweepMinutes ?? 10, 0, 1440, 10) * 60 * 1000
   const GATE_RESWEEP_MAX = configInt(config.chiefGateResweepMax ?? 2, 1, 10, 2)
   const gateResweeps = new Map() // todoId -> { gateKey, count, lastAt, stopNoted }
+  // #247: reliable wake delivery.
+  // Ledger (chiefWakeLedger, default on): every wake a Chief run carries gets a wake_deliveries row before the run
+  //   starts (pending); a turn that carried it and replied settles it; automatic recovery that gives up, or a
+  //   person taking over, abandons it. wakeInFlight / wakePending stay the fast path; the row is what survives a
+  //   reload or a session-id mismatch. resumePendingWakes (reconcile pass) sends a row pending for longer than
+  //   chiefWakeLedgerStaleSeconds (30–600, default 90) again, same key, while the Chief is idle; at most
+  //   WAKE_LEDGER_MAX_ATTEMPTS deliveries and within 24 h, one resume per key per RELOAD_STORM_MS. Under the same
+  //   switch a failed wake turn that fails over replays its wake text (not the last human message), and a wake turn
+  //   stopped by nobody we know of (no user / guard stop) keeps its wake pending instead of ending it.
+  //   false = rollback: no row, no resume, failover replays the last human message, every stop ends the wake.
+  // Empty reply (chiefEmptyReplyResumeMax 0–5, default 2, 0 = off): a completed turn that ended without a reply is
+  //   resumed after 20 s, then 90 s (own count per topic, apart from the announce resumes); used up: one topic
+  //   message and timeline line asking for a person, the ledger rows abandoned. 0 = rollback: the passive notice only.
+  const CHIEF_WAKE_LEDGER = config.chiefWakeLedger !== false
+  const EMPTY_REPLY_RESUME_MAX = configInt(config.chiefEmptyReplyResumeMax ?? 2, 0, 5, 2)
+  const EMPTY_REPLY_RESUME_DELAYS_MS = [20 * 1000, 90 * 1000]
+  const WAKE_LEDGER_STALE_MS = configInt(config.chiefWakeLedgerStaleSeconds ?? 90, 30, 600, 90) * 1000
+  const WAKE_LEDGER_MAX_ATTEMPTS = 4 // the first delivery and 3 resumes (retries of #179 count too)
+  const WAKE_LEDGER_TTL_MS = 24 * 60 * 60 * 1000
+  const WAKE_LEDGER_KEEP_MS = 7 * 24 * 60 * 60 * 1000 // settled / abandoned rows are pruned after this
+  const WAKE_SETTLING_MS = 10 * 60 * 1000
+  const emptyReplyResumes = new Map() // topicId -> { count, exhaustedNoticed }
+  const chiefStopIntent = new Map() // topicId -> { at, why, armed }: a stop the user or a guard of this plugin asked for
+  // #249: topicId -> { itemId, userId, profile, todoIds }: the empty-reply resume this plugin queued (exact queue id).
+  const emptyReplyNudges = new Map()
+  const wakeSettling = new Map() // wakeKey -> clock(): taken by acceptRunEnd, processRunEnd not finished yet
+  const wakeResumedThisInstance = new Set() // wake keys this instance resumed from the ledger
+  const queueDueAt = new Map() // topic_queue item id -> clock() before which the drain leaves it waiting
+  let lastWakePruneAt = 0
   const stallResweeps = new Map() // #181 (E): todoId -> { gateKey: phase:session:runId, count, lastAt, stopNoted }
   // #178 (B): one tool called with the same arguments and failing again and again (any failure shape, see
   // detectRepeatFailedToolStreak). At repeatFailedToolHintLimit (default 2, 0 = off) the next Chief turn of the topic
@@ -1106,6 +1228,24 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
    * the run was actually accepted. On timeout/abort we probe the live session: if it is working, treat the
    * launch as successful instead of marking the todo/topic as a terminal failure.
    */
+  /**
+   * #241: the prompt that goes to a card's worker / review session: every memory token in it taken out (a spec,
+   * an instruction or a quoted report may carry one) and this round's card token appended (armCardPrompt). A
+   * Chief token found this way is void at once (the topic's next turn gets a new one); a card token of another
+   * card too. The card's timeline says so, without the token.
+   */
+  function armWorkerPrompt(userId, profile, todoId, prompt, token, role) {
+    const { text, found } = armCardPrompt(prompt, token, role)
+    if (found.length) {
+      for (const hit of found) {
+        if (hit.kind === 'chief') db.revokeMemoryTokens(userId, profile, hit.ownerId, ['chief'])
+        else if (hit.ownerId !== todoId) db.revokeMemoryTokens(userId, profile, hit.ownerId, [hit.kind])
+      }
+      try { db.appendTimeline(userId, profile, todoId, `派发内容里带有 ${found.length} 枚记忆令牌，已撤下${found.some(h => h.kind === 'chief') ? '，总管令牌已作废（下一次总管起跑或唤醒时换新）' : ''}`, 'system') } catch {}
+    }
+    return text
+  }
+
   async function launchSessionRun(run, sessionId, input, options, launchCtx = {}) {
     const startedAt = Date.now()
     const topicId = String(launchCtx?.topicId || '')
@@ -1113,6 +1253,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     // #158: a call already ended before the request is sent never reaches the host (fetch rejects at once):
     // nothing was started. Only an abort that lands while the request is in flight leaves the run unknown.
     const preAborted = Boolean(run?.signal?.aborted)
+    // #249: a Chief turn starts (user turn, wake, failover retry): a stop asked for while no turn ran is void now.
+    if (topicId && !todoId) dropIdleStopIntent(topicId)
     try {
       const res = await invokeHostSession(run?.host, 'run', [sessionId, input, options], { required: true })
       return res.value
@@ -1922,6 +2064,22 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const { liveEngines } = resolveLiveEnginesCached(run, { warm: false })
     const agents = buildAgentsView(userId, profile, liveEngines)
     return { agents, liveEngines }
+  }
+
+  /**
+   * #243: the team-level skills of every project: `.agents/skills/<dir>/SKILL.md` on its default branch (read from
+   * git, never a working tree), with the card that added each when its commit subject names one. Read-only; for
+   * MCP `get_system_config` (data.teamSkills). One entry per project; `error` is '' or why nothing was read.
+   */
+  async function listTeamSkillsView(run) {
+    const { userId, profile } = run.identity
+    const out = []
+    for (const pj of db.listProjects(userId, profile)) {
+      const branch = pj.defaultBranch || 'main'
+      const { skills, error } = await listTeamSkills(pj.repoPath, branch)
+      out.push({ projectId: pj.id, projectName: pj.name, branch, skills, error })
+    }
+    return out
   }
 
   /** C1 (#152): Direct read-only view for MCP `get_system_config` without constructing a full board snapshot. */
@@ -2745,6 +2903,26 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return { memory, state: await getSnapshot(run) }
   }
 
+  /**
+   * #243: promote approved project memory `sourceId` to a chief (global) memory. The caller (mcp-tools
+   * manage_memory action=promote) has checked who calls and the source; this writes the row (db.promoteMemory),
+   * then the visible record: a system line in the Chief's topic and, when the source names its card, on that card's
+   * timeline. A repeated promotion writes nothing and answers { already: true } with the existing row.
+   */
+  async function promoteMemory(run, { source, reason, topicId }) {
+    const { userId, profile } = run.identity
+    const { memory, already } = db.promoteMemory(userId, profile, { source, reason, promotedBy: topicId })
+    if (!already) {
+      const card = source.sourceTodoId ? db.getTodo(userId, profile, source.sourceTodoId) : null
+      const from = card ? `（出自 #${card.number}）` : ''
+      const line = `项目记忆「${source.title}」(${source.id})${from}已晋升为全局记忆 ${memory.id}，理由：${reason}`
+      try { db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: line, progressNotice: line }) } catch {}
+      if (card) try { db.appendTimeline(userId, profile, card.id, line, 'chief') } catch {}
+      emitUpdated(run, `memory.promoted:${memory.id}`)
+    }
+    return { memory, already }
+  }
+
   async function removeMemory(run, memoryId) {
     const { userId, profile } = run.identity
     db.deleteMemory(userId, profile, memoryId)
@@ -2931,6 +3109,68 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (agentId && m.scope === 'agent' && m.scopeId === agentId) return true
       return false
     })
+  }
+
+  // #239: the pending memories a card's worker wrote (status pending, sourceTodoId = the card).
+  function pendingMemoriesOfCard(userId, profile, todoId) {
+    if (!todoId) return []
+    return db.listMemories(userId, profile, { status: 'pending' }).filter(m => m.sourceTodoId === todoId)
+  }
+
+  const memoryNames = rows => rows.map(m => `${m.id}「${m.title}」`).join('、')
+
+  /**
+   * #239: the reviewer's MEMORY lines (parseMemoryVerdicts) applied to the card's pending memories. A judgement
+   * changes a row only when the row exists, came from this card (sourceTodoId) and is still pending; otherwise it
+   * changes nothing (a row already approved / rejected is skipped silently, so the same reply read twice writes
+   * nothing new; an unknown id or a row of another card is named on the timeline). Never throws: the settle of the
+   * review goes on whatever this finds. Returns { approved: [], rejected: [], ignored: [] } (ids).
+   */
+  function applyReviewMemoryVerdicts(userId, profile, todo, text) {
+    const out = { approved: [], rejected: [], ignored: [] }
+    try {
+      const { verdicts, malformed } = parseMemoryVerdicts(text)
+      if (!verdicts.length && !malformed) return out
+      const changed = { approved: [], rejected: [] }
+      for (const { id, action } of verdicts) {
+        const row = db.getMemory(userId, profile, id)
+        if (!row || row.sourceTodoId !== todo.id) { out.ignored.push(id); continue }
+        if (row.status !== 'pending') continue
+        const status = action === 'approve' ? 'approved' : 'rejected'
+        db.upsertMemory(userId, profile, { id: row.id, status })
+        changed[status].push(row)
+        out[status].push(row.id)
+      }
+      const parts = []
+      if (changed.approved.length) parts.push(`转正 ${changed.approved.length} 条：${memoryNames(changed.approved)}`)
+      if (changed.rejected.length) parts.push(`驳回 ${changed.rejected.length} 条（数据保留）：${memoryNames(changed.rejected)}`)
+      if (out.ignored.length) parts.push(`忽略 ${out.ignored.length} 条（不存在或不属于本卡）：${out.ignored.join('、')}`)
+      if (malformed) parts.push(`${malformed} 行 MEMORY 格式不对，未处理`)
+      if (parts.length) db.appendTimeline(userId, profile, todo.id, `审查判定本卡待审记忆：${parts.join('；')}`, 'reviewer')
+    } catch (err) {
+      log?.warn?.('review memory verdicts not applied', { todoId: todo?.id, error: String(err?.message || err).slice(0, 200) })
+    }
+    return out
+  }
+
+  /**
+   * #239: every memory of the card still pending goes to `status` ('approved' on a merge; 'rejected' when the card
+   * is closed, deleted, stopped with its work discarded, or its review failed past the automatic retry). Rows stay
+   * (a rejected row keeps its text); only `status` changes (#243's promotion columns are not touched). One timeline
+   * line names them. Never throws: the caller's own write (a merge git already did) must not fail on this.
+   */
+  function settleCardMemories(userId, profile, todo, status, why) {
+    try {
+      const rows = pendingMemoriesOfCard(userId, profile, todo?.id)
+      if (!rows.length) return []
+      for (const m of rows) db.upsertMemory(userId, profile, { id: m.id, status })
+      const verb = status === 'approved' ? '转正' : '驳回（数据保留）'
+      try { db.appendTimeline(userId, profile, todo.id, `${why}：本卡 ${rows.length} 条待审记忆${verb}：${memoryNames(rows)}`, 'system') } catch {}
+      return rows.map(m => m.id)
+    } catch (err) {
+      log?.warn?.('card memories not settled', { todoId: todo?.id, status, error: String(err?.message || err).slice(0, 200) })
+      return []
+    }
   }
 
   async function maybeAutoGenerateTopicTitle(run, userId, profile, topicId, userText, activeCfg, { retried = false } = {}) {
@@ -3190,6 +3430,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         activeTodos: carry.activeTodos || [],
         recent,
         stats,
+        // #242: the topic's stable Chief token rides into the fresh session (not a new one).
+        memoryToken: carry.memoryToken || '',
       })
       if (!pack) throw new Error('携带包为空')
     } catch (err) {
@@ -3588,7 +3830,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     if (!isWake) { db.setTopicChiefIdle(userId, profile, topic.id, { resumes: 0, exhaustedNoticed: false }); chiefToolsMissingNoticed.delete(topic.id) }
     // #179: a user turn carries no wake key (its failure releases nothing), and a person taking over starts the
     // automatic wake retry count of this topic again.
-    if (!isWake) { wakeInFlight.delete(topic.id); clearChiefWakeRetries({ topicId: topic.id }) }
+    if (!isWake) { wakeInFlight.delete(topic.id); clearChiefWakeRetries({ userId, profile, topicId: topic.id }); emptyReplyResumes.delete(topic.id) }
     if (!isWake && recordHumanBubble) {
       const storedId = db.addTopicMessage(userId, profile, topic.id, { kind: 'human', text: cleanText, attachments, clientNonce, pendingBind })
       if (bubbleRef) bubbleRef.id = storedId
@@ -3640,6 +3882,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     })
     const hostMemorySnippet = await chiefHostMemorySnippet(run, settings, chiefAgent)
 
+    // #242: the topic's stable Chief memory token (minted only when the topic has none); the instructions and, on
+    // a context rotation, the carry pack of the fresh session carry it.
+    const chiefToken = db.issueMemoryToken(userId, profile, 'chief', topic.id)
     const instructions = buildChiefInstructions({
       topic,
       firstCardBinds: topicBindsOnFirstCard(topic),
@@ -3650,6 +3895,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       settings,
       memories,
       hostMemorySnippet,
+      memoryToken: chiefToken,
     })
 
     const { activeCfg } = await launchChiefRunWithFailover(run, {
@@ -3663,7 +3909,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       activeProject,
       digestAsOf: digest.asOf,
       // #178 (A): what a context rotation carries into a fresh session (the message of this turn is in the prompt).
-      carry: { memories, memoryEnabled: chiefAgent?.memoryEnabled !== false, activeTodos, skipMessageId: isWake ? '' : (launchingMessages.get(topic.id) || '') },
+      carry: { memories, memoryEnabled: chiefAgent?.memoryEnabled !== false, activeTodos, skipMessageId: isWake ? '' : (launchingMessages.get(topic.id) || ''), memoryToken: chiefToken },
     })
 
     if (!isWake && !topic.isUserNamed && isFirstMessage) {
@@ -3702,6 +3948,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       const first = queued[0]
       const retryAfter = queueRetryAfter.get(first.id) || 0
       if (retryAfter > Date.now()) return false
+      // #247: an automatic empty-reply resume waits out its back-off.
+      if ((queueDueAt.get(first.id) || 0) > clock()) return false
 
       // Coalesce consecutive automated wake prompts into a single clean Chief wake turn
       const batch = []
@@ -3720,7 +3968,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       const attempts = queueAttempts.get(first.id) || 0
       const bubbleRef = { id: '' }
       // #179: a wake turn sent from the queue carries the keys of the wakes that were queued for this topic.
-      const carriedWakes = first.kind === 'wake' ? takeQueuedWakes(topicId) : []
+      // #247: a queued wake whose in-memory key was lost (reload) is found again in the ledger by its text.
+      const carriedWakes = first.kind === 'wake' ? withLedgerWakes(userId, profile, topicId, batch, takeQueuedWakes(topicId)) : []
       try {
         if (first.kind === 'wake') {
           if (carriedWakes.length) wakeInFlight.set(topicId, { sessionId: topic.chiefSessionId || '', wakes: carriedWakes })
@@ -3752,7 +4001,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             pendingBind: true,
           })
         }
-        for (const q of batch) { queueAttempts.delete(q.id); queueRetryAfter.delete(q.id) }
+        for (const q of batch) { queueAttempts.delete(q.id); queueRetryAfter.delete(q.id); queueDueAt.delete(q.id) }
+        if (CHIEF_WAKE_LEDGER && carriedWakes.length) {
+          db.markWakeDeliveriesLaunched(carriedWakes.map(w => w.wakeKey), db.getTopic(userId, profile, topicId)?.chiefSessionId || '', clock())
+        }
         return true
       } catch (err) {
         // #179: not launched: the wakes stay queued, and so do their keys.
@@ -3887,6 +4139,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
         if (busyNow && interrupt) {
           if (topic.chiefSessionId) {
+            noteChiefStopIntent(topic.id, 'user-interrupt')
             await safeHostSessionCall(run?.host, 'stop', [topic.chiefSessionId])
             sessionActivity.delete(topic.chiefSessionId)
           }
@@ -3946,6 +4199,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const work = settled(async () => {
       try {
         if (topic.chiefSessionId) {
+          noteChiefStopIntent(topic.id, 'user-promote')
           await safeHostSessionCall(run?.host, 'stop', [topic.chiefSessionId])
           sessionActivity.delete(topic.chiefSessionId)
         }
@@ -4072,6 +4326,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
     // Stop the busy-wait turn; watched todos will wake the Chief on change.
     if (String(msgs[msgs.length - 1]?.text || '').startsWith(CHIEF_POLL_STOP_PREFIX)) {
+      noteChiefStopIntent(topicId, 'busy-poll')
       await safeHostSessionCall(run?.host, 'stop', [sessionId])
       return
     }
@@ -4089,6 +4344,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       topicId,
       detail: 'Chief busy-poll guard',
     })
+    noteChiefStopIntent(topicId, 'busy-poll')
     await safeHostSessionCall(run?.host, 'stop', [sessionId])
     sessionActivity.delete(sessionId)
     db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: '' })
@@ -5294,6 +5550,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     chiefLoopStopped.set(sessionId, Date.now())
     if (chiefLoopStopped.size > 200) chiefLoopStopped.delete(chiefLoopStopped.keys().next().value)
     chiefDescribeStreak.delete(sessionId)
+    noteChiefStopIntent(topicId, 'loop-guard')
     await safeHostSessionCall(run?.host, 'stop', [sessionId])
     sessionActivity.delete(sessionId)
     db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: '' })
@@ -5396,6 +5653,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const topic = db.getTopic(userId, profile, topicId)
     if (!topic) throw new Error(`Topic not found: ${topicId}`)
     if (topic.chiefSessionId) {
+      noteChiefStopIntent(topic.id, 'user', chiefTurnKnownRunning(topic))
       await safeHostSessionCall(run?.host, 'stop', [topic.chiefSessionId])
       sessionActivity.delete(topic.chiefSessionId)
     }
@@ -5944,7 +6202,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
   }
 
-  async function handleChiefFailureWithFailover(run, userId, profile, topicId, errorText) {
+  // #247: `wakeText`: the wake prompt of a failed wake turn. The retry on the next config replays it; a user turn
+  // (no wake text) replays the last human message as before.
+  async function handleChiefFailureWithFailover(run, userId, profile, topicId, errorText, { wakeText = '' } = {}) {
     const topic = db.getTopic(userId, profile, topicId)
     if (!topic) return false
     const liveEngines = await probeLiveEngines(run)
@@ -5962,7 +6222,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       })
       if (next) {
         const lastHuman = [...topic.messages].reverse().find(m => m.kind === 'human')
-        if (lastHuman) {
+        const replayText = wakeText || lastHuman?.text || ''
+        if (replayText) {
           const notice = `${formatConfigLabel(failedCfg, failedIdx)} 异常（${classified.label}），已自动切换至 ${formatConfigLabel(next.config, next.index)} 重试。`
           db.addTopicMessage(userId, profile, topic.id, { kind: 'system', text: notice, progressNotice: notice })
           const projects = db.listProjects(userId, profile)
@@ -5979,6 +6240,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             memories: collectRelevantMemories(userId, profile, { projectId: activeProject?.id || '', agentId: chiefAgent.id, includeChief: true }),
             // #171: the retry gets the same host memory excerpt as the first run (it was dropped here before).
             hostMemorySnippet: await chiefHostMemorySnippet(run, settings, chiefAgent),
+            // #242: the topic's stable Chief memory token (the same one the failed run had).
+            memoryToken: db.issueMemoryToken(userId, profile, 'chief', topic.id),
           })
           const updatedTopic = db.updateTopic(userId, profile, topic.id, { activeConfigId: next.config.id })
           await launchChiefRunWithFailover(run, {
@@ -5986,7 +6249,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             profile,
             topic: updatedTopic,
             chiefAgent,
-            promptText: lastHuman.text,
+            promptText: replayText,
             instructions,
             activeProject,
             forceNewSession: true,
@@ -6445,7 +6708,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     let todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
     // #179: a (re)start of the card (the card's retry actions included) starts its wake retry count again.
-    clearChiefWakeRetries({ todoId: todo.id })
+    clearChiefWakeRetries({ userId, profile, todoId: todo.id })
     // 0.9.42: a second start while one is under way is refused with a reason instead of answering with the
     // unchanged card (which callers took for "dispatched").
     if (startingTodos.has(todoId)) {
@@ -6695,7 +6958,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const memories = assignedAgent.memoryEnabled
       ? collectRelevantMemories(userId, profile, { projectId: project.id, agentId: assignedAgent.id })
       : []
-    const repoGuidelines = readRepoGuidelines(wt.worktreePath)
+    // #235: the worker gets a pointer to AGENTS.md / CLAUDE.md (not the text) and the index of the worktree skills.
+    const repoGuidelines = readRepoGuidelinePointer(wt.worktreePath)
+    const skills = listWorktreeSkills(wt.worktreePath)
 
     // #107: what this round is told. `parked`: instructions stored while the card waited for a build slot
     // (they leave todo_queue only after the launch is accepted, so a failed launch does not lose them).
@@ -6715,6 +6980,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       memories,
       repoGuidelines,
       linkedDeps: wt.linkedDeps || [],
+      skills,
     })
     const followUpPrompt = () => buildFollowUpPrompt({
       todo: updatedPre,
@@ -6736,6 +7002,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
     let sessionId = updatedPre.buildSessionId
     let launched = null
+    // #241: this round's card memory token (the card is `building` now; it ends when the card leaves that phase
+    // or the next round replaces it). It goes only into this card's worker prompt.
+    const cardToken = db.issueMemoryToken(userId, profile, 'build', todo.id)
     for (let attempt = 0; attempt < Math.max(1, assignedAgent.modelConfigs.length); attempt += 1) {
       try {
         sessionId = await ensureSessionForConfig(run, {
@@ -6753,7 +7022,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           ...(assignedAgent.systemPrompt ? { instructions: assignedAgent.systemPrompt } : {}),
           ...buildRunModelOptions(activeCfg, assignedAgent),
         }
-        launched = await launchSessionRun(run, sessionId, prompt, runOptions)
+        launched = await launchSessionRun(run, sessionId, armWorkerPrompt(userId, profile, todo.id, prompt, cardToken, 'build'), runOptions)
         break
       } catch (err) {
         const errText = err?.message || String(err)
@@ -6999,7 +7268,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       workerReportSource = 'stored-read-failed'
     }
     // #204: the reviewer reads the repository rules the worker was given.
-    const prompt = buildReviewPrompt({ todo: fresh, project, memories, workerReport, workerReportSource, repoGuidelines: readRepoGuidelines(fresh.worktreePath) })
+    // #239: the reviewer judges the memories this card's worker wrote (always, whatever memoryEnabled says).
+    const pendingMemories = pendingMemoriesOfCard(userId, profile, fresh.id)
+    const prompt = buildReviewPrompt({ todo: fresh, project, memories, pendingMemories, workerReport, workerReportSource, repoGuidelines: readRepoGuidelines(fresh.worktreePath) })
     const runOptions = {
       wait: false,
       workspace: fresh.worktreePath || project.repoPath,
@@ -7046,7 +7317,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
     let launched
     try {
-      launched = await launchSessionRun(run, sessionId, prompt, runOptions)
+      // #241: the card is `reviewing` (written above); the review token ends when it leaves that phase.
+      const reviewToken = db.issueMemoryToken(userId, profile, 'review', todo.id)
+      launched = await launchSessionRun(run, sessionId, armWorkerPrompt(userId, profile, todo.id, prompt, reviewToken, 'review'), runOptions)
     } catch (err) {
       const errText = String(err?.message || err).replace(/\s+/g, ' ').trim()
       // Taken over while the launch was out: the card is the new holder's and is not put back.
@@ -7725,6 +7998,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
             if (launched?.alreadyRunning) return db.getTodo(userId, profile, todo.id)
             const now = Date.now()
             sessionActivity.set(sessionId, { running: true, startedAt: now, updatedAt: now, activeTool: '', toolCount: 0, stage: 'reviewing' })
+            // #239: MEMORY lines of the turn without a verdict count already (the nudged reply may not repeat them).
+            applyReviewMemoryVerdicts(userId, profile, todo, workerOutput)
             db.updateTodo(userId, profile, todo.id, {
               reviewRunId: String(launched?.run_id || launched?.queue_id || ''),
               buildChat: updatedChat,
@@ -7823,6 +8098,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         // reviewFailAutoRetry: the card is at the user's gate now (written above, so a redispatch that cannot be
         // sent leaves it exactly there). On an AUTO topic the failed run is dispatched again, once.
         const reviewFailRetries = Number(todo.evidence?.reviewFailRetries) || 0
+        // #239: the reviewer's MEMORY lines (a reply of a run that failed judges nothing). A review that failed
+        // again after its one automatic retry (超限) rejects the card's pending memories.
+        if (verdict !== 'review_failed') applyReviewMemoryVerdicts(userId, profile, todo, workerOutput)
+        else if (reviewFailRetries >= MAX_REVIEW_FAIL_RETRIES) settleCardMemories(userId, profile, todo, 'rejected', '审查运行失败超过自动重派上限')
         if (REVIEW_FAIL_AUTO_RETRY && verdict === 'review_failed' && !stopped && topic?.autopilot && !topic.archived
           && !todo.question?.active && reviewFailRetries < MAX_REVIEW_FAIL_RETRIES) {
           db.updateTodo(userId, profile, todo.id, { evidence: { reviewFailRetries: reviewFailRetries + 1 } })
@@ -8414,7 +8693,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
 
   // ── #179: wake keys of Chief runs, bounded retry of a failed wake, gate resweep ────────────────────────────
   function wakeRecord(userId, profile, todo, topic, wakeKey, reason) {
-    return { wakeKey, todoId: todo.id, topicId: topic.id, userId, profile, reason, phase: todo.phase, gateKind: todo.gateKind || '' }
+    return { wakeKey, todoId: todo.id, topicId: topic.id, userId, profile, reason, phase: todo.phase, gateKind: todo.gateKind || '', text: '' }
   }
 
   // A wake that went into topic_queue: the drain that launches it carries its key (see drainTopicQueue).
@@ -8440,10 +8719,292 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   }
 
   // A person (or a new build start) takes over: the retry count of the topic or card starts again.
-  function clearChiefWakeRetries({ topicId = '', todoId = '' } = {}) {
+  // #247: their pending ledger rows end too (abandoned, note person-took-over): nobody resends them later.
+  // #249: the empty-reply resume still waiting in the queue goes too (only the item this plugin queued, by its id):
+  // of the topic, or of a card when it was about that card alone.
+  function clearChiefWakeRetries({ userId, profile, topicId = '', todoId = '' } = {}) {
     for (const [key, e] of [...wakeRetries]) {
       if ((topicId && e.wake.topicId === topicId) || (todoId && e.wake.todoId === todoId)) wakeRetries.delete(key)
     }
+    dropEmptyReplyNudges({ topicId, todoId })
+    if (CHIEF_WAKE_LEDGER && (topicId || todoId)) {
+      try {
+        const rows = [...(topicId ? db.listPendingWakeDeliveriesAny(userId, profile, { topicId }) : []), ...(todoId ? db.listPendingWakeDeliveriesAny(userId, profile, { todoId }) : [])]
+        if (rows.length) db.settleWakeDeliveries(rows.map(r => r.wakeKey), 'abandoned', 'person-took-over', clock())
+      } catch (err) {
+        log?.warn?.('Could not end the pending wake rows after a person took over', { topicId, todoId, error: err?.message })
+      }
+    }
+  }
+
+  // ── #247: wake ledger helpers ─────────────────────────────────────────────────────────────────────────────
+  // #249: the queued empty-reply resume of the topic (or of the card, when all its wakes are of that card) is
+  // taken out of the queue by its id, with the wake keys it noted; any other queue item stays.
+  function dropEmptyReplyNudges({ topicId = '', todoId = '' } = {}) {
+    for (const [tid, n] of [...emptyReplyNudges]) {
+      const mine = (topicId && tid === topicId) || (todoId && n.todoIds.length > 0 && n.todoIds.every(id => id === todoId))
+      if (!mine) continue
+      emptyReplyNudges.delete(tid)
+      queueDueAt.delete(n.itemId)
+      try {
+        if (!db.listTopicQueue(n.userId, n.profile, tid).some(q => q.id === n.itemId)) continue
+        db.removeTopicQueueItem(n.userId, n.profile, tid, n.itemId)
+        const left = (wakePending.get(tid) || []).filter(w => !n.wakeKeys.includes(w.wakeKey))
+        if (left.length) wakePending.set(tid, left); else wakePending.delete(tid)
+        try { log?.info?.('Queued empty-reply resume dropped: a person took over', { topicId: tid, itemId: n.itemId }) } catch {}
+      } catch (err) {
+        log?.warn?.('Could not drop the queued empty-reply resume', { topicId: tid, error: err?.message })
+      }
+    }
+  }
+
+  // `armed` false: no Chief turn was known to run when the stop was asked for (nothing of it is still to end).
+  function noteChiefStopIntent(topicId, why, armed = true) {
+    if (!topicId) return
+    chiefStopIntent.set(topicId, { at: clock(), why, armed: Boolean(armed) })
+    if (chiefStopIntent.size > 400) chiefStopIntent.delete(chiefStopIntent.keys().next().value)
+  }
+
+  // #249: a new Chief turn starts: an intent noted while nothing ran is void (a later stopped event of this turn,
+  // an upstream timeout say, is not the user's stop). An armed intent stays for the run it stopped.
+  function dropIdleStopIntent(topicId) {
+    const e = chiefStopIntent.get(topicId)
+    if (e && !e.armed) chiefStopIntent.delete(topicId)
+  }
+
+  // A Chief turn of the topic this instance knows of: running, or being launched (doubt counts as running).
+  function chiefTurnKnownRunning(topic) {
+    return Boolean(topic.isRunning || launchingTopics.has(topic.id) || (topic.chiefSessionId && sessionActivity.get(topic.chiefSessionId)?.running))
+  }
+
+  // A stop asked for within the last 5 minutes (taken once).
+  function takeChiefStopIntent(topicId) {
+    const e = chiefStopIntent.get(topicId)
+    chiefStopIntent.delete(topicId)
+    return e && clock() - e.at < 5 * 60 * 1000 ? e : null
+  }
+
+  function wakeFromLedgerRow(row) {
+    return { wakeKey: row.wakeKey, todoId: row.todoId, topicId: row.topicId, userId: Number.isFinite(Number(row.userId)) ? Number(row.userId) : row.userId, profile: row.profile, reason: row.reason, phase: row.phase, gateKind: row.gateKind, text: row.text }
+  }
+
+  // The wakes a drained wake turn carries: those noted in memory, plus pending ledger rows of the topic whose wake
+  // text is one of the queued items (their memory note was lost, e.g. by a reload).
+  function withLedgerWakes(userId, profile, topicId, batch, carried) {
+    if (!CHIEF_WAKE_LEDGER) return carried
+    const texts = new Set(batch.map(q => String(q.text || '')).filter(Boolean))
+    if (!texts.size) return carried
+    const have = new Set(carried.map(w => w.wakeKey))
+    const out = [...carried]
+    for (const row of db.listPendingWakeDeliveries(userId, profile, { topicId })) {
+      if (have.has(row.wakeKey) || !texts.has(row.text)) continue
+      have.add(row.wakeKey)
+      out.push(wakeFromLedgerRow(row))
+    }
+    return out
+  }
+
+  // The prompt of a wake turn, rebuilt from the wakes it carried ('' when none has a text).
+  function composeWakeText(wakes = []) {
+    const texts = []
+    for (const w of wakes) if (w?.text && !texts.includes(w.text)) texts.push(w.text)
+    if (!texts.length) return ''
+    if (texts.length === 1) return texts[0]
+    return `Automated consolidated wake notices (${texts.length} task updates arrived while you were busy):\n\n${texts.map((t, i) => `--- Update #${i + 1} ---\n${t}`).join('\n\n')}`
+  }
+
+  function ledgerEnd(wakes, state, note) {
+    if (!CHIEF_WAKE_LEDGER || !wakes?.length) return 0
+    return db.settleWakeDeliveries(wakes.map(w => w.wakeKey), state, note, clock())
+  }
+
+  // The cards a Chief turn was about: the cards of its wakes, else the card the latest card message of the topic names.
+  function cardsOfTurn(userId, profile, topic, wakes = []) {
+    const out = []
+    for (const w of wakes) {
+      if (out.some(t => t.id === w.todoId)) continue
+      const t = db.getTodo(userId, profile, w.todoId)
+      if (t) out.push(t)
+    }
+    if (out.length) return out
+    const cardMsg = [...(topic?.messages || [])].reverse().find(m => m.todoId)
+    const card = cardMsg ? db.getTodo(userId, profile, cardMsg.todoId) : null
+    return card ? [card] : []
+  }
+
+  // One line in the topic (naming the first card) and one on the timeline of every card of the turn.
+  function noteRecovery(userId, profile, topicId, cards, msg) {
+    const label = cards.map(c => `#${c.number}`).join('、')
+    const text = label ? `${label} ${msg}` : msg
+    db.addTopicMessage(userId, profile, topicId, { kind: 'system', text, progressNotice: text, todoId: cards[0]?.id || '' })
+    for (const c of cards) db.appendTimeline(userId, profile, c.id, msg, 'orchestrator')
+  }
+
+  // A wake turn stopped by nobody we know of (upstream timeout marked stopped by the host, say): its wakes stay
+  // pending in the ledger, their retry count stays, and the ledger resume sends them again once the Chief is idle.
+  function noteInterruptedWakes(userId, profile, topicId, wakes) {
+    db.settleWakeDeliveries(wakes.map(w => w.wakeKey), 'pending', 'stopped', clock())
+    const topic = db.getTopic(userId, profile, topicId)
+    const reasons = [...new Set(wakes.map(w => w.reason).filter(Boolean))].join('、')
+    const msg = `唤醒未完成（会话被停止${reasons ? `，唤醒原因 ${reasons}` : ''}）：唤醒已交回唤醒账本，总管空闲约 ${Math.round(WAKE_LEDGER_STALE_MS / 1000)} 秒后自动重新投递。`
+    noteRecovery(userId, profile, topicId, cardsOfTurn(userId, profile, topic, wakes), msg)
+  }
+
+  /**
+   * #247: a completed Chief turn that ended without a reply. chiefEmptyReplyResumeMax 0: the passive notice of
+   * before. Otherwise the turn is resumed (its wakes carried on) after 20 s, then 90 s, own count per topic; used
+   * up: one line asking for a person, the wakes abandoned in the ledger. The idle breaker (#105) wins.
+   */
+  function handleEmptyChiefReply(run, matchedTopic, job, idle) {
+    const { userId, profile, topicId } = matchedTopic
+    const wakes = job.wakes || []
+    const prefix = `${CHIEF_EMPTY_REPLY_PREFIX}${job.model ? `（${job.model}）` : ''}`
+    const passive = () => {
+      const msg = `${prefix}，本轮没有结论。可发「继续」重试，或在设置里换总管模型。`
+      db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: msg, progressNotice: msg })
+    }
+    if (!EMPTY_REPLY_RESUME_MAX || idle?.broken) { passive(); return false }
+    const topic = db.getTopic(userId, profile, topicId)
+    const cards = cardsOfTurn(userId, profile, topic, wakes)
+    const state = emptyReplyResumes.get(topicId) || { count: 0, exhaustedNoticed: false }
+    if (state.count >= EMPTY_REPLY_RESUME_MAX) {
+      if (!state.exhaustedNoticed) {
+        state.exhaustedNoticed = true
+        emptyReplyResumes.set(topicId, state)
+        noteRecovery(userId, profile, topicId, cards, `${prefix}：已自动续跑 ${state.count} 次仍没有结论，停止自动续跑，需要人工介入：发「继续」重试，或在设置里换总管模型。`)
+        try { log?.warn?.('Chief empty-reply resumes used up', { topicId, count: state.count }) } catch {}
+      } else {
+        passive()
+      }
+      ledgerEnd(wakes, 'abandoned', 'empty-reply-exhausted')
+      return false
+    }
+    state.count += 1
+    emptyReplyResumes.set(topicId, state)
+    if (emptyReplyResumes.size > 400) emptyReplyResumes.delete(emptyReplyResumes.keys().next().value)
+    const delay = EMPTY_REPLY_RESUME_DELAYS_MS[Math.min(state.count, EMPTY_REPLY_RESUME_DELAYS_MS.length) - 1]
+    noteRecovery(userId, profile, topicId, cards, `${prefix}，本轮没有结论：${Math.round(delay / 1000)} 秒后自动续跑（空回复续跑第 ${state.count}/${EMPTY_REPLY_RESUME_MAX} 次）。`)
+    const original = composeWakeText(wakes)
+    const nudge = [
+      `[系统 · 自动续跑] 你上一轮没有给出任何回复（上游返回了空内容；空回复续跑第 ${state.count}/${EMPTY_REPLY_RESUME_MAX} 次）。`,
+      original ? '请接着处理下面这条唤醒，结束时用中文写明结论（卡号、状态、你做了什么）。' : '请接着处理用户的上一条消息，结束时用中文写明结论。',
+      ...(original ? ['', original] : []),
+    ].join('\n')
+    const item = db.enqueueTopicItem(userId, profile, topicId, { kind: 'wake', text: nudge })
+    if (item) {
+      queueDueAt.set(item.id, clock() + delay)
+      emptyReplyNudges.set(topicId, { itemId: item.id, userId, profile, todoIds: [...new Set(wakes.map(w => w.todoId).filter(Boolean))], wakeKeys: wakes.map(w => w.wakeKey) })
+      if (emptyReplyNudges.size > 400) emptyReplyNudges.delete(emptyReplyNudges.keys().next().value)
+    }
+    for (const w of wakes) noteQueuedWake(topicId, w)
+    ledgerEnd(wakes, 'pending', `empty-reply ${state.count}/${EMPTY_REPLY_RESUME_MAX}`)
+    try { log?.warn?.('Chief turn ended without a reply; resume queued', { topicId, attempt: state.count, delayMs: delay }) } catch {}
+    emitUpdated(run, `chief.empty.resume:${topicId}`)
+    return true
+  }
+
+  // A pending row this instance still tracks in memory (in flight, queued, being settled, backing off).
+  function wakeOwnedInMemory(rec, now) {
+    if (wakeInFlight.get(rec.topicId)?.wakes?.some(w => w.wakeKey === rec.wakeKey)) return true
+    if ((wakePending.get(rec.topicId) || []).some(w => w.wakeKey === rec.wakeKey)) return true
+    const settlingAt = wakeSettling.get(rec.wakeKey)
+    if (settlingAt !== undefined && now - settlingAt < WAKE_SETTLING_MS) return true
+    const retry = wakeRetries.get(`${rec.topicId}|${rec.todoId}`)
+    return Boolean(retry && !retry.stopped && retry.nextAt > 0)
+  }
+
+  // #248: a pending row whose only owner is the topic's in-flight entry (not queued, not being settled, no retry
+  // backing off). Asked by the gate resweep after it found the Chief idle: such a run end was lost.
+  function wakeOrphanedInFlight(rec, now) {
+    if (!wakeInFlight.get(rec.topicId)?.wakes?.some(w => w.wakeKey === rec.wakeKey)) return false
+    if ((wakePending.get(rec.topicId) || []).some(w => w.wakeKey === rec.wakeKey)) return false
+    const settlingAt = wakeSettling.get(rec.wakeKey)
+    if (settlingAt !== undefined && now - settlingAt < WAKE_SETTLING_MS) return false
+    const retry = wakeRetries.get(`${rec.topicId}|${rec.todoId}`)
+    return !(retry && !retry.stopped && retry.nextAt > 0)
+  }
+
+  const LEDGER_NOTE_LABEL = {
+    stopped: '会话被停止',
+    'person-took-over': '已由人工接手',
+  }
+  function ledgerWhy(note) {
+    const n = String(note || '')
+    if (!n) return '运行结束未被记录（插件重载或会话已更换）'
+    if (n.startsWith('empty-reply')) return '总管空回复'
+    if (n.startsWith('failed') || n.startsWith('failover')) return `总管本轮失败（${clampText(n.replace(/^(failed|failover):\s*/, ''), 80)}）`
+    return LEDGER_NOTE_LABEL[n] || n
+  }
+
+  /**
+   * #247: reconcile pass. A wake_deliveries row pending for longer than WAKE_LEDGER_STALE_MS that no memory of this
+   * instance tracks is sent again (same key, its stored wake text, through topic_queue) while the Chief of its topic
+   * is idle. A row whose run end was never seen and whose session's last message is a reply is settled instead. A
+   * card that left the phase / gate of the wake, a missing card or topic, an archived topic: abandoned. Older than
+   * 24 h, or WAKE_LEDGER_MAX_ATTEMPTS deliveries made: abandoned with one topic and timeline line. Each resume is
+   * claimed in the database (one per key per RELOAD_STORM_MS); one cut off by a reload storm gives its attempt back.
+   */
+  async function resumePendingWakes(run) {
+    if (!CHIEF_WAKE_LEDGER) return 0
+    const now = clock()
+    const { userId, profile } = run.identity
+    if (now - lastWakePruneAt > 60 * 60 * 1000) {
+      lastWakePruneAt = now
+      try { db.pruneWakeDeliveries(now - WAKE_LEDGER_KEEP_MS) } catch {}
+    }
+    let resumed = 0
+    const busyTopics = new Set()
+    for (const rec of db.listPendingWakeDeliveries(userId, profile)) {
+      if (run?.signal?.aborted || disposed) break
+      if (wakeOwnedInMemory(rec, now)) continue
+      if (now - rec.launchedAt < WAKE_LEDGER_STALE_MS) continue
+      const todo = db.getTodo(userId, profile, rec.todoId)
+      const topic = db.getTopic(userId, profile, rec.topicId)
+      if (!todo || !topic || topic.archived || !topic.chiefSessionId) {
+        db.settleWakeDeliveries([rec.wakeKey], 'abandoned', !todo ? 'card-gone' : (!topic ? 'topic-gone' : (topic.archived ? 'topic-archived' : 'no-chief-session')), now)
+        continue
+      }
+      if (todo.phase !== rec.phase || (todo.gateKind || '') !== rec.gateKind) {
+        // The card moved on: its next gate brings its own wake.
+        db.settleWakeDeliveries([rec.wakeKey], 'abandoned', 'superseded', now)
+        continue
+      }
+      const why = ledgerWhy(rec.note)
+      if (now - rec.createdAt > WAKE_LEDGER_TTL_MS || rec.attempt >= WAKE_LEDGER_MAX_ATTEMPTS) {
+        const overAge = now - rec.createdAt > WAKE_LEDGER_TTL_MS
+        db.settleWakeDeliveries([rec.wakeKey], 'abandoned', overAge ? 'expired' : 'attempts-used-up', now)
+        noteRecovery(userId, profile, topic.id, [todo], overAge
+          ? `总管唤醒（${rec.reason}）超过 24 小时仍未落地（${why}），不再自动重投；发一条消息或手动推进可继续。`
+          : `总管唤醒（${rec.reason}）已投递 ${rec.attempt} 次仍未落地（${why}），停止自动重投，需要人工介入：发一条消息或手动推进可继续。`)
+        emitUpdated(run, `chief.wake.ledger.stopped:${topic.id}`)
+        resumed += 1
+        continue
+      }
+      if (busyTopics.has(topic.id)) continue
+      if (!(await chiefIdleForResweep(run, userId, profile, topic))) { busyTopics.add(topic.id); continue }
+      // Its run end was never seen (no note): a session whose last message is a reply did land it.
+      if (!rec.note && rec.sessionId && rec.sessionId === topic.chiefSessionId && await chiefTurnReplied(run, rec.sessionId)) {
+        db.settleWakeDeliveries([rec.wakeKey], 'settled', 'replied-reconciled', now)
+        continue
+      }
+      const claimed = db.claimWakeDeliveryResume(rec.wakeKey, RELOAD_STORM_MS, now)
+      if (!claimed) continue
+      wakeResumedThisInstance.add(rec.wakeKey)
+      if (wakeResumedThisInstance.size > 500) wakeResumedThisInstance.delete(wakeResumedThisInstance.values().next().value)
+      const project = db.getProject(userId, profile, todo.projectId)
+      const wake = wakeFromLedgerRow(rec)
+      wake.text = rec.text || buildAutomatedWakePrompt({ topic, todo, project, reason: rec.reason, recentDigest: [] })
+      db.upsertWakeDelivery(userId, profile, wake, { sessionId: topic.chiefSessionId, at: now })
+      db.enqueueTopicItem(userId, profile, topic.id, { kind: 'wake', text: wake.text })
+      noteQueuedWake(topic.id, wake)
+      noteRecovery(userId, profile, topic.id, [todo], `总管唤醒未落地（${rec.reason}；${why}），已自动重新投递（唤醒重投第 ${rec.attempt}/${WAKE_LEDGER_MAX_ATTEMPTS - 1} 次）。`)
+      try { log?.info?.('Pending wake resumed from the ledger', { todoId: todo.id, topicId: topic.id, attempt: rec.attempt, note: rec.note }) } catch {}
+      busyTopics.add(topic.id)
+      await drainTopicQueue(run, userId, profile, topic.id)
+      emitUpdated(run, `chief.wake.ledger.resumed:${topic.id}`)
+      resumed += 1
+    }
+    return resumed
   }
 
   function forgetWakeRetries(wakes = []) {
@@ -8473,12 +9034,15 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       e.wake = wake
       if (e.failures < CHIEF_WAKE_MAX_FAILURES) {
         db.releaseWakeKey(wake.wakeKey)
+        // #247: the row stays pending; this retry owns it while it backs off (the ledger resume after a reload).
+        ledgerEnd([wake], 'pending', `failed: ${why}`)
         const delay = CHIEF_WAKE_RETRY_DELAYS_MS[e.failures - 1]
         e.nextAt = clock() + delay
         db.appendTimeline(wake.userId, wake.profile, todo.id, `总管唤醒失败（${why}），${Math.round(delay / 1000)} 秒后自动重新唤醒（第 ${e.failures}/${CHIEF_WAKE_MAX_FAILURES - 1} 次重试）`, 'orchestrator')
       } else {
         e.stopped = true
         e.nextAt = 0
+        ledgerEnd([wake], 'abandoned', `failed-${CHIEF_WAKE_MAX_FAILURES}x: ${why}`)
         const msg = `自动唤醒连续 ${CHIEF_WAKE_MAX_FAILURES} 次失败（${why}），已停止自动重试；发一条消息或点重试可继续。`
         db.appendTimeline(wake.userId, wake.profile, todo.id, msg, 'orchestrator')
         db.addTopicMessage(wake.userId, wake.profile, wake.topicId, { kind: 'system', text: `#${todo.number} ${msg}`, progressNotice: msg, todoId: todo.id })
@@ -8533,12 +9097,16 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   }
 
   /**
-   * #179 (C): reconcile pass. A card at a Chief gate (phase review / confirm, gateOwner chief) of an AUTO topic
-   * with a Chief session, unchanged for GATE_RESWEEP_MS while that Chief is idle, is woken again with a
-   * time-bucketed key `<phase>:resweep:<todoId>:<bucket>`. At most GATE_RESWEEP_MAX times per gate
-   * (phase:gateKind:snapshotSha), then one timeline line says the resweep stopped. Writes no phase or gate field.
+   * #179 (C) / #248: reconcile pass. A card at a Chief gate (phase review / confirm, gateOwner chief) of an AUTO
+   * topic with a Chief session, unchanged for GATE_RESWEEP_MS while that Chief is idle, is woken again with a
+   * time-bucketed key `<phase>:chiefresweep:<todoId>:<bucket>` (bucket = floor(now / GATE_RESWEEP_MS); the #179 key
+   * `<phase>:resweep:…` of the same bucket also counts as sent). #248: skipped while the #247 ledger still holds a
+   * pending row of the card (resumePendingWakes owns a wake that did not land; this pass covers a wake that landed
+   * and left the card where it was), while the card's test gate runs and while it is merging. At most
+   * GATE_RESWEEP_MAX times per gate (phase:gateKind:snapshotSha), then one timeline line and one topic message say
+   * the resweep stopped. Writes no phase or gate field.
    */
-  async function sweepStuckChiefGates(run) {
+  async function sweepStalledChiefGates(run) {
     if (!GATE_RESWEEP_MS) return 0
     const { userId, profile } = run.identity
     let swept = 0
@@ -8566,15 +9134,28 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (state.count >= GATE_RESWEEP_MAX) {
         if (!state.stopNoted) {
           state.stopNoted = true
-          db.appendTimeline(userId, profile, todo.id, `关口重扫已唤醒总管 ${state.count} 次，卡片仍停在总管关口（${todo.phase}/${todo.gateKind}），已停止自动重扫；发一条消息或手动推进可继续。`, 'orchestrator')
+          const stopMsg = `关口重扫已唤醒总管 ${state.count} 次，#${todo.number} 仍停在总管关口（${todo.phase}/${todo.gateKind}），已停止自动重扫；发一条消息或手动推进可继续。`
+          db.appendTimeline(userId, profile, todo.id, stopMsg, 'orchestrator')
+          db.addTopicMessage(userId, profile, topic.id, { kind: 'system', text: stopMsg, progressNotice: stopMsg, todoId: todo.id })
           swept += 1
         }
         continue
       }
       if (state.lastAt && now - state.lastAt < GATE_RESWEEP_MS) continue
+      if (gateInFlightFor(todo.id) || mergingTodos.has(todo.id)) continue
       if (!(await chiefIdleForResweep(run, userId, profile, topic))) continue
-      const wakeKey = `${todo.phase}:resweep:${todo.id}:${Math.floor(now / GATE_RESWEEP_MS)}`
-      if (db.hasWakeKey(wakeKey)) continue
+      // #248: a wake of this card that has not landed yet belongs to the #247 ledger (resume, queue, settle), not
+      // to a new wake. One exception: a row held only as the in-flight wake of a Chief that is idle by now — its
+      // run end never reached the plugin (#179 R2), the ledger resume skips rows owned in memory, so the resweep
+      // takes over as before.
+      // With the ledger off (chiefWakeLedger false) it owns no wake: rows left from before the rollback never block.
+      if (CHIEF_WAKE_LEDGER) {
+        const pendingRows = db.listPendingWakeDeliveries(userId, profile, { todoId: todo.id })
+        if (pendingRows.some(rec => !wakeOrphanedInFlight(rec, now))) continue
+      }
+      const bucket = Math.floor(now / GATE_RESWEEP_MS)
+      const wakeKey = `${todo.phase}:chiefresweep:${todo.id}:${bucket}`
+      if (db.hasWakeKey(wakeKey) || db.hasWakeKey(`${todo.phase}:resweep:${todo.id}:${bucket}`)) continue
       const project = db.getProject(userId, profile, todo.projectId)
       await maybeWakeChief(run, userId, profile, todo, project, 'gate_resweep', { wakeKey, quiet: true })
       if (!db.hasWakeKey(wakeKey)) continue
@@ -8810,6 +9391,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         const digest = collectTopicDigest(userId, profile, topic)
         const wakePrompt = buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest: digest.rows })
         const queuedWake = digest.rows.length ? buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest: [] }) : wakePrompt
+        // #247: the wake text rides on the record (failover replay, ledger resume); the ledger row is written
+        // before the turn starts or the wake is queued.
+        wake.text = queuedWake
+        if (CHIEF_WAKE_LEDGER) db.upsertWakeDelivery(userId, profile, wake, { sessionId: topic.chiefSessionId, at: clock() })
         if (isTopicCompressing(topic.id) || deferRun || run?.signal?.aborted) {
           // 0.9.43: compression in progress: keep the wake for later without marking the topic as running.
           // #64 (C06): same when the calling handle is (or will be) gone: queued, delivered by the next tick.
@@ -8838,7 +9423,10 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           setTurnMessage(topic.id, '')
           // #179: set before the launch, so a run end that arrives at once still finds the wake it carries.
           wakeInFlight.set(topic.id, { sessionId: topic.chiefSessionId, wakes: [wake] })
-          const launched = await launchSessionRun(run, topic.chiefSessionId, wakePrompt, { wait: false }, { topicId: topic.id, detachOnAbort: true })
+          // #241: a wake goes out without instructions, so the Chief memory token rides in the prompt (#242: the
+          // topic's stable one; the session's history keeps it for turns the user types straight in).
+          const wakeWithToken = `${wakePrompt}\n\n${chiefMemoryTokenLine(db.issueMemoryToken(userId, profile, 'chief', topic.id))}`
+          const launched = await launchSessionRun(run, topic.chiefSessionId, wakeWithToken, { wait: false }, { topicId: topic.id, detachOnAbort: true })
           if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, topic.chiefSessionId, { wakeText: queuedWake })
           const now = Date.now()
           sessionActivity.set(topic.chiefSessionId, {
@@ -9342,7 +9930,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const todo = db.getTodo(userId, profile, todoId)
     if (!todo) throw new Error(`Todo not found: ${todoId}`)
     // #179: a message to the card starts its automatic wake retry count again.
-    clearChiefWakeRetries({ todoId: todo.id })
+    clearChiefWakeRetries({ userId, profile, todoId: todo.id })
     const text = String(note || '').trim()
     // #107: an empty or over-long message is refused with a reason on the card; nothing is sent, nothing cut.
     if (!text) {
@@ -9466,6 +10054,13 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         }
       }
     }
+    // #247: a ledger resume cut off by a reload storm (this instance lived less than RELOAD_STORM_MS) gives its
+    // attempt back, as the pending settles do.
+    if (CHIEF_WAKE_LEDGER && wakeResumedThisInstance.size && clock() - instanceStartedAt < RELOAD_STORM_MS) {
+      for (const key of wakeResumedThisInstance) {
+        try { hostDb.refundWakeDeliveryAttempt(key) } catch {}
+      }
+    }
     disposed = true
     pendingSettles.clear()
     disposeController.abort()
@@ -9574,6 +10169,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           throw Object.assign(new Error(refusal.message), { mergeRefused: true })
         }
         if (refusal?.note) db.appendTimeline(userId, profile, todo.id, refusal.note, refusal.actor)
+        // #243: where the base branch stood before this merge, to name the skills (.agents/skills/<dir>) the merge
+        // brings into it. Read-only; '' when unreadable (then no skill line is written, the merge is unaffected).
+        const baseBeforeSha = await readBranchTip(project.repoPath, project.defaultBranch)
         // #102: there is no merge without a branch and a worktree, and no `done` without the proof
         // mergeWorktreeBranch returns (the card's commit is an ancestor of the base branch). mergedSha is
         // read after that proof; a MergeVerificationError lands in the catch below with everything kept.
@@ -9596,6 +10194,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           },
         })
         const mergedSha = merged.mergedSha
+        // #243: the skills this merge added or modified on the base branch (names only; [] when none or unreadable).
+        const skillsIn = await skillsChangedBetween(project.repoPath, baseBeforeSha, merged.mergedFullSha || '')
         if (mergeToken.abandoned) return abandonMerge(`git 已合并，${project.defaultBranch} 上为 ${mergedSha || '未知提交'}`)
         // 0.9.49: the merge outlived the lock TTL and another write took the card over. The branch is merged
         // (git cannot be undone here), but the card is the new holder's: only the fact is put on the timeline.
@@ -9621,6 +10221,11 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
           lastError: '',
         })
         db.appendTimeline(userId, profile, todo.id, mergedTimelineText(project.defaultBranch, merged), caller === 'chief' ? 'chief' : 'user')
+        // #243: 「合并即入团队技能」made visible: one line naming them (no file contents, no token).
+        const skillsLine = skillsMergedTimelineText(project.defaultBranch, skillsIn)
+        if (skillsLine) db.appendTimeline(userId, profile, todo.id, skillsLine, 'system')
+        // #239: what the review left pending is approved with the merge (in the next prompts from now on).
+        settleCardMemories(userId, profile, todo, 'approved', '合并')
         const settled = db.getTodo(userId, profile, todo.id)
         emitUpdated(run, `todo.merged:${todo.id}`)
         // Never block merge or self-wake Chief when Chief itself called merge_build (prevents 120s timeout & duplicate wakes)
@@ -9949,6 +10554,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       forgetStall(todo.id)
       if (reason) db.appendTimeline(userId, profile, todo.id, reason, 'system')
       else db.appendTimeline(userId, profile, todo.id, discard ? '已停止构建并清理工作树' : '已停止当前运行', 'user')
+      // #239: a cancel that discards the work (worktree and branch removed) rejects the card's pending memories.
+      // A plain stop keeps them pending: the branch is kept and may still be reviewed and merged.
+      if (discard) settleCardMemories(userId, profile, todo, 'rejected', '已取消并清理')
       // 0.9.49: what waited for the stopped turn is dropped now, with the reason on the card, instead of being
       // delivered (and starting the card again) when the host reports the stop. Nothing queued: no line.
       dropTodoQueue(run, userId, profile, todo.id, '任务已停止')
@@ -10130,6 +10738,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       if (checked) db.appendTimeline(userId, profile, todo.id, acceptanceTimelineLine(checked), 'chief')
       db.updateTodo(userId, profile, todo.id, { phase: nextPhase, gateOwner: 'none', gateKind: 'none', ...(checked ? { evidence: { acceptanceResults: checked } } : {}) })
       db.appendTimeline(userId, profile, todo.id, byChief ? '总管标记完成' : '标记完成', byChief ? 'chief' : 'user')
+      // #239 R3: marking done is the acceptance of a card without a merge: its pending memories are approved.
+      settleCardMemories(userId, profile, todo, 'approved', '标记完成')
       // #104: a finished card wakes nobody any more.
       db.clearWatchesForTodo(userId, profile, todo.id)
       await releaseCleanWorktree(run, userId, profile, todo.id, writeLock)
@@ -10173,6 +10783,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         ...(wasRunning ? { buildRunId: '', reviewRunId: '' } : {}),
       })
       db.appendTimeline(userId, profile, todo.id, '已关闭', 'user')
+      // #239: a closed card's pending memories are rejected (rows kept).
+      settleCardMemories(userId, profile, todo, 'rejected', '卡已关闭')
       // 0.9.49: a closed card takes no instruction any more: the queue is emptied at once, not at the next
       // reconcile. Before the cleanup below, which awaits git.
       dropTodoQueue(run, userId, profile, todo.id, '任务已结束')
@@ -10226,6 +10838,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
         discardStaleWrite(run, userId, profile, todo.id, `删除：工作树 ${todo.worktreePath || '（无）'} 已移除但卡片未删除`)
         return { branchKept, branch: todo.branch || '', discarded: true }
       }
+      // #239: the memories of a deleted card do not wait in the pending queue forever: rejected, rows kept.
+      settleCardMemories(userId, profile, todo, 'rejected', '卡已删除')
       db.deleteTodoCascade(userId, profile, todo.id)
       emitUpdated(run, `todo.deleted:${todo.id}`)
       await drainQueuedTodos(run, userId, profile).catch(() => {})
@@ -10699,6 +11313,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       // is retried after a cut-off handle keeps them on the job. failureFields: the other fields of a failed
       // event, used when it carries no error text (see describeChiefFailure).
       const wakes = takeInFlightWakes(topicId, sessionId)
+      // #247: until processRunEnd has settled them, the ledger resume leaves these rows alone.
+      for (const w of wakes) wakeSettling.set(w.wakeKey, clock())
       const failureFields = outcome === 'failed' ? chiefFailureFields(data, payload) : []
       // #178 (A): the context number of this turn (run event first, else the newest usage.updated of the run).
       // #181 (D): per-call context (run event, else the newest usage.updated) and the run's input sum, kept apart.
@@ -10727,60 +11343,98 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     return null
   }
 
+  /** The Chief branch of processRunEnd. */
+  async function processChiefRunEnd(run, job) {
+    const { sessionId, type, outcome, errorText } = job
+    const { userId, profile, topicId } = job
+    if (!db.getTopic(userId, profile, topicId)) return
+    const matchedTopic = { userId, profile, topicId }
+    // #178 (A): context use of the session as of this turn end (decides the rotation before the next turn).
+    if (job.contextTokens || job.inputTokens) await recordChiefContext(run, { userId, profile, topicId, sessionId, contextTokens: job.contextTokens || 0, inputTokens: job.inputTokens || 0 }).catch(() => null)
+    if (outcome === 'failed') {
+      // #179 (B): a failed event without error text is described from its other fields and the last tool
+      // error of the turn, so lastError says something and failover can classify it.
+      const failure = errorText ? { text: errorText, detailMissing: false } : await describeChiefFailure(run, job)
+      if (!errorText) noteChiefFailureDetail(userId, profile, topicId, job.wakes || [], failure)
+      // #247: a failed wake turn replays its wake text on the next config, not the last human message.
+      const wakeText = CHIEF_WAKE_LEDGER ? composeWakeText(job.wakes || []) : ''
+      const retried = await handleChiefFailureWithFailover(run, userId, profile, topicId, failure.text, { wakeText })
+      // #179 (A): a failover retry carries the same wakes on; a turn judged dead gives their keys back.
+      if (retried) {
+        if (job.wakes?.length) {
+          wakeInFlight.set(topicId, { sessionId: '', wakes: job.wakes })
+          if (CHIEF_WAKE_LEDGER) {
+            const keys = job.wakes.map(w => w.wakeKey)
+            db.markWakeDeliveriesLaunched(keys, db.getTopic(userId, profile, topicId)?.chiefSessionId || '', clock())
+            db.settleWakeDeliveries(keys, 'pending', `failover: ${clampText(failure.text, 120)}`, clock())
+          }
+        }
+      } else {
+        settleFailedWakes(run, job.wakes || [], failure.text)
+        // #247: without the #179 retry a failed wake ends as before (abandoned in the ledger, nobody resends it).
+        if (!CHIEF_WAKE_RETRY) ledgerEnd(job.wakes || [], 'abandoned', `failed: ${clampText(failure.text, 120)}`)
+      }
+    } else {
+      // #247: a wake turn stopped by nobody we know of (no user / guard stop: an upstream timeout the host marked
+      // stopped, say) keeps its wakes pending and their retry count; a stop the user or a guard asked for ends them.
+      const stopped = type === 'chat.run.stopped'
+      const stopIntent = stopped ? takeChiefStopIntent(topicId) : null
+      const interruptedWakes = CHIEF_WAKE_LEDGER && stopped && !stopIntent && job.wakes?.length > 0
+      if (interruptedWakes) {
+        noteInterruptedWakes(userId, profile, topicId, job.wakes)
+      } else {
+        // #179: a wake turn that ended without failing (completed or stopped) ends their retry count.
+        if (outcome !== 'failed') forgetWakeRetries(job.wakes || [])
+        if (stopped) ledgerEnd(job.wakes || [], 'abandoned', `stopped: ${stopIntent?.why || 'user'}`)
+      }
+      // A turn started since the end (a queued follow-up, a user message) keeps its running flag.
+      const newerRun = Boolean(sessionActivity.get(sessionId)?.running) || launchingTopics.has(topicId)
+      await syncChiefTranscript(run, userId, profile, topicId, !newerRun)
+      await auditChiefRepoMutation(run, userId, profile, topicId)
+      if (type === 'chat.run.completed' && await noticeEkkoToolsMissing(run, matchedTopic, sessionId)) {
+        // The specific notice replaces the generic empty-reply one; resuming would hit the same wall.
+        ledgerEnd(job.wakes || [], 'abandoned', 'tools-missing')
+      } else if (type === 'chat.run.completed') {
+        // #105: every completed round is classified and counted first (an empty reply after read-only
+        // probing is an idle round too); the breaker suppresses the automatic resume.
+        const idle = await settleChiefIdleRound(run, matchedTopic, sessionId)
+        if (await chiefTurnEndedWithoutReply(run, sessionId)) {
+          // #247: resumed automatically (own count, back-off), or the passive notice when that is off / used up.
+          handleEmptyChiefReply(run, matchedTopic, job, idle)
+        } else {
+          emptyReplyResumes.delete(topicId)
+          // #214: the turn ended with a reply: the Chief config it ran on (topic.activeConfigId) is usable, its
+          // cooldown record goes.
+          const endedTopic = db.getTopic(userId, profile, topicId)
+          const chiefId = db.getSettings(userId, profile, config).chiefAgentId
+            || db.listAgents(userId, profile).find(a => a.role === 'chief')?.id || ''
+          const needReplied = Boolean(endedTopic?.activeConfigId && chiefId) || Boolean(CHIEF_WAKE_LEDGER && job.wakes?.length)
+          const replied = needReplied ? await chiefTurnReplied(run, sessionId) : false
+          if (endedTopic?.activeConfigId && chiefId && replied) {
+            releaseCooldownOnSuccess(userId, profile, { agentId: chiefId, configId: endedTopic.activeConfigId, topicId })
+          }
+          // #247: the wakes this turn carried landed only when it replied; otherwise their rows stay pending.
+          if (replied) ledgerEnd(job.wakes || [], 'settled', 'replied')
+          if (!idle.broken) await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict)
+        }
+      }
+      emitUpdated(run, `chief.settled:${topicId}`)
+    }
+    // Strictly serialized queue: immediately drain the next waiting follow-up / wake once turn ends!
+    if (type !== 'chat.run.stopped') {
+      await drainTopicQueue(run, userId, profile, topicId)
+    }
+  }
+
   /** Everything after a run end that needs the host or takes time. */
   async function processRunEnd(run, job) {
     const { sessionId, type, outcome, errorText } = job
     if (job.kind === 'chief') {
-      const { userId, profile, topicId } = job
-      if (!db.getTopic(userId, profile, topicId)) return
-      const matchedTopic = { userId, profile, topicId }
-      // #178 (A): context use of the session as of this turn end (decides the rotation before the next turn).
-      if (job.contextTokens || job.inputTokens) await recordChiefContext(run, { userId, profile, topicId, sessionId, contextTokens: job.contextTokens || 0, inputTokens: job.inputTokens || 0 }).catch(() => null)
-      if (outcome === 'failed') {
-        // #179 (B): a failed event without error text is described from its other fields and the last tool
-        // error of the turn, so lastError says something and failover can classify it.
-        const failure = errorText ? { text: errorText, detailMissing: false } : await describeChiefFailure(run, job)
-        if (!errorText) noteChiefFailureDetail(userId, profile, topicId, job.wakes || [], failure)
-        const retried = await handleChiefFailureWithFailover(run, userId, profile, topicId, failure.text)
-        // #179 (A): a failover retry carries the same wakes on; a turn judged dead gives their keys back.
-        if (retried) {
-          if (job.wakes?.length) wakeInFlight.set(topicId, { sessionId: '', wakes: job.wakes })
-        } else {
-          settleFailedWakes(run, job.wakes || [], failure.text)
-        }
-      } else {
-        // #179: a wake turn that ended without failing (completed or stopped) ends their retry count.
-        if (outcome !== 'failed') forgetWakeRetries(job.wakes || [])
-        // A turn started since the end (a queued follow-up, a user message) keeps its running flag.
-        const newerRun = Boolean(sessionActivity.get(sessionId)?.running) || launchingTopics.has(topicId)
-        await syncChiefTranscript(run, userId, profile, topicId, !newerRun)
-        await auditChiefRepoMutation(run, userId, profile, topicId)
-        if (type === 'chat.run.completed' && await noticeEkkoToolsMissing(run, matchedTopic, sessionId)) {
-          // The specific notice replaces the generic empty-reply one; resuming would hit the same wall.
-        } else if (type === 'chat.run.completed') {
-          // #105: every completed round is classified and counted first (an empty reply after read-only
-          // probing is an idle round too); the breaker suppresses the automatic resume.
-          const idle = await settleChiefIdleRound(run, matchedTopic, sessionId)
-          if (await chiefTurnEndedWithoutReply(run, sessionId)) {
-            const msg = `${CHIEF_EMPTY_REPLY_PREFIX}${job.model ? `（${job.model}）` : ''}，本轮没有结论。可发「继续」重试，或在设置里换总管模型。`
-            db.addTopicMessage(userId, profile, topicId, { kind: 'system', text: msg, progressNotice: msg })
-          } else {
-            // #214: the turn ended with a reply: the Chief config it ran on (topic.activeConfigId) is usable, its
-            // cooldown record goes.
-            const endedTopic = db.getTopic(userId, profile, topicId)
-            const chiefId = db.getSettings(userId, profile, config).chiefAgentId
-              || db.listAgents(userId, profile).find(a => a.role === 'chief')?.id || ''
-            if (endedTopic?.activeConfigId && chiefId && await chiefTurnReplied(run, sessionId)) {
-              releaseCooldownOnSuccess(userId, profile, { agentId: chiefId, configId: endedTopic.activeConfigId, topicId })
-            }
-            if (!idle.broken) await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict)
-          }
-        }
-        emitUpdated(run, `chief.settled:${topicId}`)
-      }
-      // Strictly serialized queue: immediately drain the next waiting follow-up / wake once turn ends!
-      if (type !== 'chat.run.stopped') {
-        await drainTopicQueue(run, userId, profile, topicId)
+      try {
+        await processChiefRunEnd(run, job)
+      } finally {
+        // #247: the run end is over; the ledger resume may look at these rows again.
+        for (const w of job.wakes || []) wakeSettling.delete(w.wakeKey)
       }
       return
     }
@@ -11549,7 +12203,12 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
       log?.warn?.('Chief wake retry failed', { error: String(err?.message || err).slice(0, 300) })
       return 0
     })
-    syncedCount += await sweepStuckChiefGates(run).catch(err => {
+    // #247: wakes the ledger still holds as not landed (run end lost, reload, stop, empty reply) are sent again.
+    syncedCount += await resumePendingWakes(run).catch(err => {
+      if (!disposed) log?.warn?.('Pending wake resume failed', { error: String(err?.message || err).slice(0, 300) })
+      return 0
+    })
+    syncedCount += await sweepStalledChiefGates(run).catch(err => {
       log?.warn?.('Chief gate resweep failed', { error: String(err?.message || err).slice(0, 300) })
       return 0
     })
@@ -12185,6 +12844,8 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     saveSettings,
     quickConfigureChief,
     saveMemory,
+    promoteMemory,
+    listTeamSkillsView,
     removeMemory,
     createTopic,
     renameTopic,
@@ -12199,7 +12860,9 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     syncChiefTranscript,
     syncChiefTranscriptDetailed,
     sweepStalledWorkerCards,
+    sweepStalledChiefGates,
     resumePendingSettles,
+    resumePendingWakes,
     catchUpChiefTopics,
     saveLocalChiefReply,
     createTodo,

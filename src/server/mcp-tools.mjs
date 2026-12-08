@@ -21,10 +21,10 @@ export function codedToolResult(code, text, extra = {}) {
 }
 
 /**
- * Registers 35 MCP tools on the dedicated `ekko-todo` MCP server:
+ * Registers 36 MCP tools on the dedicated `ekko-todo` MCP server:
  * - 19 core Todos-grade task orchestration + read-only repo inspection tools (#125: `get_todo_detail`)
  * - 3 topic governance tools (`rename_topic`, `update_topic_brief`, `set_topic_project`)
- * - 8 Chief Super-Admin tools for full Agent (with primary/fallback chains), Charter, GitHub Project, and Memory governance
+ * - 9 Chief Super-Admin tools for full Agent (with primary/fallback chains), Charter, GitHub Project, and Memory governance (#236: `get_memory`)
  * - 4 Schedules management tools (`list_schedules`, `create_schedule`, `update_schedule`, `delete_schedule`)
  */
 /**
@@ -197,7 +197,12 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
   // making it, the call is refused (CALLER_AMBIGUOUS) until the Chief names its own topic in caller_topic_id.
   // #108: the named topic is believed only when it is one of the candidates and its Chief session has this
   // tool open under its own name (a tool_call wrapper is no evidence); any other value is refused with CALLER_AMBIGUOUS.
-  const CALLER_TOPIC_ID = { type: 'string', maxLength: 120, description: 'Only when a call was refused with CALLER_AMBIGUOUS: the id of the topic you are the Chief of (topic_id of "Current Topic" in your instructions). Leave it out otherwise. It is accepted when that topic is one of the possible callers and its Chief session has this tool open under its own name, or (#201) when the host confirms that this topic\'s Chief session is running right now (same account and profile, topic not archived and running; also through a tool_call wrapper). A value the host does not confirm (not running, no answer, timeout), the id of another account or profile, or of an archived topic is refused with CALLER_AMBIGUOUS; do not resend the same call then. A refusal answers ok: true with data.refused: true, data.code and a content starting with [CODE]. #202: get_todo_detail, get_todo_diff and get_todo_conversation only read; they accept it but ignore it (no host query) and are not refused because the caller is unknown; only an id that is no topic of this account and profile, or an archived one, is refused there.' }
+  // #245: the model sees this text on every tool that names a card; the full rule is docs/CONTRACTS.md (#108 / #201 / #202).
+  const CALLER_TOPIC_ID = { type: 'string', maxLength: 120, description: 'Only after CALLER_AMBIGUOUS: your own topic id; the refusal says when it counts (#201). #202: read-only tools ignore it.' }
+  // #245: the usage scope of the board's action tools, so an ordinary conversation is not steered towards dispatching.
+  const BOARD_SCOPE = ' Use only when the user is working the Ekko ToDo board (a card, topic or agent they name); in an ordinary conversation do not offer to create cards or dispatch builds.'
+  // #245: the acceptance_results text shared by merge_build and complete_todo.
+  const ACCEPTANCE_RESULTS_TEXT = '#192 required (Chief, AUTO topic, checklist card): each item once. Gaps ACCEPTANCE_INCOMPLETE, a fail ACCEPTANCE_FAILED, no checklist ACCEPTANCE_MISSING.'
   const reg = def => {
     if (!def.inputSchema?.properties?.todo_id) {
       disposers.push(ctx.extensions.tools.register(def))
@@ -246,7 +251,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'list_projects',
-    description: 'List all registered Git/GitHub projects, local paths, default branches, test gates, and autopilot policies.',
+    description: 'List registered projects: paths, default branches, test gates, autopilot policies.',
     readOnly: true,
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
@@ -264,12 +269,12 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'inspect_project_repo',
-    description: 'Read-only Git repository inspection for Chief: returns current branch, HEAD, working-tree cleanliness, recent 12 commits, unmerged local branches, and AGENTS.md/CLAUDE.md guidelines without running shell commands in the repo.',
+    description: 'Read-only repo inspection: branch, HEAD, clean state, recent commits, unmerged branches, AGENTS.md / CLAUDE.md.',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
-        project_id: { type: 'string', description: 'Registered Project ID.' },
+        project_id: { type: 'string' },
       },
       required: ['project_id'],
       additionalProperties: false,
@@ -290,7 +295,7 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'list_agents',
-    description: 'List dispatchable agents with custom role labels, avatars, primary/fallback model chains, reasoning effort, failover status, sandbox, and memory settings.',
+    description: 'List agents: role labels, model chains (config_id, cooldowns), effort, sandbox, memory.',
     readOnly: true,
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
@@ -314,15 +319,15 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'list_todos',
-    description: 'List todos. Each card has one managing topic (data.todos[].topicId); a Chief may act only on the cards its own topic manages, the project\'s other cards are listed read-only with their managing topic. Called from a Chief topic it lists the cards of that topic\'s project only: a project_id or topic_id of another project, and all_projects, are refused (error TOPIC_PROJECT_MISMATCH) with the topic to use instead. Other callers may filter by project_id, topic_id or phase, or list every project.',
+    description: 'List todos with their managing topic (topicId); a Chief acts only on its own topic\'s cards. From a Chief topic only its project is listed; another project_id / topic_id or all_projects: TOPIC_PROJECT_MISMATCH.',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
-        project_id: { type: 'string', description: 'Optional project ID filter.' },
-        topic_id: { type: 'string', description: 'Optional topic ID filter.' },
-        phase: { type: 'string', description: 'Optional phase filter (todo/confirm/building/reviewing/review/failed/done/closed).' },
-        all_projects: { type: 'boolean', description: 'Cross-project overview: list cards of every project. Not available to a Chief session (refused); for the user interface and non-Chief sessions only.' },
+        project_id: { type: 'string' },
+        topic_id: { type: 'string' },
+        phase: { type: 'string', description: 'todo/confirm/building/reviewing/review/failed/done/closed.' },
+        all_projects: { type: 'boolean', description: 'Every project; refused for a Chief.' },
         caller_topic_id: CALLER_TOPIC_ID,
       },
       required: [],
@@ -369,19 +374,19 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'create_todo',
-    description: 'Create a backlog todo in a registered project. Does not start building unless run_build is called. In a topic that has no project yet, the first card you create binds the topic to the card\'s project (data.topicBoundProjectId and content say so); the topic then handles that project only.',
+    description: 'Create a backlog todo (built only via run_build); the first card of a project-less topic binds that topic to its project (data.topicBoundProjectId).' + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        project_id: { type: 'string', description: 'Target project ID from list_projects.' },
-        topic_id: { type: 'string', maxLength: 120, description: 'Optional topic ID to link and watch. When omitted, the topic of the Chief session making this call is used (identified from the caller session, from the Chief session that has just started this tool, or from the Chief run under way). If data.topicResolvedBy in the answer is "unattended", or the answer says that several Chief sessions are running, the caller could not be identified: pass topic_id explicitly. In a topic without a project leave it out or pass that topic\'s own id: the first card binds the topic to project_id.' },
-        title: { type: 'string', maxLength: 200, description: 'Actionable todo title (at most 200 characters).' },
-        spec: { type: 'string', maxLength: 20000, description: 'Detailed specification with verified facts and constraints (at most 20,000 characters).' },
-        kind: { type: 'string', enum: ['feature', 'bug', 'question', 'deploy', 'content'], description: "Task type. Use 'question' for research / investigation / evaluation / decision memos that deliver a written report and need no code change (the worker's final reply is the deliverable; a round without commits is NOT a failure for it). 'content' = written content. When omitted, a research-style title becomes 'question', otherwise 'feature'." },
-        with_plan: { type: 'boolean', description: 'If true, worker prepares a plan for confirmation before editing files.' },
-        agent_id: { type: 'string', maxLength: 120, description: 'Optional builder agent ID.' },
-        acceptance: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 4, maxLength: 300 }, description: '#192: optional acceptance checklist, 1-8 items, each one checkable sentence (4-300 characters; whitespace is collapsed, duplicates dropped). Stored on the card as evidence.acceptance and shown to the builder. In an AUTO topic complete_todo / merge_build by the Chief then need acceptance_results covering every item. Leave it out only when no checkable item can be stated: an AUTO-topic card created without it is marked acceptanceMissing (the call is not refused).' },
+        project_id: { type: 'string' },
+        topic_id: { type: 'string', maxLength: 120, description: 'Default: the calling Chief\'s; pass it after topicResolvedBy "unattended".' },
+        title: { type: 'string', maxLength: 200 },
+        spec: { type: 'string', maxLength: 20000 },
+        kind: { type: 'string', enum: ['feature', 'bug', 'question', 'deploy', 'content'], description: "'question' = research report, no code; 'content' = writing." },
+        with_plan: { type: 'boolean', description: 'Plan first.' },
+        agent_id: { type: 'string', maxLength: 120 },
+        acceptance: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 4, maxLength: 300 }, description: '#192: 1-8 checkable items; in AUTO the Chief covers each in acceptance_results (none → acceptanceMissing).' },
       },
       required: ['project_id', 'title'],
       additionalProperties: false,
@@ -438,16 +443,16 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'update_todo',
-    description: 'Update title, specification, or kind on an existing todo.',
+    description: 'Update title, spec, kind or acceptance of a todo.' + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Todo ID.' },
-        title: { type: 'string', maxLength: 200, description: 'Updated title (at most 200 characters).' },
-        spec: { type: 'string', maxLength: 20000, description: 'Updated specification (at most 20,000 characters).' },
-        kind: { type: 'string', enum: ['feature', 'bug', 'question', 'deploy', 'content'], description: "Updated task type ('question' = research / no code change, see create_todo)." },
-        acceptance: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 4, maxLength: 300 }, description: '#192: replace the acceptance checklist (1-8 checkable items, see create_todo). It can be added or changed, not removed. Clears acceptanceMissing and voids the previous check (acceptanceResults). Refused for a card that is done, merging or closed. Keep the user\'s own criteria word for word; never make the list easier to pass.' },
+        todo_id: { type: 'string' },
+        title: { type: 'string', maxLength: 200 },
+        spec: { type: 'string', maxLength: 20000 },
+        kind: { type: 'string', enum: ['feature', 'bug', 'question', 'deploy', 'content'] },
+        acceptance: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 4, maxLength: 300 }, description: '#192: replace the checklist (cannot remove); clears acceptanceMissing and acceptanceResults. Refused when done / merging / closed. Keep user criteria verbatim, never easier.' },
       },
       required: ['todo_id'],
       additionalProperties: false,
@@ -475,16 +480,16 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'run_build',
-    description: 'Dispatch an agent to execute a todo inside an isolated Git worktree (supports selecting a saved fallback config_id or starting fresh).',
+    description: 'Dispatch an agent to build a todo in an isolated Git worktree.' + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Todo ID to build.' },
-        agent_id: { type: 'string', description: 'Optional agent ID override.' },
-        config_id: { type: 'string', description: 'Optional model config ID from the agent\'s modelConfigs list.' },
-        with_plan: { type: 'boolean', description: 'If true, pause at plan confirmation before coding.' },
-        fresh: { type: 'boolean', description: 'If true, discard old worktree and start a fresh build from default branch.' },
+        todo_id: { type: 'string' },
+        agent_id: { type: 'string' },
+        config_id: { type: 'string', description: 'From list_agents.' },
+        with_plan: { type: 'boolean', description: 'Plan first.' },
+        fresh: { type: 'boolean', description: 'New worktree from the default branch.' },
       },
       required: ['todo_id'],
       additionalProperties: false,
@@ -512,11 +517,11 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'get_todo_conversation',
-    description: 'Read a todo\'s worker/reviewer conversation transcript and latest status.',
+    description: 'Read a todo\'s worker / reviewer transcript and status.',
     readOnly: true,
     inputSchema: {
       type: 'object',
-      properties: { todo_id: { type: 'string', description: 'Todo ID.' } },
+      properties: { todo_id: { type: 'string' } },
       required: ['todo_id'],
       additionalProperties: false,
     },
@@ -536,11 +541,11 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
   // topic of the card's project (TODO_PROJECT_SCOPED_TOOLS), refused for another project by the wrapper.
   reg({
     name: 'get_todo_detail',
-    description: 'Read-only detail of one card: identity and gate, the full spec, its managing topic, its timeline (latest 50 events) and the topic messages about this card only (latest 40; ordinary chat of the topic is never returned). Open to every Chief topic of the card\'s project, so call it before taking a card over with watch_todos (take_over: true). Changes nothing.',
+    description: 'Read-only card detail: gate, spec, managing topic, last 50 timeline events and 40 topic messages about it. Open to every Chief topic of the project; read it before watch_todos take_over.',
     readOnly: true,
     inputSchema: {
       type: 'object',
-      properties: { todo_id: { type: 'string', description: 'Todo ID.' } },
+      properties: { todo_id: { type: 'string' } },
       required: ['todo_id'],
       additionalProperties: false,
     },
@@ -553,11 +558,11 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'get_todo_diff',
-    description: 'Capture fresh shadow-index worktree snapshot and return file stats, unified diff, and test gate evidence.',
+    description: 'Fresh worktree snapshot: file stats, unified diff, test gate evidence.',
     readOnly: true,
     inputSchema: {
       type: 'object',
-      properties: { todo_id: { type: 'string', description: 'Todo ID.' } },
+      properties: { todo_id: { type: 'string' } },
       required: ['todo_id'],
       additionalProperties: false,
     },
@@ -576,13 +581,13 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'run_review',
-    description: 'Dispatch an independent read-only review agent to audit a todo\'s exact diff and test results.',
+    description: 'Dispatch an independent read-only reviewer on a todo\'s diff and tests.' + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Todo ID to review.' },
-        reviewer_agent_id: { type: 'string', description: 'Optional reviewer agent ID.' },
+        todo_id: { type: 'string' },
+        reviewer_agent_id: { type: 'string' },
       },
       required: ['todo_id'],
       additionalProperties: false,
@@ -596,25 +601,24 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
     reg({
     name: 'ask_user',
-    description: 'Ask a structured multi-choice question (2-4 options, recommendation first). With topic_id: a decision of that topic for the user (board lane 待处理). With todo_id: a question on the card, which goes to the Chief of the card\'s managing topic first (the user sees no answer box until the Chief escalates or 15 minutes pass), or straight to the user under the deploy redline, when the project does not let the Chief answer, or when the card has no managing topic with a Chief. The result says which. Called by that Chief on a card whose question waits for it, it escalates the question to the user unchanged; any other caller is then refused.',
+    description: 'Ask a 2-4 option question, recommendation first. topic_id: a topic decision for the user (待处理). todo_id: to the card\'s Chief first (the user sees it after escalation or 15 min); straight to the user under the deploy redline, when the project bars Chief answers, or with no Chief. That Chief calling it on a waiting question escalates it unchanged; others are refused.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Optional Todo ID (for task-level decisions).' },
-        topic_id: { type: 'string', description: 'Optional Topic ID (for topic-level decisions when no todo exists yet).' },
-        title: { type: 'string', maxLength: 2000, description: 'Clear standalone question (at most 2,000 characters).' },
-        why: { type: 'string', maxLength: 2000, description: 'Why this choice matters (at most 2,000 characters).' },
-        recommendation: { type: 'string', maxLength: 2000, description: 'Chief concrete recommended decision text, pre-filled directly into the user approval box for one-click confirmation (at most 2,000 characters).' },
+        todo_id: { type: 'string' },
+        topic_id: { type: 'string' },
+        title: { type: 'string', maxLength: 2000 },
+        why: { type: 'string', maxLength: 2000 },
+        recommendation: { type: 'string', maxLength: 2000, description: 'Prefilled in the approval box.' },
         options: {
           type: 'array',
-          description: '2-4 concrete options, recommendation first.',
           items: {
             type: 'object',
             properties: {
-              id: { type: 'string', maxLength: 120, description: 'Option key (at most 120 characters).' },
-              label: { type: 'string', maxLength: 2000, description: 'Option label (at most 2,000 characters).' },
-              recommended: { type: 'boolean', description: 'Whether recommended.' },
+              id: { type: 'string', maxLength: 120 },
+              label: { type: 'string', maxLength: 2000 },
+              recommended: { type: 'boolean' },
             },
             required: ['label'],
             additionalProperties: false,
@@ -657,13 +661,13 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'confirm_plan',
-    description: 'Approve a todo\'s plan at the confirm gate and start full implementation.',
+    description: 'Approve a todo\'s plan at the confirm gate and start implementation.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Todo ID.' },
-        note: { type: 'string', description: 'Optional guidance.' },
+        todo_id: { type: 'string' },
+        note: { type: 'string' },
       },
       required: ['todo_id'],
       additionalProperties: false,
@@ -680,13 +684,13 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'message_todo',
-    description: 'Send a follow-up instruction or clarification to a todo\'s worker session.',
+    description: 'Send a follow-up instruction to a todo\'s worker session.' + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Todo ID.' },
-        message: { type: 'string', description: 'Follow-up instruction.' },
+        todo_id: { type: 'string' },
+        message: { type: 'string' },
       },
       required: ['todo_id', 'message'],
       additionalProperties: false,
@@ -717,23 +721,23 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'merge_build',
-    description: 'Merge a verified todo worktree branch into the project default branch and clean up the worktree.',
+    description: 'Merge a verified todo branch into the default branch and clean up the worktree.' + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Todo ID.' },
-        commit_message: { type: 'string', description: 'Optional merge commit message.' },
+        todo_id: { type: 'string' },
+        commit_message: { type: 'string' },
         acceptance_results: {
           type: 'array',
           maxItems: 8,
-          description: '#192: your item-by-item check of the card\'s acceptance checklist (see get_todo_detail). Required, covering every item once, when the Chief calls this on a card that has a checklist in an AUTO topic: missing / incomplete → ok: false, error: ACCEPTANCE_INCOMPLETE, nothing written; every item covered but one failed → ok: false, error: ACCEPTANCE_FAILED, the results and one timeline line are written; all pass → the call goes on. A card marked acceptanceMissing that still has no checklist → ACCEPTANCE_MISSING, nothing written: add one with update_todo first. Ignored for cards created before #192 (no checklist, no mark).',
+          description: ACCEPTANCE_RESULTS_TEXT,
           items: {
             type: 'object',
             properties: {
-              item: { type: 'integer', minimum: 1, maximum: 8, description: '1-based number of the checklist item.' },
-              result: { type: 'string', enum: ['pass', 'fail'], description: 'pass = verified true; fail = not met.' },
-              evidence: { type: 'string', maxLength: 1000, description: 'What it was checked against: file:line, command and its output, report passage (at most 1,000 characters).' },
+              item: { type: 'integer', minimum: 1, maximum: 8 },
+              result: { type: 'string', enum: ['pass', 'fail'] },
+              evidence: { type: 'string', maxLength: 1000, description: 'file:line or command output.' },
             },
             required: ['item', 'result', 'evidence'],
             additionalProperties: false,
@@ -763,11 +767,11 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'retry_merge',
-    description: 'Put a todo whose merge failed back at the merge gate, keeping its review verdict, branch and worktree (no rebuild, no second review). 仅当卡片因合并失败而停在 failed 时可用：phase=failed 且 lastError 以「合并失败」开头、任务分支与工作树仍在。构建失败、没有产出的任务不适用，请用 run_build。It does not merge: fix the cause first (resolve the conflict on the task branch, or clean the main checkout), call retry_merge, then merge_build, which runs all of its checks again.',
+    description: 'Put a todo whose merge failed back at the merge gate, keeping verdict, branch and worktree. 仅当卡片因合并失败而停在 failed 时可用（lastError 以「合并失败」开头）；构建失败请用 run_build。It does not merge: fix the cause, call retry_merge, then merge_build.',
     readOnly: false,
     inputSchema: {
       type: 'object',
-      properties: { todo_id: { type: 'string', description: 'Todo ID.' } },
+      properties: { todo_id: { type: 'string' } },
       required: ['todo_id'],
       additionalProperties: false,
     },
@@ -789,15 +793,15 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'watch_todos',
-    description: 'Subscribe a topic to wake automatically when a todo reaches a gate or settles. A card has exactly one managing topic and is watched from that topic only: from another topic of the project the call is refused (TODO_TOPIC_NOT_MANAGER) and names the managing topic. With take_over: true the management of the card moves to topic_id instead (the previous topic stops receiving its progress and can no longer act on it); use it only when the user, in this topic, explicitly asked for work on that card or for this topic to take it over, never on your own (#123: a topic without a project calls set_topic_project first). The topic must belong to the todo\'s project; a topic of another project (or of none) is refused.',
+    description: 'Wake a topic when a todo reaches a gate or settles. Only the card\'s managing topic may watch (else TODO_TOPIC_NOT_MANAGER, naming it); another project\'s topic is refused. take_over: true moves management to topic_id, only when the user in this topic asked (#123: no project → set_topic_project first).' + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        topic_id: { type: 'string', description: 'Topic ID. For a Chief: its own topic.' },
-        todo_id: { type: 'string', description: 'Todo ID.' },
-        reason: { type: 'string', description: 'Why watching.' },
-        take_over: { type: 'boolean', description: 'Default false. true: make topic_id the managing topic of the card (it must be a topic of the card\'s project; a Chief may only name its own topic). Only when the user, in this topic, explicitly asked for work on that card; never on your own.' },
+        topic_id: { type: 'string', description: 'A Chief: its own.' },
+        todo_id: { type: 'string' },
+        reason: { type: 'string' },
+        take_over: { type: 'boolean', description: 'Default false. Never on your own.' },
       },
       required: ['topic_id', 'todo_id'],
       additionalProperties: false,
@@ -821,13 +825,13 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'cancel_build',
-    description: 'Stop an active build/review session and return the todo to a resting state.',
+    description: 'Stop an active build / review and return the todo to rest.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Todo ID.' },
-        discard: { type: 'boolean', description: 'If true, remove the isolated worktree and branch.' },
+        todo_id: { type: 'string' },
+        discard: { type: 'boolean', description: 'Also remove worktree and branch.' },
       },
       required: ['todo_id'],
       additionalProperties: false,
@@ -841,22 +845,22 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'complete_todo',
-    description: 'Mark a non-code or already accepted todo as done. Refused (ok: false, error: COMPLETE_REFUSED) for a code card (feature / bug / deploy) at a gate whose branch is not merged into the default branch yet: use merge_build, or cancel it first. Also refused while the card waits for the user\'s answer or plan approval.',
+    description: 'Mark a non-code or accepted todo done. COMPLETE_REFUSED: an unmerged code card (merge_build or cancel), or one awaiting an answer / plan approval.' + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Todo ID.' },
+        todo_id: { type: 'string' },
         acceptance_results: {
           type: 'array',
           maxItems: 8,
-          description: '#192: your item-by-item check of the card\'s acceptance checklist (see get_todo_detail). Required, covering every item once, when the Chief calls this on a card that has a checklist in an AUTO topic: missing / incomplete → ok: false, error: ACCEPTANCE_INCOMPLETE, nothing written; every item covered but one failed → ok: false, error: ACCEPTANCE_FAILED, the results and one timeline line are written; all pass → the call goes on. A card marked acceptanceMissing that still has no checklist → ACCEPTANCE_MISSING, nothing written: add one with update_todo first. Ignored for cards created before #192 (no checklist, no mark).',
+          description: ACCEPTANCE_RESULTS_TEXT,
           items: {
             type: 'object',
             properties: {
-              item: { type: 'integer', minimum: 1, maximum: 8, description: '1-based number of the checklist item.' },
-              result: { type: 'string', enum: ['pass', 'fail'], description: 'pass = verified true; fail = not met.' },
-              evidence: { type: 'string', maxLength: 1000, description: 'What it was checked against: file:line, command and its output, report passage (at most 1,000 characters).' },
+              item: { type: 'integer', minimum: 1, maximum: 8 },
+              result: { type: 'string', enum: ['pass', 'fail'] },
+              evidence: { type: 'string', maxLength: 1000, description: 'file:line or command output.' },
             },
             required: ['item', 'result', 'evidence'],
             additionalProperties: false,
@@ -885,14 +889,14 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'rename_topic',
-    description: 'Rename a Chief topic concisely (never overwrites a user-named topic unless force=true per user request).',
+    description: 'Rename a Chief topic concisely; a user-named topic only with force=true.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        topic_id: { type: 'string', description: 'Topic ID.' },
-        title: { type: 'string', maxLength: 160, description: 'Concise topic title (4-14 Chinese chars or 2-5 English words; at most 160 characters).' },
-        force: { type: 'boolean', description: 'Set true only when the user explicitly asked to rename.' },
+        topic_id: { type: 'string' },
+        title: { type: 'string', maxLength: 160, description: '4-14 Chinese chars or 2-5 English words.' },
+        force: { type: 'boolean', description: 'Only when the user asked to rename.' },
       },
       required: ['topic_id', 'title'],
       additionalProperties: false,
@@ -910,24 +914,24 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'update_topic_brief',
-    description: 'Update the structured Topic Brief card (goal, progress, next, waiting_on_you, waiting_options, blocked). Any non-empty waiting_on_you automatically surfaces as an actionable approval card in the Kanban "待你处理" column.',
+    description: 'Update the Topic Brief. A non-empty waiting_on_you shows as an approval card in Kanban 待你处理.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        topic_id: { type: 'string', description: 'Topic ID.' },
-        goal: { type: 'string', maxLength: 2000, description: 'Concise overall goal of the topic.' },
-        progress: { type: 'string', maxLength: 2000, description: 'What is currently running or accomplished.' },
-        next: { type: 'string', maxLength: 2000, description: 'Planned next step.' },
-        waiting_title: { type: 'string', maxLength: 2000, description: 'Optional short headline for the pending user decision.' },
-        waiting_on_you: { type: 'string', maxLength: 2000, description: 'Genuine blockers requiring the user\'s decision/approval (empty string clears it). Automatically appears in Kanban "待你处理".' },
-        waiting_recommendation: { type: 'string', maxLength: 2000, description: 'Chief concrete recommended decision text, pre-filled directly into the user approval box so the user can confirm in one click or tweak it.' },
+        topic_id: { type: 'string' },
+        goal: { type: 'string', maxLength: 2000 },
+        progress: { type: 'string', maxLength: 2000 },
+        next: { type: 'string', maxLength: 2000 },
+        waiting_title: { type: 'string', maxLength: 2000 },
+        waiting_on_you: { type: 'string', maxLength: 2000, description: 'User decision; "" clears it.' },
+        waiting_recommendation: { type: 'string', maxLength: 2000, description: 'Prefilled answer.' },
         waiting_options: {
           type: 'array',
-          description: 'Optional 2-4 concise decision buttons so the user can approve in one click.',
+          description: '2-4 decision buttons.',
           items: { type: 'string', maxLength: 2000 },
         },
-        blocked: { type: 'string', maxLength: 2000, description: 'Waiting on an agent, external dependency, or another topic.' },
+        blocked: { type: 'string', maxLength: 2000 },
       },
       required: ['topic_id'],
       additionalProperties: false,
@@ -951,14 +955,14 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
   // the session identity or from the one Chief session that has this tool open by name, never from its word.
   reg({
     name: 'set_topic_project',
-    description: 'Bind your own topic to a registered project, or move it to another one, yourself; never send the user to the topic menu for it. Use it when the topic has no project and the user asks for work (also on an existing card), or when the user says the topic belongs to another project. topic_id must be the topic you are the Chief of; project_id must be an id from list_projects. Call it directly by its own name (a call through a tool_call wrapper is refused). Refused with nothing written: CALLER_AMBIGUOUS (the caller cannot be identified), NOT_TOPIC_CHIEF (not your topic), PROJECT_NOT_FOUND, TOPIC_ARCHIVED, TOPIC_HAS_OTHER_CARDS (the topic has a project and holds cards that are not of the target project; content says how to move them first). data: topicId, projectId, previousProjectId, changed (false when the topic already is of that project).',
+    description: 'Bind or move your own topic to a registered project yourself (never send the user to the topic menu): when it has no project and the user asks for work, or the user says it belongs elsewhere. Call it by its own name (a tool_call wrapper is refused). Refused, nothing written: CALLER_AMBIGUOUS, NOT_TOPIC_CHIEF, PROJECT_NOT_FOUND, TOPIC_ARCHIVED, TOPIC_HAS_OTHER_CARDS.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        topic_id: { type: 'string', minLength: 1, maxLength: 120, description: 'Your own topic: topic_id of "Current Topic" in your instructions. The topic of another Chief is refused.' },
-        project_id: { type: 'string', maxLength: 120, description: 'ID of a registered project (see list_projects). An unknown or empty id is refused.' },
-        reason: { type: 'string', maxLength: 500, description: 'Optional: why this project, in one sentence. Stored in the system message of the topic.' },
+        topic_id: { type: 'string', minLength: 1, maxLength: 120, description: 'Your own topic (Current Topic topic_id).' },
+        project_id: { type: 'string', maxLength: 120 },
+        reason: { type: 'string', maxLength: 500 },
       },
       required: ['topic_id', 'project_id'],
       additionalProperties: false,
@@ -989,13 +993,31 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   // ===== 8 CHIEF SUPER-ADMIN CONFIGURATION & MEMORY TOOLS =====
 
+  // #241: the memory token input of the memory tools (and of get_system_config, whose data lists memories).
+  const memoryTokenProperty = {
+    type: 'string',
+    maxLength: 200,
+    description: '#241: your prompt\'s Memory Token as given (Chief: newest, #242 valid until rotated; card: this round\'s).',
+  }
+
   reg({
     name: 'get_system_config',
-    description: 'Inspect complete Ekko ToDo configuration: Chief settings, Charter, authority flags, Agents with primary/fallback model chains, projects, enabled memories, and live engines.',
+    description: 'Full config: Chief, Charter, authority, agents, projects, memories, live engines. #243: data.teamSkills = per-project skills on the default branch (.agents/skills). #241: data.memories follows list_memories\' caller rule.',
     readOnly: true,
-    inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
-    async execute(_input, run) {
+    inputSchema: { type: 'object', properties: { memory_token: memoryTokenProperty }, required: [], additionalProperties: false },
+    async execute(input, run) {
       const cfg = orchestrator.getSystemConfigView(run)
+      // #243: the team-level skills on each project's default branch (read-only; read from git on each call).
+      const teamSkills = await orchestrator.listTeamSkillsView(run)
+      const teamSkillCount = teamSkills.reduce((n, p) => n + p.skills.length, 0)
+      // #241: the memory list is a read of memories like list_memories: the same caller rule.
+      const caller = memoryCaller(run, input)
+      const memories = caller.kind === 'chief'
+        ? cfg.memories
+        : caller.kind === 'unknown' || caller.kind === 'invalid'
+          ? []
+          : cfg.memories.filter(m => (!cardBound(caller) || m.status !== 'rejected') && memoryReadableBy(run, caller, m))
+      const hiddenMemories = cfg.memories.length - memories.length
       const chief = cfg.agents.find(a => a.id === cfg.settings.chiefAgentId) || cfg.agents[0]
       const lines = [
         `Chief: ${chief?.name || 'none'} (${chief?.id || ''}) · engine=${chief?.engine || ''} · model=${chief?.model || 'default'} · effort=${chief?.reasoningEffort || 'default'} · fallbacks=${Math.max(0, (chief?.modelConfigs?.length || 1) - 1)}`,
@@ -1004,7 +1026,8 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
         `Authority: ${JSON.stringify(cfg.settings.chiefAuthority)}`,
         `Agents (${cfg.agents.length}): ${cfg.agents.map(a => `${a.name}[${a.id}:${a.engine}/${a.model || 'default'}/${a.reasoningEffort || 'default'}+${Math.max(0, (a.modelConfigs?.length || 1) - 1)}fb]`).join(', ')}`,
         `Projects (${cfg.projects.length}): ${cfg.projects.map(p => `${p.name}[${p.id}${p.githubRepo ? `:${p.githubRepo}` : ''}]`).join(', ') || 'none'}`,
-        `Memories (${cfg.memories.length}, enabled=${cfg.enabledMemoriesCount})`,
+        `Team skills (${teamSkillCount}): ${teamSkills.filter(p => p.skills.length).map(p => `${p.projectName}@${p.branch}[${p.skills.map(k => `${k.dir}${k.sourceCard ? `←#${k.sourceCard}` : ''}`).join(', ')}]`).join('; ') || 'none'}`,
+        `Memories (${cfg.memories.length}, enabled=${cfg.enabledMemoriesCount})${hiddenMemories ? `; ${hiddenMemories} not listed in data.memories (${caller.kind === 'invalid' ? 'memory_token invalid' : caller.kind === 'unknown' ? 'session not recognised' : cardBound(caller) ? 'outside this card' : 'no identity evidence: pass memory_token'})` : ''}`,
       ]
       return {
         ok: true,
@@ -1013,7 +1036,8 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
           settings: cfg.settings,
           agents: cfg.agents,
           projects: cfg.projects,
-          memories: cfg.memories,
+          memories,
+          teamSkills,
           liveEngines: cfg.liveEngines,
         },
       }
@@ -1022,29 +1046,29 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'configure_chief',
-    description: 'Chief super-admin: update Chief agent binding, primary/fallback model configs, reasoning effort, Charter, memory injection, concurrency limit, or clone root.',
+    description: 'Chief super-admin: update the Chief\'s agent binding, models & reasoning effort, Charter, memory flag, concurrency limit and clone root. ≤8 model_configs; builds 1-8.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        chief_agent_id: { type: 'string', maxLength: 120, description: 'Optional agent ID to bind as Chief (at most 120 characters).' },
-        engine: { type: 'string', description: 'Optional primary engine ID.' },
-        mode: { type: 'string', enum: ['global', 'scoped'], description: 'Optional launch mode.' },
-        provider: { type: 'string', maxLength: 160, description: 'Optional provider key.' },
-        model: { type: 'string', maxLength: 240, description: 'Optional model ID.' },
-        api_mode: { type: 'string', maxLength: 60, description: 'Optional wire API mode.' },
-        base_url: { type: 'string', maxLength: 500, description: 'Optional custom gateway base URL.' },
-        custom_model: { type: 'boolean', description: 'Mark model as custom manual entry.' },
-        reasoning_effort: { type: 'string', maxLength: 40, description: 'Reasoning effort level.' },
-        model_configs: { type: 'array', description: 'Ordered primary + fallback run configurations (max 8).', items: { type: 'object', properties: {}, required: [], additionalProperties: true } },
-        auto_fallback: { type: 'boolean', description: 'Enable automatic failover to next model config on provider fault.' },
-        model_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes a failed Chief model config is skipped at the next turns and in failover (0-43200, 0 = no cooldown, default 60).' },
-        quota_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes a Chief model config is frozen after a quota / usage-limit failure (0-43200, 0 = use model_cooldown_minutes, default 10080 = 7 days).' },
-        memory_enabled: { type: 'boolean', description: 'Enable/disable persistent memory injection for Chief.' },
-        charter: { type: 'string', maxLength: 20000, description: 'Standing team Charter instructions injected into Chief every turn (at most 20,000 characters).' },
-        system_prompt: { type: 'string', description: 'Updated Chief system prompt.' },
-        max_concurrent_builds: { type: 'integer', description: 'Max concurrent worktree builds (1-8).' },
-        default_clone_root: { type: 'string', maxLength: 1000, description: 'Default local directory for GitHub clones (at most 1,000 characters).' },
+        chief_agent_id: { type: 'string', maxLength: 120 },
+        engine: { type: 'string' },
+        mode: { type: 'string', enum: ['global', 'scoped'] },
+        provider: { type: 'string', maxLength: 160 },
+        model: { type: 'string', maxLength: 240 },
+        api_mode: { type: 'string', maxLength: 60 },
+        base_url: { type: 'string', maxLength: 500 },
+        custom_model: { type: 'boolean' },
+        reasoning_effort: { type: 'string', maxLength: 40 },
+        model_configs: { type: 'array', items: { type: 'object', properties: {}, required: [], additionalProperties: true } },
+        auto_fallback: { type: 'boolean' },
+        model_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: '0 = off; default 60.' },
+        quota_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: '0 = follow model_cooldown_minutes (not off); default 10080.' },
+        memory_enabled: { type: 'boolean' },
+        charter: { type: 'string', maxLength: 20000 },
+        system_prompt: { type: 'string' },
+        max_concurrent_builds: { type: 'integer' },
+        default_clone_root: { type: 'string', maxLength: 1000 },
       },
       required: [],
       additionalProperties: false,
@@ -1087,35 +1111,35 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'configure_agent',
-    description: 'Chief super-admin: create or update any agent\'s custom role label (`role_label`), avatar preset (`avatar`), primary & fallback model chain (`model_configs`), automatic failover (`auto_fallback`), reasoning effort, approval policy, sandbox, memory flag, failure cooldown minutes (`model_cooldown_minutes`), quota cooldown minutes (`quota_cooldown_minutes`), and system prompt.',
+    description: 'Chief super-admin: create (no agent_id) or update an agent.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', maxLength: 120, description: 'Existing agent ID to update; omit to create a new agent (at most 120 characters).' },
-        name: { type: 'string', description: 'Agent display name.' },
-        role: { type: 'string', enum: ['chief', 'builder', 'reviewer', 'qa', 'custom'], description: 'Execution capability role type (use custom for non-coding roles like new media, copywriting, research).' },
-        role_label: { type: 'string', description: 'Custom human-facing role title (e.g. 新媒体运营, 文案主笔, 产品策划, 数据分析, 开发执行).' },
-        avatar: { type: 'string', description: 'Optional humanized Notion avatar seed (e.g. notion:designer-01); omit to auto-generate a unique portrait.' },
-        description: { type: 'string', description: 'Short role summary.' },
-        engine: { type: 'string', description: 'Primary engine ID.' },
-        mode: { type: 'string', enum: ['global', 'scoped'], description: 'Primary launch mode.' },
-        provider: { type: 'string', maxLength: 160, description: 'Optional provider key.' },
-        model: { type: 'string', maxLength: 240, description: 'Optional model ID.' },
-        api_mode: { type: 'string', maxLength: 60, description: 'Optional wire API mode.' },
-        base_url: { type: 'string', maxLength: 500, description: 'Optional custom gateway base URL.' },
-        custom_model: { type: 'boolean', description: 'Whether model ID is custom.' },
-        reasoning_effort: { type: 'string', maxLength: 40, description: 'Reasoning effort level.' },
-        model_configs: { type: 'array', description: 'Ordered array of primary (index 0) and fallback (index 1..7) model configs.', items: { type: 'object', properties: {}, required: [], additionalProperties: true } },
-        auto_fallback: { type: 'boolean', description: 'Auto-switch to next fallback config when model/provider fails.' },
-        model_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes a model config is skipped after it failed: new builds / reviews / Chief turns start on the first config not cooling, failover skips it (0-43200, 0 = no cooldown, default 60).' },
-        quota_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes a model config is frozen after a quota / usage-limit failure (e.g. a weekly limit): same skip as model_cooldown_minutes, for quota_spent failures only (0-43200, 0 = use model_cooldown_minutes, default 10080 = 7 days).' },
-        approval_policy: { type: 'string', enum: ['never', 'on-failure', 'on-request', 'untrusted'], description: 'Approval policy.' },
-        sandbox_mode: { type: 'string', enum: ['read-only', 'workspace-write', 'full-access'], description: 'Filesystem sandbox mode.' },
-        memory_enabled: { type: 'boolean', description: 'Inject Ekko ToDo memories into this agent.' },
-        max_turns: { type: 'integer', description: 'Max agent turns: 0 = unlimited, or explicit 1-2000. Always sent with the run; the current Hermes Web UI ignores it and enforces config.yaml agent.max_turns (shown in the Agent editor).' },
-        system_prompt: { type: 'string', description: 'Agent system instructions.' },
-        read_only: { type: 'boolean', description: 'Strict read-only flag.' },
+        agent_id: { type: 'string', maxLength: 120 },
+        name: { type: 'string' },
+        role: { type: 'string', enum: ['chief', 'builder', 'reviewer', 'qa', 'custom'] },
+        role_label: { type: 'string' },
+        avatar: { type: 'string', description: 'Omit = auto portrait.' },
+        description: { type: 'string' },
+        engine: { type: 'string' },
+        mode: { type: 'string', enum: ['global', 'scoped'] },
+        provider: { type: 'string', maxLength: 160 },
+        model: { type: 'string', maxLength: 240 },
+        api_mode: { type: 'string', maxLength: 60 },
+        base_url: { type: 'string', maxLength: 500 },
+        custom_model: { type: 'boolean' },
+        reasoning_effort: { type: 'string', maxLength: 40 },
+        model_configs: { type: 'array', items: { type: 'object', properties: {}, required: [], additionalProperties: true } },
+        auto_fallback: { type: 'boolean' },
+        model_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: '0 = off; default 60.' },
+        quota_cooldown_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: '0 = follow model_cooldown_minutes (not off); default 10080.' },
+        approval_policy: { type: 'string', enum: ['never', 'on-failure', 'on-request', 'untrusted'] },
+        sandbox_mode: { type: 'string', enum: ['read-only', 'workspace-write', 'full-access'] },
+        memory_enabled: { type: 'boolean' },
+        max_turns: { type: 'integer', description: '0 = unlimited, 1-2000; config.yaml agent.max_turns wins.' },
+        system_prompt: { type: 'string' },
+        read_only: { type: 'boolean' },
       },
       required: [],
       additionalProperties: false,
@@ -1161,11 +1185,11 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'delete_agent',
-    description: 'Chief super-admin: remove an agent from configuration.',
+    description: 'Chief super-admin: remove an agent.',
     readOnly: false,
     inputSchema: {
       type: 'object',
-      properties: { agent_id: { type: 'string', description: 'Agent ID to delete.' } },
+      properties: { agent_id: { type: 'string' } },
       required: ['agent_id'],
       additionalProperties: false,
     },
@@ -1178,13 +1202,13 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'release_agent_cooldown',
-    description: 'Chief super-admin: release the failure / quota cooldown of an agent\'s model configs, e.g. after the user reset a quota. Without `config_id` every config of the agent is released. Config ids and cooling end times are listed by list_agents.',
+    description: 'Chief super-admin: release an agent\'s failure / quota cooldowns (e.g. after a quota reset); no config_id = all. Ids in list_agents.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        agent: { type: 'string', minLength: 1, maxLength: 120, description: 'Agent ID or exact agent name.' },
-        config_id: { type: 'string', minLength: 1, maxLength: 120, description: 'Optional model config id (from list_agents `config_id=`); omit to release every config of the agent.' },
+        agent: { type: 'string', minLength: 1, maxLength: 120, description: 'Agent ID or exact name.' },
+        config_id: { type: 'string', minLength: 1, maxLength: 120 },
       },
       required: ['agent'],
       additionalProperties: false,
@@ -1213,24 +1237,24 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'configure_project',
-    description: 'Chief super-admin: update an existing project\'s display alias (`display_name`), accent color, GitHub binding, default branch, test gate, assigned agents, or autopilot policy.',
+    description: 'Chief super-admin: update a project\'s alias, accent, GitHub binding, branch, test gate, agents or autopilot.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        project_id: { type: 'string', description: 'Project ID.' },
-        name: { type: 'string', maxLength: 120, description: 'Repository base name.' },
-        display_name: { type: 'string', description: 'Friendly display alias shown in sidebar and Kanban (e.g. Web Portal).' },
-        accent: { type: 'string', enum: ['blue', 'amber', 'emerald', 'violet', 'rose', 'teal'], description: 'Project badge accent color.' },
-        repo_path: { type: 'string', maxLength: 1000, description: 'Local Git repository path.' },
-        github_repo: { type: 'string', maxLength: 200, description: 'GitHub owner/repo.' },
-        default_branch: { type: 'string', maxLength: 120, description: 'Base branch.' },
-        test_command: { type: 'string', maxLength: 500, description: 'Deterministic pre-gate test command.' },
-        owner_agent_id: { type: 'string', maxLength: 120, description: 'Default builder agent ID.' },
-        reviewer_agent_id: { type: 'string', maxLength: 120, description: 'Default reviewer agent ID.' },
-        auto_dispatch: { type: 'boolean', description: 'Allow auto dispatch.' },
-        auto_answer_routine: { type: 'boolean', description: 'Allow answering routine clarifications.' },
-        auto_merge_after_review: { type: 'boolean', description: 'Allow auto-merge after review approval.' },
+        project_id: { type: 'string' },
+        name: { type: 'string', maxLength: 120 },
+        display_name: { type: 'string' },
+        accent: { type: 'string', enum: ['blue', 'amber', 'emerald', 'violet', 'rose', 'teal'] },
+        repo_path: { type: 'string', maxLength: 1000 },
+        github_repo: { type: 'string', maxLength: 200, description: 'owner/repo.' },
+        default_branch: { type: 'string', maxLength: 120 },
+        test_command: { type: 'string', maxLength: 500 },
+        owner_agent_id: { type: 'string', maxLength: 120 },
+        reviewer_agent_id: { type: 'string', maxLength: 120 },
+        auto_dispatch: { type: 'boolean' },
+        auto_answer_routine: { type: 'boolean' },
+        auto_merge_after_review: { type: 'boolean' },
       },
       required: ['project_id'],
       additionalProperties: false,
@@ -1261,19 +1285,19 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'import_github_project',
-    description: 'Chief super-admin: import a GitHub repository (clone into a local directory or link an existing local checkout) and register it in Ekko ToDo with an optional display alias.',
+    description: 'Chief super-admin: import a GitHub repo (clone, or link a local checkout) and register it.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        github_repo: { type: 'string', description: 'GitHub repo identifier (`owner/repo` or HTTPS/SSH URL).' },
-        mode: { type: 'string', enum: ['link', 'clone'], description: '`link` associates an existing local directory; `clone` clones into clone_parent_dir.' },
-        repo_path: { type: 'string', description: 'Existing local Git repository path (for mode=link).' },
-        clone_parent_dir: { type: 'string', description: 'Local parent directory to clone into (for mode=clone).' },
-        name: { type: 'string', description: 'Optional repository name.' },
-        display_name: { type: 'string', description: 'Optional friendly display alias (e.g. Web Portal).' },
-        default_branch: { type: 'string', description: 'Optional base branch.' },
-        test_command: { type: 'string', description: 'Optional deterministic test command.' },
+        github_repo: { type: 'string', description: 'owner/repo or URL.' },
+        mode: { type: 'string', enum: ['link', 'clone'], description: 'link = repo_path; clone = into clone_parent_dir.' },
+        repo_path: { type: 'string' },
+        clone_parent_dir: { type: 'string' },
+        name: { type: 'string' },
+        display_name: { type: 'string' },
+        default_branch: { type: 'string' },
+        test_command: { type: 'string' },
       },
       required: ['github_repo', 'mode'],
       additionalProperties: false,
@@ -1299,59 +1323,286 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     },
   })
 
+  /**
+   * #236: who is calling a memory tool, from the session id the host set on the call (run.identity.sessionId) and
+   * nothing the caller declares (no caller_topic_id, no scope_id). Same evidence as the session tier of
+   * resolveChiefCaller and as questionCaller (#164):
+   *   chief     the session is the chief_session_id of a topic of this account and profile
+   *   reviewer  the session is the review_session_id of a card of this account and profile (checked BEFORE the
+   *             build session: findTodoBySessionId matches build OR review in one query)
+   *   worker    the session is the build_session_id of a card of this account and profile; `todo` is that card
+   *   unknown   a session id the plugin does not know (or one of another account / profile): no write (fail-closed)
+   * #241: the host gives no session id to the calls of a Hermes session (its MCP entry carries no run token), so
+   * without one the caller is identified by the memory token it passes (`memory_token`, see memory-token.mjs):
+   *   chief     a Chief token of a topic of this account and profile that is not archived (#242: one stable token
+   *             per topic, void only after rotate_token, a leak found in a worker prompt, archive or delete)
+   *   worker    the build token of a card that is `building` (this round's; the next round replaces it)
+   *   reviewer  the review token of a card that is `reviewing`
+   *   invalid   a token that is malformed, forged, of another card's id, replaced, or whose card / topic is no
+   *             longer live: refused (MEMORY_TOKEN_INVALID)
+   *   none      neither session id nor token: unverified. Reads skip chief memories and unreviewed rows; every
+   *             manage_memory action is refused (MEMORY_CALLER_UNVERIFIED). Fail-closed.
+   * A session id, when present, decides; a token is then not looked at.
+   */
+  const memoryCaller = (run, input = {}) => {
+    const { userId, profile } = run.identity
+    const sid = String(run.identity?.sessionId || '')
+    if (!sid) {
+      const token = String(input?.memory_token || '').trim()
+      if (!token) return { kind: 'none' }
+      const hit = db.verifyMemoryToken(userId, profile, token)
+      if (!hit) return { kind: 'invalid' }
+      if (hit.kind === 'chief') {
+        const topic = db.getTopic(userId, profile, hit.ownerId)
+        return topic && !topic.archived ? { kind: 'chief', topicId: topic.id, via: 'token' } : { kind: 'invalid' }
+      }
+      const todo = db.getTodo(userId, profile, hit.ownerId)
+      if (hit.kind === 'build') return todo && todo.phase === 'building' ? { kind: 'worker', todo, via: 'token' } : { kind: 'invalid' }
+      if (hit.kind === 'review') return todo && todo.phase === 'reviewing' ? { kind: 'reviewer', todo, via: 'token' } : { kind: 'invalid' }
+      return { kind: 'invalid' }
+    }
+    const topicHit = db.findTopicBySessionId(sid)
+    if (topicHit && topicHit.userId === userId && topicHit.profile === profile) return { kind: 'chief', topicId: topicHit.topicId }
+    const todoHit = db.findTodoBySessionId(sid)
+    if (todoHit && todoHit.userId === userId && todoHit.profile === profile) {
+      if (todoHit.todo.reviewSessionId && todoHit.todo.reviewSessionId === sid) return { kind: 'reviewer', todo: todoHit.todo }
+      if (todoHit.todo.buildSessionId && todoHit.todo.buildSessionId === sid) return { kind: 'worker', todo: todoHit.todo }
+    }
+    return { kind: 'unknown' }
+  }
+  /** #236: a card-bound session (worker or reviewer) reads only what its prompt can be given (see memoryReadableBy). */
+  const cardBound = caller => caller.kind === 'worker' || caller.kind === 'reviewer'
+  /**
+   * #236: the Agent whose memories a card-bound session is given, as the dispatch resolves it. Worker: the card's
+   * agent, else its project's owner agent (startBuild: resolveAgentId(agentId || todo.agentId || ownerAgentId));
+   * reviewer: todo.reviewerId (written when the review is dispatched). '' when none: no agent memory is readable.
+   */
+  const cardAgentId = (run, caller) => {
+    const { userId, profile } = run.identity
+    const todo = caller.todo
+    if (caller.kind === 'reviewer') return String(todo.reviewerId || '')
+    const projectOwner = todo.projectId ? db.getProject(userId, profile, todo.projectId)?.ownerAgentId : ''
+    return String(db.resolveAgentId(userId, profile, todo.agentId || projectOwner || '') || '')
+  }
+  /**
+   * #236: whether `caller` may read `memory`. Same rule as collectRelevantMemories (orchestrator.mjs), the source of
+   * the worker / reviewer prompt: project memories of the card's project (or with no project id), agent memories of
+   * the card's agent. Chief memories, other projects and other agents are not readable from a card session. Chief
+   * sessions and calls without a session id read everything (unchanged).
+   */
+  const memoryReadableBy = (run, caller, memory) => {
+    // #241: no evidence at all: no chief memory, and only reviewed rows.
+    if (caller.kind === 'none') return memory.scope !== 'chief' && memory.status === 'approved'
+    if (!cardBound(caller)) return true
+    const projectId = String(caller.todo.projectId || '')
+    if (memory.scope === 'project') return Boolean(projectId) && (!memory.scopeId || memory.scopeId === projectId)
+    if (memory.scope === 'agent') {
+      const agentId = cardAgentId(run, caller)
+      return Boolean(agentId) && memory.scopeId === agentId
+    }
+    return false
+  }
+  const MEMORY_STATUS_TAG = { pending: '[待审]', rejected: '[已驳回]' }
+  // #241: the same answer for every token that does not hold, so a probe learns nothing about which part failed.
+  const MEMORY_TOKEN_INVALID_TEXT = 'memory_token 无效或已失效（伪造、属于别的卡、已被新一轮替换或已换令牌，或卡 / 话题已不在运行）。总管用会话里最近一次起跑、唤醒或轮换携带包给的 Memory Token（换过令牌则等下一次起跑或唤醒）；执行 / 审查用本轮提示末尾的那一枚。'
+  const MEMORY_UNVERIFIED_TEXT = '调用没有身份证据（宿主未带会话 id，也没有传 memory_token）'
+  // #243: the reason of manage_memory action=promote, in characters.
+  const MAX_PROMOTE_REASON_CHARS = 200
+
   reg({
     name: 'list_memories',
-    description: 'List persistent Ekko ToDo memories filtered by scope (chief/project/agent), category, or search query.',
+    description: 'List memories. #236: a worker / reviewer session sees its project\'s and its agent\'s, never rejected; unknown session: MEMORY_CALLER_UNKNOWN. #241: without a host session id memory_token identifies the caller (bad: MEMORY_TOKEN_INVALID); with neither, chief memories and unreviewed rows are left out.',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', enum: ['all', 'chief', 'project', 'agent'], description: 'Memory scope filter.' },
-        scope_id: { type: 'string', description: 'Optional project_id or agent_id.' },
-        category: { type: 'string', enum: ['all', 'preference', 'convention', 'architecture', 'pitfall', 'decision'], description: 'Category filter.' },
-        query: { type: 'string', description: 'Optional keyword search.' },
+        scope: { type: 'string', enum: ['all', 'chief', 'project', 'agent'] },
+        scope_id: { type: 'string' },
+        category: { type: 'string', enum: ['all', 'preference', 'convention', 'architecture', 'pitfall', 'decision'] },
+        status: { type: 'string', enum: ['all', 'approved', 'pending', 'rejected'] },
+        query: { type: 'string' },
+        memory_token: memoryTokenProperty,
       },
       required: [],
       additionalProperties: false,
     },
     async execute(input, run) {
-      const items = db.listMemories(run.identity.userId, run.identity.profile, {
+      const caller = memoryCaller(run, input)
+      if (caller.kind === 'unknown') return refusedToolResult('MEMORY_CALLER_UNKNOWN', '无法从会话识别调用者，记忆未列出。')
+      if (caller.kind === 'invalid') return refusedToolResult('MEMORY_TOKEN_INVALID', `${MEMORY_TOKEN_INVALID_TEXT}记忆未列出。`)
+      // #236: the caller's filters as given, then intersected with what the caller may read.
+      let items = db.listMemories(run.identity.userId, run.identity.profile, {
         scope: input?.scope || 'all',
         scopeId: input?.scope_id || '',
         category: input?.category || 'all',
+        status: input?.status || 'all',
         query: input?.query || '',
       })
-      const lines = items.map(m => `${m.id} | ${m.pinned ? '[置顶]' : ''}[${m.scope}/${m.category}] ${m.title}: ${m.content} (${m.enabled ? '启用' : '停用'})`)
-      return { ok: true, content: lines.join('\n') || '暂无记忆条目。', data: { memories: items } }
+      const before = items.length
+      if (cardBound(caller)) items = items.filter(m => m.status !== 'rejected' && memoryReadableBy(run, caller, m))
+      else if (caller.kind === 'none') items = items.filter(m => memoryReadableBy(run, caller, m))
+      const lines = items.map(m => `${m.id} | ${m.pinned ? '[置顶]' : ''}${MEMORY_STATUS_TAG[m.status] || ''}[${m.scope}/${m.category}] ${m.title}: ${m.content} (${m.enabled ? '启用' : '停用'})`)
+      // #241: say that rows were left out, and why (not silently).
+      const hidden = caller.kind === 'none' && before > items.length
+        ? `（${MEMORY_UNVERIFIED_TEXT}：另有 ${before - items.length} 条全局记忆或未审条目未列出。）`
+        : ''
+      return { ok: true, content: [lines.join('\n') || '暂无记忆条目。', hidden].filter(Boolean).join('\n'), data: { memories: items } }
+    },
+  })
+
+  reg({
+    name: 'get_memory',
+    description: 'Read one enabled, approved memory in full (else MEMORY_NOT_FOUND). #236: a card session reads its project\'s and its agent\'s only (else MEMORY_SCOPE_DENIED); unknown session: MEMORY_CALLER_UNKNOWN. #241: memory_token as in list_memories (bad: MEMORY_TOKEN_INVALID); neither: a chief memory is MEMORY_CALLER_UNVERIFIED.',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        memory_id: { type: 'string', maxLength: 120, description: 'From the memory index or list_memories.' },
+        memory_token: memoryTokenProperty,
+      },
+      required: ['memory_id'],
+      additionalProperties: false,
+    },
+    async execute(input, run) {
+      const memoryId = String(input?.memory_id || '').trim()
+      if (!memoryId) return { ok: false, content: '读取记忆需要提供 memory_id', error: 'INVALID_INPUT' }
+      const caller = memoryCaller(run, input)
+      if (caller.kind === 'unknown') return refusedToolResult('MEMORY_CALLER_UNKNOWN', '无法从会话识别调用者，记忆未读取。')
+      if (caller.kind === 'invalid') return refusedToolResult('MEMORY_TOKEN_INVALID', `${MEMORY_TOKEN_INVALID_TEXT}记忆未读取。`)
+      const { userId, profile } = run.identity
+      const memory = db.getMemory(userId, profile, db.resolveMemoryId(userId, profile, memoryId))
+      if (!memory || !memory.enabled || memory.status !== 'approved') {
+        return { ok: false, content: `记忆 ${memoryId} 不存在或不可用（停用、待审或已驳回）。`, error: 'MEMORY_NOT_FOUND' }
+      }
+      if (caller.kind === 'none' && !memoryReadableBy(run, caller, memory)) {
+        return refusedToolResult('MEMORY_CALLER_UNVERIFIED', `${MEMORY_UNVERIFIED_TEXT}，不能读取全局记忆 ${memoryId}。总管请传本回合的 memory_token。`)
+      }
+      if (!memoryReadableBy(run, caller, memory)) {
+        return refusedToolResult('MEMORY_SCOPE_DENIED', `#${caller.todo.number} 的会话只能读取本卡所属项目的项目记忆与本卡 Agent 的记忆，${memoryId} 不在此范围。`)
+      }
+      return {
+        ok: true,
+        content: `${memory.id} | [${memory.scope}/${memory.category}] ${memory.title}\n${memory.content}`,
+        data: { memory },
+      }
     },
   })
 
   reg({
     name: 'manage_memory',
-    description: 'Chief super-admin: create, update, pin/unpin, enable/disable, or delete a persistent memory entry.',
+    description: 'Chief super-admin: write / review memories. #236 worker: only pending scope=project rows of its card\'s project (else MEMORY_PROJECT_DENIED / MEMORY_SCOPE_DENIED), own pending rows only; other actions MEMORY_ACTION_DENIED. Reviewer: MEMORY_CALLER_DENIED; unknown session: MEMORY_CALLER_UNKNOWN. #241: no host session id → memory_token required (Chief or build token); bad: MEMORY_TOKEN_INVALID; none: MEMORY_CALLER_UNVERIFIED. #242 rotate_token voids the topic token; the next launch or wake brings a new one. #243 promote copies an approved project memory into a new chief memory; refused: MEMORY_PROMOTE_NOT_PROJECT, MEMORY_PROMOTE_NOT_APPROVED, MEMORY_PROMOTE_REASON_REQUIRED, MEMORY_PROMOTE_REASON_TOO_LONG, MEMORY_ALREADY_PROMOTED.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['upsert', 'delete'], description: 'Action to perform.' },
-        memory_id: { type: 'string', maxLength: 120, description: 'Memory ID (required for delete; optional for upsert to update existing).' },
-        scope: { type: 'string', enum: ['chief', 'project', 'agent'], description: 'Memory scope.' },
-        scope_id: { type: 'string', maxLength: 120, description: 'Target project_id or agent_id when scope is project/agent.' },
-        category: { type: 'string', enum: ['preference', 'convention', 'architecture', 'pitfall', 'decision'], description: 'Memory category.' },
-        title: { type: 'string', maxLength: 160, description: 'Concise memory title (at most 160 characters).' },
-        content: { type: 'string', maxLength: 4000, description: 'Durable fact, preference, convention, or pitfall (at most 4,000 characters).' },
-        pinned: { type: 'boolean', description: 'Pin memory to top of prompt injection.' },
-        enabled: { type: 'boolean', description: 'Whether memory is active.' },
+        action: { type: 'string', enum: ['upsert', 'delete', 'approve', 'reject', 'rotate_token', 'promote'], description: 'approve / reject / rotate_token / promote: Chief only.' },
+        memory_id: { type: 'string', maxLength: 120, description: 'Required for delete / approve / reject / promote.' },
+        reason: { type: 'string', maxLength: 200, description: '#243 promote: required, 1-200 chars.' },
+        scope: { type: 'string', enum: ['chief', 'project', 'agent'] },
+        scope_id: { type: 'string', maxLength: 120 },
+        category: { type: 'string', enum: ['preference', 'convention', 'architecture', 'pitfall', 'decision'] },
+        title: { type: 'string', maxLength: 160 },
+        content: { type: 'string', maxLength: 4000 },
+        pinned: { type: 'boolean' },
+        enabled: { type: 'boolean' },
+        memory_token: memoryTokenProperty,
       },
       required: ['action'],
       additionalProperties: false,
     },
     async execute(input, run) {
       assertAuthority(run, 'canManageMemories', '读写持久记忆')
+      // #236: the identity gate. Only the session id the host set decides; scope_id and the rest are what the
+      // caller asks for, not evidence of who it is.
+      const caller = memoryCaller(run, input)
+      if (caller.kind === 'unknown') return refusedToolResult('MEMORY_CALLER_UNKNOWN', '无法从会话识别调用者（不是本账号的总管、执行或审查会话），记忆未写入。')
+      // #241: fail-closed. Without a session id or a valid token nothing is written, approved or deleted.
+      if (caller.kind === 'invalid') return refusedToolResult('MEMORY_TOKEN_INVALID', `${MEMORY_TOKEN_INVALID_TEXT}记忆未改动。`)
+      if (caller.kind === 'none') return refusedToolResult('MEMORY_CALLER_UNVERIFIED', `${MEMORY_UNVERIFIED_TEXT}，记忆未改动。总管传本话题的 memory_token（会话里最近一次起跑、唤醒或轮换携带包给的那枚），执行会话传本轮提示末尾的 memory_token。`)
+      if (caller.kind === 'reviewer') return refusedToolResult('MEMORY_CALLER_DENIED', `审查会话只读，不能写记忆（#${caller.todo.number}）。`)
+      const isWorker = caller.kind === 'worker'
+      if (input.action === 'rotate_token') {
+        // #242: only the Chief rotates; the new token is not in this answer (it comes with the next launch / wake).
+        if (isWorker) return refusedToolResult('MEMORY_ACTION_DENIED', '执行会话不能换总管记忆令牌。')
+        const { userId, profile } = run.identity
+        db.revokeMemoryTokens(userId, profile, caller.topicId, ['chief'])
+        const line = '总管记忆令牌已作废换新：旧令牌立即失效，新令牌在下一次总管起跑或唤醒时送达；在那之前，在会话里直接发话的回合不能写记忆。'
+        try { db.addTopicMessage(userId, profile, caller.topicId, { kind: 'system', text: line, progressNotice: line }) } catch {}
+        return { ok: true, content: line, data: { rotated: true, topicId: caller.topicId, nextDelivery: 'next_chief_launch' } }
+      }
+      if (input.action === 'promote') {
+        // #243: the one gate into the global layer: an explicit Chief action with a reason, on an approved project
+        // memory, leaving a record (see docs/CAPABILITY-PROMOTION.md).
+        if (isWorker) return refusedToolResult('MEMORY_ACTION_DENIED', '执行会话不能把记忆晋升为全局记忆，晋升由总管 promote。')
+        if (!input.memory_id) return { ok: false, content: '晋升记忆需要提供 memory_id', error: 'INVALID_INPUT' }
+        const reason = String(input.reason ?? '').trim()
+        if (!reason) return refusedToolResult('MEMORY_PROMOTE_REASON_REQUIRED', '晋升为全局记忆必须写 reason（为什么它应成为所有话题的规则），记忆未改动。')
+        if ([...reason].length > MAX_PROMOTE_REASON_CHARS) return refusedToolResult('MEMORY_PROMOTE_REASON_TOO_LONG', `reason 最多 ${MAX_PROMOTE_REASON_CHARS} 字，记忆未改动。`)
+        const { userId, profile } = run.identity
+        const source = db.getMemory(userId, profile, db.resolveMemoryId(userId, profile, input.memory_id))
+        if (!source) return { ok: false, content: `记忆 ${input.memory_id} 不存在`, error: 'MEMORY_NOT_FOUND' }
+        if (source.scope !== 'project') return refusedToolResult('MEMORY_PROMOTE_NOT_PROJECT', `只有项目记忆能晋升为全局记忆，${source.id} 是 scope=${source.scope}，记忆未改动。`)
+        if (source.status !== 'approved') return refusedToolResult('MEMORY_PROMOTE_NOT_APPROVED', `只有已批准的项目记忆能晋升，${source.id} 的状态是 ${source.status}（先 approve），记忆未改动。`)
+        const { memory, already } = await orchestrator.promoteMemory(run, { source, reason, topicId: caller.topicId })
+        if (already) {
+          return refusedToolResult('MEMORY_ALREADY_PROMOTED', `项目记忆 ${source.id} 已晋升过，全局记忆是 ${memory.id}；未再写入。要改内容就 upsert 那条全局记忆。`, { existingId: memory.id })
+        }
+        return {
+          ok: true,
+          content: `已把项目记忆「${source.title}」(${source.id}) 晋升为全局记忆 ${memory.id}；原项目记忆保留不变。`,
+          data: { memory, promotedFrom: source.id },
+        }
+      }
+      if (input.action === 'approve' || input.action === 'reject') {
+        if (isWorker) return refusedToolResult('MEMORY_ACTION_DENIED', '执行会话不能审批记忆，待审条目由总管 approve / reject。')
+        if (!input.memory_id) return { ok: false, content: '审批记忆需要提供 memory_id', error: 'INVALID_INPUT' }
+        const { userId, profile } = run.identity
+        const existing = db.getMemory(userId, profile, db.resolveMemoryId(userId, profile, input.memory_id))
+        if (!existing) return { ok: false, content: `记忆 ${input.memory_id} 不存在`, error: 'MEMORY_NOT_FOUND' }
+        const status = input.action === 'approve' ? 'approved' : 'rejected'
+        const { memory } = await orchestrator.saveMemory(run, { id: existing.id, status })
+        return { ok: true, content: `${status === 'approved' ? '已批准' : '已驳回'}记忆「${memory.title}」(${memory.id})`, data: { memory } }
+      }
       if (input.action === 'delete') {
+        if (isWorker) return refusedToolResult('MEMORY_ACTION_DENIED', '执行会话不能删除记忆。')
         if (!input.memory_id) return { ok: false, content: '删除记忆需要提供 memory_id', error: 'INVALID_INPUT' }
         await orchestrator.removeMemory(run, input.memory_id)
         return { ok: true, content: `已删除记忆 ${input.memory_id}` }
+      }
+      if (isWorker) {
+        const todo = caller.todo
+        const projectId = String(todo.projectId || '')
+        const scope = input.scope || 'project'
+        if (scope !== 'project') return refusedToolResult('MEMORY_SCOPE_DENIED', `执行会话只能写 scope=project 的记忆（#${todo.number} 所属项目），scope=${scope} 被拒。`)
+        if (!projectId) return refusedToolResult('MEMORY_PROJECT_DENIED', `#${todo.number} 没有所属项目，不能写项目记忆。`)
+        if (input.scope_id && input.scope_id !== projectId) return refusedToolResult('MEMORY_PROJECT_DENIED', `执行会话只能写本卡所属项目 ${projectId} 的记忆，scope_id=${input.scope_id} 被拒。`)
+        let existing = null
+        if (input.memory_id) {
+          const { userId, profile } = run.identity
+          existing = db.getMemory(userId, profile, db.resolveMemoryId(userId, profile, input.memory_id))
+          if (!existing || existing.sourceTodoId !== todo.id || existing.status !== 'pending' || existing.scope !== 'project' || existing.scopeId !== projectId) {
+            return refusedToolResult('MEMORY_ACTION_DENIED', `执行会话只能修改本卡写入且仍待审的记忆，${input.memory_id} 不在此范围。`)
+          }
+        }
+        const { memory } = await orchestrator.saveMemory(run, {
+          id: input.memory_id || '',
+          scope: 'project',
+          scopeId: projectId,
+          // An update without category keeps the stored one; a new row defaults to convention.
+          category: input.category || existing?.category || 'convention',
+          title: input.title,
+          content: input.content,
+          pinned: false,
+          enabled: input.enabled,
+          source: 'worker',
+          status: 'pending',
+          sourceTodoId: todo.id,
+        })
+        return {
+          ok: true,
+          content: `已提交待审记忆「${memory.title}」(${memory.id} · project/${memory.category})，总管批准前不会注入任何提示词。`,
+          data: { memory },
+        }
       }
       const { memory } = await orchestrator.saveMemory(run, {
         id: input.memory_id || '',
@@ -1372,16 +1623,16 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
     },
   })
 
-  /* ---------- v0.8.0: Schedules Management Tools (4 tools; 35 MCP tools in all since #214) ---------- */
+  /* ---------- v0.8.0: Schedules Management Tools (4 tools; 36 MCP tools in all since #236) ---------- */
 
   reg({
     name: 'list_schedules',
-    description: 'List all configured recurring or one-shot task schedules (hourly/daily/weekly/once) with next run time and last outcome.',
+    description: 'List schedules with next run and last outcome.',
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
-        project_id: { type: 'string', description: 'Optional project ID filter.' },
+        project_id: { type: 'string' },
       },
       required: [],
       additionalProperties: false,
@@ -1405,20 +1656,20 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'create_schedule',
-    description: 'Create a recurring or one-shot schedule for a Todo so it automatically starts a fresh build at wall-clock time (hourly/daily/weekly/once). Only create when the user explicitly requests a schedule; immediately summarize the saved rule.',
+    description: 'Schedule a todo\'s fresh build at wall-clock time, only when the user asks; then summarize the rule.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        todo_id: { type: 'string', description: 'Target Todo ID to run on schedule (create the Todo first if needed).' },
-        frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'], description: 'Schedule frequency.' },
-        hour: { type: 'integer', description: 'Wall-clock hour 0-23 (for daily/weekly). Defaults to 9.' },
-        minute: { type: 'integer', description: 'Wall-clock minute 0-59 (for hourly/daily/weekly). Defaults to 0.' },
-        weekday: { type: 'integer', description: 'Day of week 0=Sun..6=Sat (for weekly). Defaults to 1 (Mon).' },
-        run_at: { type: 'string', maxLength: 80, description: 'ISO or YYYY-MM-DDTHH:mm wall-clock time (required when frequency=once).' },
-        timezone: { type: 'string', description: 'IANA timezone (e.g. Asia/Shanghai). Defaults to host local timezone.' },
-        agent_id: { type: 'string', maxLength: 120, description: 'Optional Agent ID override; leave empty to follow the Todo assigned agent.' },
-        note: { type: 'string', description: 'Optional concise description of why this schedule exists.' },
+        todo_id: { type: 'string' },
+        frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'] },
+        hour: { type: 'integer', description: '0-23, default 9.' },
+        minute: { type: 'integer', description: '0-59, default 0.' },
+        weekday: { type: 'integer', description: '0=Sun..6=Sat, default 1.' },
+        run_at: { type: 'string', maxLength: 80, description: 'YYYY-MM-DDTHH:mm; required when once.' },
+        timezone: { type: 'string', description: 'IANA; default host.' },
+        agent_id: { type: 'string', maxLength: 120 },
+        note: { type: 'string' },
       },
       required: ['todo_id', 'frequency'],
       additionalProperties: false,
@@ -1450,12 +1701,12 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'update_schedule',
-    description: 'Update an existing schedule rule (frequency, time, timezone, agent override, or enable/pause toggle).',
+    description: 'Update a schedule (frequency, time, timezone, agent, enabled).',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        schedule_id: { type: 'string', description: 'Schedule ID to update.' },
+        schedule_id: { type: 'string' },
         frequency: { type: 'string', enum: ['hourly', 'daily', 'weekly', 'once'] },
         hour: { type: 'integer' },
         minute: { type: 'integer' },
@@ -1492,12 +1743,12 @@ export function registerMcpTools(ctx, { db, orchestrator }) {
 
   reg({
     name: 'delete_schedule',
-    description: 'Delete a recurring or one-shot task schedule.',
+    description: 'Delete a schedule.',
     readOnly: false,
     inputSchema: {
       type: 'object',
       properties: {
-        schedule_id: { type: 'string', description: 'Schedule ID to delete.' },
+        schedule_id: { type: 'string' },
       },
       required: ['schedule_id'],
       additionalProperties: false,

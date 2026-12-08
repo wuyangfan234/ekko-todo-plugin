@@ -181,7 +181,8 @@ test('C1 (#152): MCP read-only tools decouple from getSnapshot and full listTodo
     const rAgents = await tools.get('list_agents').execute({}, RUN)
     assert.equal(rAgents.ok, true)
 
-    const rCfg = await tools.get('get_system_config').execute({}, RUN)
+    // #241: the Chief reads the config with its turn's memory token (data.memories is caller-gated).
+    const rCfg = await tools.get('get_system_config').execute({ memory_token: db.issueMemoryToken(U, PF, 'chief', topic.id) }, RUN)
     assert.equal(rCfg.ok, true)
 
     const rTodos = await tools.get('list_todos').execute({}, RUN)

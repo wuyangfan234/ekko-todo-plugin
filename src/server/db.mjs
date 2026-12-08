@@ -3,9 +3,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_AGENT_TURNS } from '../shared/turn-budget.mjs'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { normalizeCooldownMinutes, normalizeModelConfigs, normalizeQuotaCooldownMinutes } from './failover.mjs'
 import { createSearchEngine } from './search.mjs'
+import { MEMORY_TOKEN_KIND_BY_PREFIX, MEMORY_TOKEN_PREFIXES, MEMORY_TOKEN_SHAPE } from './memory-token.mjs'
 import { coldPayloadText, countHumanChief, decodeColdRow, ensureRetentionSchema, isTopicAdoptKey, migrateTopicAdoptKeys, readLastRetentionRun, runRetention as runRetentionOnDb } from './retention.mjs'
 import { matchesQuery, normalizeSearchQuery } from '../shared/search-text.mjs'
 import { DEFAULT_QUOTA_PROVIDERS, maskSecret } from './quota-engine.mjs'
@@ -76,6 +77,13 @@ function cleanClientNonce(value) {
   const text = String(value || '')
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(text) ? text : ''
 }
+
+/** #236: review states of a memory row. Only 'approved' rows are injected into prompts. */
+export const MEMORY_STATUSES = ['approved', 'pending', 'rejected']
+
+// #241: tokens are verified by sha256 (memory_tokens.token_hash); #242: a chief row also keeps its value
+// (token_value) so the topic's stable token can be handed out again; build / review rows keep the hash only.
+const hashMemoryToken = token => createHash('sha256').update(String(token)).digest()
 
 function ensureColumn(db, table, column, definition) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
@@ -333,6 +341,8 @@ export function createDatabase(dataDir, options = {}) {
       pinned INTEGER NOT NULL DEFAULT 0,
       enabled INTEGER NOT NULL DEFAULT 1,
       source TEXT NOT NULL DEFAULT 'user',
+      status TEXT NOT NULL DEFAULT 'approved',
+      source_todo_id TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -454,6 +464,30 @@ export function createDatabase(dataDir, options = {}) {
       resumed_at INTEGER NOT NULL DEFAULT 0
     );
 
+    -- #247: the wake ledger. wake_log says whether a wake was sent (dedupe key); this table says whether the Chief
+    -- turn it started ended with a conclusion. One row per wake key: pending before the turn starts, settled when a
+    -- turn that carried it replied, abandoned when automatic recovery gave up (or a person took over).
+    CREATE TABLE IF NOT EXISTS wake_deliveries (
+      wake_key TEXT PRIMARY KEY,
+      todo_id TEXT NOT NULL,
+      topic_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      profile TEXT NOT NULL,
+      session_id TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '',
+      phase TEXT NOT NULL DEFAULT '',
+      gate_kind TEXT NOT NULL DEFAULT '',
+      wake_text TEXT NOT NULL DEFAULT '',
+      attempt INTEGER NOT NULL DEFAULT 1,
+      state TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL,
+      launched_at INTEGER NOT NULL,
+      settled_at INTEGER NOT NULL DEFAULT 0,
+      resumed_at INTEGER NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_wake_deliveries_state ON wake_deliveries(user_id, profile, state);
+
     -- #215: the library (档案). Plans and text deliverables of the agents, archived by time. One row per card and
     -- kind (partial unique index below, cards only), updated in place; never part of the board snapshot and never
     -- touched by retention. text is capped at DOCUMENT_MAX_CHARS (truncated = 1 when it was cut).
@@ -480,6 +514,19 @@ export function createDatabase(dataDir, options = {}) {
     CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_agents_scope ON agents(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(user_id, profile, pinned DESC, updated_at DESC);
+
+    -- #241: memory capability tokens (sha256 only; see MEMORY_TOKEN_PREFIXES). One row per (kind, owner).
+    CREATE TABLE IF NOT EXISTS memory_tokens (
+      kind TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      profile TEXT NOT NULL,
+      token_hash BLOB NOT NULL,
+      -- #242: the chief token itself ('' for build / review), so the topic's one stable token can be handed out again.
+      token_value TEXT NOT NULL DEFAULT '',
+      issued_at INTEGER NOT NULL,
+      PRIMARY KEY (kind, owner_id)
+    );
     CREATE INDEX IF NOT EXISTS idx_topics_scope ON topics(user_id, profile, pinned DESC, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_todos_scope ON todos(user_id, profile, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_topic_msgs ON topic_messages(topic_id, created_at ASC);
@@ -487,6 +534,8 @@ export function createDatabase(dataDir, options = {}) {
 
   // Safe incremental column migrations (v0.1.0 / v0.2.0 -> v0.3.0)
   ensureColumn(db, 'settings', 'chief_authority_json', "TEXT NOT NULL DEFAULT '{}'")
+  // #242: a memory_tokens table made by #241 has no token_value; its chief rows (hash only) are re-minted once.
+  ensureColumn(db, 'memory_tokens', 'token_value', "TEXT NOT NULL DEFAULT ''")
   // #215: directory relative image paths of a document are resolved against ('' = none). A table made by an
   // earlier build of #215 gets the column with ''.
   ensureColumn(db, 'documents', 'base_dir', "TEXT NOT NULL DEFAULT ''")
@@ -505,6 +554,18 @@ export function createDatabase(dataDir, options = {}) {
   ensureColumn(db, 'agents', 'approval_policy', "TEXT NOT NULL DEFAULT 'on-request'")
   ensureColumn(db, 'agents', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'workspace-write'")
   ensureColumn(db, 'agents', 'memory_enabled', 'INTEGER NOT NULL DEFAULT 1')
+  // #236: review state of a memory (approved / pending / rejected) and the card a worker wrote it from. Rows of an
+  // older database get 'approved' and '' (ADD COLUMN fills the default; a second start finds the column and writes
+  // nothing). Only approved rows enter a prompt (listMemories onlyEnabled).
+  ensureColumn(db, 'memories', 'status', "TEXT NOT NULL DEFAULT 'approved'")
+  ensureColumn(db, 'memories', 'source_todo_id', "TEXT NOT NULL DEFAULT ''")
+  // #243: a chief memory made by manage_memory action=promote points back at its source. promoted_from = id of the
+  // project memory it was promoted from ('' = not promoted), promote_reason = the reason given (≤200 chars),
+  // promoted_by = id of the topic whose Chief promoted it, promoted_at = epoch ms. Older rows: '' / 0.
+  ensureColumn(db, 'memories', 'promoted_from', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(db, 'memories', 'promote_reason', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(db, 'memories', 'promoted_by', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(db, 'memories', 'promoted_at', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(db, 'agents', 'max_turns', 'INTEGER NOT NULL DEFAULT 500')
   // #212: minutes a failed model config is skipped (0..1440, 0 = no cooldown); existing rows get 60 (as before).
   ensureColumn(db, 'agents', 'model_cooldown_minutes', 'INTEGER NOT NULL DEFAULT 60')
@@ -1003,6 +1064,15 @@ export function createDatabase(dataDir, options = {}) {
       pinned: Boolean(row.pinned),
       enabled: Boolean(row.enabled),
       source: row.source || 'user',
+      status: MEMORY_STATUSES.includes(row.status) ? row.status : 'approved',
+      sourceTodoId: row.source_todo_id || '',
+      // #243: only on a promoted row, so every other memory keeps its shape.
+      ...(row.promoted_from ? {
+        promotedFrom: row.promoted_from,
+        promoteReason: row.promote_reason || '',
+        promotedBy: row.promoted_by || '',
+        promotedAt: Number(row.promoted_at || 0),
+      } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }
@@ -1715,7 +1785,9 @@ export function createDatabase(dataDir, options = {}) {
     if (filter.scope && filter.scope !== 'all') { sql += ' AND scope = ?'; params.push(filter.scope) }
     if (filter.scopeId !== undefined && filter.scopeId !== null && filter.scopeId !== '') { sql += ' AND scope_id = ?'; params.push(filter.scopeId) }
     if (filter.category && filter.category !== 'all') { sql += ' AND category = ?'; params.push(filter.category) }
-    if (filter.onlyEnabled) { sql += ' AND enabled = 1' }
+    if (filter.status && filter.status !== 'all') { sql += ' AND status = ?'; params.push(filter.status) }
+    // #236: what goes into a prompt: enabled and approved (a pending or rejected row never does).
+    if (filter.onlyEnabled) { sql += " AND enabled = 1 AND status = 'approved'" }
     sql += ' ORDER BY pinned DESC, updated_at DESC'
     let rows = db.prepare(sql).all(...params).map(mapMemory)
     if (filter.query && normalizeSearchQuery(filter.query)) {
@@ -1773,20 +1845,55 @@ export function createDatabase(dataDir, options = {}) {
     if (!title.trim() || !content.trim()) throw new Error('Memory title and content are required')
     const pinned = input.pinned !== undefined ? Boolean(input.pinned) : Boolean(existing?.pinned)
     const enabled = input.enabled !== undefined ? Boolean(input.enabled) : (existing ? existing.enabled : true)
-    const source = ['user', 'chief', 'host-import'].includes(input.source) ? input.source : (existing?.source || 'user')
+    const source = ['user', 'chief', 'host-import', 'worker'].includes(input.source) ? input.source : (existing?.source || 'user')
+    // #236: a call without status keeps the stored one (saving a pending row does not approve it); a new row
+    // without status is approved (user / Chief writes, as before).
+    const status = MEMORY_STATUSES.includes(input.status) ? input.status : (existing?.status || 'approved')
+    const sourceTodoId = input.sourceTodoId != null
+      ? assertMaxLength('sourceTodoId', String(input.sourceTodoId).trim(), MAX_AGENT_REF_CHARS)
+      : String(existing?.sourceTodoId ?? '')
 
     if (existing) {
       db.prepare(`
-        UPDATE memories SET scope=?, scope_id=?, category=?, title=?, content=?, pinned=?, enabled=?, source=?, updated_at=?
+        UPDATE memories SET scope=?, scope_id=?, category=?, title=?, content=?, pinned=?, enabled=?, source=?, status=?, source_todo_id=?, updated_at=?
         WHERE id=? AND user_id=? AND profile=?
-      `).run(scope, scopeId, category, title, content, pinned ? 1 : 0, enabled ? 1 : 0, source, ts, id, userId, profile)
+      `).run(scope, scopeId, category, title, content, pinned ? 1 : 0, enabled ? 1 : 0, source, status, sourceTodoId, ts, id, userId, profile)
     } else {
       db.prepare(`
-        INSERT INTO memories (id, user_id, profile, scope, scope_id, category, title, content, pinned, enabled, source, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, userId, profile, scope, scopeId, category, title, content, pinned ? 1 : 0, enabled ? 1 : 0, source, ts, ts)
+        INSERT INTO memories (id, user_id, profile, scope, scope_id, category, title, content, pinned, enabled, source, status, source_todo_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, userId, profile, scope, scopeId, category, title, content, pinned ? 1 : 0, enabled ? 1 : 0, source, status, sourceTodoId, ts, ts)
     }
     return getMemory(userId, profile, id)
+  }
+
+  /**
+   * #243: the chief memory promoted from project memory `sourceId`, or null. Only a row that still exists counts:
+   * once the promoted row is deleted the source can be promoted again.
+   */
+  function findPromotedMemory(userId, profile, sourceId) {
+    return mapMemory(db.prepare("SELECT * FROM memories WHERE user_id = ? AND profile = ? AND promoted_from = ? AND scope = 'chief' ORDER BY created_at ASC LIMIT 1").get(userId, profile, String(sourceId || '')))
+  }
+
+  /**
+   * #243: write the chief memory promoted from `source` (a mapped project memory, already checked by the caller to
+   * be scope=project and status=approved). A new row: scope chief, same category / title / content, approved,
+   * enabled, not pinned, source 'chief', source_todo_id of the source, and the promotion record. The source row is
+   * not touched. Inside one transaction with the "already promoted" check: a second promotion of the same source
+   * answers { memory: <existing>, already: true } and writes nothing.
+   */
+  function promoteMemory(userId, profile, { source, reason, promotedBy }) {
+    return transaction(() => {
+      const existing = findPromotedMemory(userId, profile, source.id)
+      if (existing) return { memory: existing, already: true }
+      const ts = nowMs()
+      const id = `mem-${randomUUID().slice(0, 8)}`
+      db.prepare(`
+        INSERT INTO memories (id, user_id, profile, scope, scope_id, category, title, content, pinned, enabled, source, status, source_todo_id, promoted_from, promote_reason, promoted_by, promoted_at, created_at, updated_at)
+        VALUES (?, ?, ?, 'chief', '', ?, ?, ?, 0, 1, 'chief', 'approved', ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, userId, profile, source.category, source.title, source.content, String(source.sourceTodoId || ''), source.id, String(reason), String(promotedBy || ''), ts, ts, ts)
+      return { memory: getMemory(userId, profile, id), already: false }
+    })
   }
 
   function deleteMemory(userId, profile, id) {
@@ -2059,6 +2166,7 @@ export function createDatabase(dataDir, options = {}) {
       db.prepare('DELETE FROM schedules WHERE user_id = ? AND profile = ? AND todo_id = ?').run(userId, profile, todoId)
       db.prepare("UPDATE topic_messages SET question_todo_id = '' WHERE user_id = ? AND profile = ? AND question_todo_id = ?").run(userId, profile, todoId)
       const res = db.prepare('DELETE FROM todos WHERE id = ? AND user_id = ? AND profile = ?').run(todoId, userId, profile)
+      db.prepare("DELETE FROM memory_tokens WHERE kind IN ('build', 'review') AND owner_id = ? AND user_id = ? AND profile = ?").run(todoId, userId, profile)
       db.exec('COMMIT')
       return Number(res.changes || 0)
     } catch (err) {
@@ -2299,6 +2407,8 @@ export function createDatabase(dataDir, options = {}) {
       patch.lastDigestAt !== undefined ? Number(patch.lastDigestAt) : cur.lastDigestAt,
       nextUpdatedAt, id, userId, profile,
     )
+    // #241: an archived topic has no Chief turn; its memory token ends.
+    if (patch.archived) revokeMemoryTokens(userId, profile, id, ['chief'])
     return getTopic(userId, profile, id)
   }
 
@@ -2306,6 +2416,59 @@ export function createDatabase(dataDir, options = {}) {
     db.prepare('DELETE FROM topic_queue WHERE topic_id = ? AND user_id = ? AND profile = ?').run(id, userId, profile)
     db.prepare('DELETE FROM todo_watches WHERE topic_id = ? AND user_id = ? AND profile = ?').run(id, userId, profile)
     db.prepare('DELETE FROM topics WHERE id = ? AND user_id = ? AND profile = ?').run(id, userId, profile)
+    revokeMemoryTokens(userId, profile, id, ['chief'])
+  }
+
+  /**
+   * #241: the token of `kind` for `ownerId` (topic id for chief, todo id for build / review).
+   * build / review: a new one every call; it replaces the old one (one round, one token).
+   * #242 chief: stable per topic. The token of the topic's row is handed out again as long as the row is of this
+   * account / profile and holds its value (token_value, kept for chief rows only); a new one is minted only when
+   * there is none: first launch, after rotate (revokeMemoryTokens), a leak found in a worker prompt, archive or
+   * delete, or a row from #241 that kept only the hash.
+   */
+  function issueMemoryToken(userId, profile, kind, ownerId) {
+    const prefix = MEMORY_TOKEN_PREFIXES[kind]
+    const owner = String(ownerId || '')
+    if (!prefix || !/^[A-Za-z0-9_-]{1,120}$/.test(owner)) throw new Error(`memory token: bad kind or owner (${kind})`)
+    if (kind === 'chief') {
+      const row = db.prepare('SELECT user_id, profile, token_hash, token_value FROM memory_tokens WHERE kind = ? AND owner_id = ?').get(kind, owner)
+      const kept = String(row?.token_value || '')
+      if (row && row.user_id === userId && row.profile === profile && kept) {
+        const stored = Buffer.from(row.token_hash)
+        const given = hashMemoryToken(kept)
+        if (stored.length === given.length && timingSafeEqual(stored, given)) return kept
+      }
+    }
+    const token = `${prefix}.${owner}.${randomBytes(16).toString('hex')}`
+    db.prepare(`INSERT INTO memory_tokens (kind, owner_id, user_id, profile, token_hash, token_value, issued_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(kind, owner_id) DO UPDATE SET user_id = excluded.user_id, profile = excluded.profile, token_hash = excluded.token_hash, token_value = excluded.token_value, issued_at = excluded.issued_at`)
+      .run(kind, owner, userId, profile, hashMemoryToken(token), kind === 'chief' ? token : '', nowMs())
+    return token
+  }
+
+  /**
+   * #241: which (kind, owner) a presented token stands for, or null: wrong shape, no row, another account /
+   * profile, or a hash that does not match (constant-time compare). Whether the owner is still live (card phase,
+   * topic not archived) is checked by the caller.
+   */
+  function verifyMemoryToken(userId, profile, token) {
+    const m = MEMORY_TOKEN_SHAPE.exec(String(token || ''))
+    if (!m) return null
+    const kind = MEMORY_TOKEN_KIND_BY_PREFIX[m[1]]
+    const row = db.prepare('SELECT user_id, profile, token_hash FROM memory_tokens WHERE kind = ? AND owner_id = ?').get(kind, m[2])
+    if (!row || row.user_id !== userId || row.profile !== profile) return null
+    const stored = Buffer.from(row.token_hash)
+    const given = hashMemoryToken(token)
+    if (stored.length !== given.length || !timingSafeEqual(stored, given)) return null
+    return { kind, ownerId: m[2] }
+  }
+
+  /** #241: drop the tokens of `ownerId` (all kinds, or only `kinds`). */
+  function revokeMemoryTokens(userId, profile, ownerId, kinds = Object.keys(MEMORY_TOKEN_PREFIXES)) {
+    for (const kind of kinds) {
+      db.prepare('DELETE FROM memory_tokens WHERE kind = ? AND owner_id = ? AND user_id = ? AND profile = ?').run(kind, String(ownerId || ''), userId, profile)
+    }
   }
 
   function mapQueueRow(row) {
@@ -3351,6 +3514,13 @@ export function createDatabase(dataDir, options = {}) {
       nextLastError,
       nextRev, ts, id, userId, profile,
     )
+    // #241: a card that leaves `building` / `reviewing` (gate, failure, cancel, done, closed) ends the token of
+    // that round. The token check looks at the phase as well; this keeps the table to live cards.
+    if (patch.phase !== undefined) {
+      const phase = String(patch.phase)
+      const drop = [...(phase !== 'building' ? ['build'] : []), ...(phase !== 'reviewing' ? ['review'] : [])]
+      if (drop.length) revokeMemoryTokens(userId, profile, id, drop)
+    }
     return getTodo(userId, profile, id)
   }
 
@@ -3519,6 +3689,98 @@ export function createDatabase(dataDir, options = {}) {
 
   function deletePendingSettle(todoId) {
     return Number(db.prepare('DELETE FROM pending_settles WHERE todo_id = ?').run(todoId).changes || 0) > 0
+  }
+
+  // ── #247: the wake ledger (wake_deliveries) ─────────────────────────────────────────────────────────────
+  const WAKE_DELIVERY_STATES = new Set(['pending', 'settled', 'abandoned'])
+  function mapWakeDelivery(r) {
+    return r ? {
+      wakeKey: r.wake_key, todoId: r.todo_id, topicId: r.topic_id, userId: r.user_id, profile: r.profile,
+      sessionId: r.session_id, reason: r.reason, phase: r.phase, gateKind: r.gate_kind, text: r.wake_text,
+      attempt: Number(r.attempt || 0), state: r.state, note: r.note,
+      createdAt: Number(r.created_at || 0), launchedAt: Number(r.launched_at || 0),
+      settledAt: Number(r.settled_at || 0), resumedAt: Number(r.resumed_at || 0),
+    } : null
+  }
+
+  function getWakeDelivery(wakeKey) {
+    return mapWakeDelivery(db.prepare('SELECT * FROM wake_deliveries WHERE wake_key = ?').get(String(wakeKey || '')))
+  }
+
+  // Before a wake turn starts (or its wake is queued): a new key gets attempt 1; a key sent again (a retry or a
+  // ledger resume) keeps created_at, counts the attempt and is pending again.
+  function upsertWakeDelivery(userId, profile, wake, { sessionId = '', at = nowMs() } = {}) {
+    const key = String(wake?.wakeKey || '')
+    if (!key) return null
+    const cur = getWakeDelivery(key)
+    if (cur) {
+      db.prepare(`UPDATE wake_deliveries SET attempt = attempt + 1, state = 'pending', session_id = ?, launched_at = ?, settled_at = 0,
+        wake_text = CASE WHEN ? <> '' THEN ? ELSE wake_text END, note = '' WHERE wake_key = ?`)
+        .run(String(sessionId), at, String(wake.text || ''), String(wake.text || ''), key)
+    } else {
+      db.prepare(`INSERT INTO wake_deliveries (wake_key, todo_id, topic_id, user_id, profile, session_id, reason, phase, gate_kind, wake_text, attempt, state, created_at, launched_at, settled_at, resumed_at, note)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?, 0, 0, '')`)
+        .run(key, String(wake.todoId || ''), String(wake.topicId || ''), String(userId), profile, String(sessionId), String(wake.reason || ''),
+          String(wake.phase || ''), String(wake.gateKind || ''), String(wake.text || ''), at, at)
+    }
+    return getWakeDelivery(key)
+  }
+
+  // A queued wake (or a failover retry) is being launched now: session and launch time move, the state stays.
+  function markWakeDeliveriesLaunched(wakeKeys, sessionId = '', at = nowMs()) {
+    let n = 0
+    for (const key of wakeKeys || []) {
+      n += Number(db.prepare("UPDATE wake_deliveries SET session_id = ?, launched_at = ? WHERE wake_key = ? AND state = 'pending'")
+        .run(String(sessionId), at, String(key)).changes || 0)
+    }
+    return n
+  }
+
+  // Ends pending rows (state settled | abandoned) or only writes a note on them (state pending). Rows already
+  // settled or abandoned are left as they are.
+  function settleWakeDeliveries(wakeKeys, state, note = '', at = nowMs()) {
+    if (!WAKE_DELIVERY_STATES.has(state)) throw new Error(`Unknown wake delivery state: ${state}`)
+    let n = 0
+    for (const key of wakeKeys || []) {
+      const res = state === 'pending'
+        ? db.prepare("UPDATE wake_deliveries SET note = ? WHERE wake_key = ? AND state = 'pending'").run(String(note).slice(0, 300), String(key))
+        : db.prepare("UPDATE wake_deliveries SET state = ?, settled_at = ?, note = ? WHERE wake_key = ? AND state = 'pending'").run(state, at, String(note).slice(0, 300), String(key))
+      n += Number(res.changes || 0)
+    }
+    return n
+  }
+
+  function listPendingWakeDeliveries(userId, profile, { topicId = '', todoId = '' } = {}) {
+    const where = ["user_id = ?", 'profile = ?', "state = 'pending'"]
+    const args = [String(userId), profile]
+    if (topicId) { where.push('topic_id = ?'); args.push(String(topicId)) }
+    if (todoId) { where.push('todo_id = ?'); args.push(String(todoId)) }
+    return db.prepare(`SELECT * FROM wake_deliveries WHERE ${where.join(' AND ')} ORDER BY created_at ASC, wake_key ASC`).all(...args).map(mapWakeDelivery)
+  }
+
+  // Pending rows of one topic or card of one identity (#249: partitioned by run.identity like every other read).
+  function listPendingWakeDeliveriesAny(userId, profile, { topicId = '', todoId = '' } = {}) {
+    if (topicId) return db.prepare("SELECT * FROM wake_deliveries WHERE user_id = ? AND profile = ? AND topic_id = ? AND state = 'pending'").all(String(userId), String(profile), String(topicId)).map(mapWakeDelivery)
+    if (todoId) return db.prepare("SELECT * FROM wake_deliveries WHERE user_id = ? AND profile = ? AND todo_id = ? AND state = 'pending'").all(String(userId), String(profile), String(todoId)).map(mapWakeDelivery)
+    return []
+  }
+
+  // Claim one ledger resume: only when no resume of this key started within `windowMs` (reload storm, two live
+  // instances). Does not count the attempt (the delivery that follows does, see upsertWakeDelivery).
+  function claimWakeDeliveryResume(wakeKey, windowMs, at = nowMs()) {
+    const res = db.prepare("UPDATE wake_deliveries SET resumed_at = ? WHERE wake_key = ? AND state = 'pending' AND resumed_at <= ?")
+      .run(at, String(wakeKey), at - windowMs)
+    return Number(res.changes || 0) > 0 ? getWakeDelivery(wakeKey) : null
+  }
+
+  // A resume cut off by a reload storm gives its attempt back.
+  function refundWakeDeliveryAttempt(wakeKey) {
+    return Number(db.prepare('UPDATE wake_deliveries SET attempt = MAX(1, attempt - 1), resumed_at = 0 WHERE wake_key = ?').run(String(wakeKey)).changes || 0) > 0
+  }
+
+  // Ended rows older than `before` go (pending rows never: the resume decides about them).
+  function pruneWakeDeliveries(before) {
+    return Number(db.prepare("DELETE FROM wake_deliveries WHERE state <> 'pending' AND MAX(launched_at, settled_at) < ?").run(Number(before) || 0).changes || 0)
   }
 
   function countActiveBuilds(userId, profile) {
@@ -3980,6 +4242,9 @@ export function createDatabase(dataDir, options = {}) {
     listMemories,
     getMemory,
     upsertMemory,
+    findPromotedMemory,
+    promoteMemory,
+    resolveMemoryId,
     deleteMemory,
     upsertDocument,
     listDocumentsPage,
@@ -4031,6 +4296,9 @@ export function createDatabase(dataDir, options = {}) {
     getTodo,
     findTodoBySessionId,
     findTopicBySessionId,
+    issueMemoryToken,
+    verifyMemoryToken,
+    revokeMemoryTokens,
     listActiveRuntimeItems,
     setTopicChiefIdle,
     setTopicChiefContext,
@@ -4055,6 +4323,15 @@ export function createDatabase(dataDir, options = {}) {
     claimPendingSettleResume,
     refundPendingSettleAttempt,
     deletePendingSettle,
+    getWakeDelivery,
+    upsertWakeDelivery,
+    markWakeDeliveriesLaunched,
+    settleWakeDeliveries,
+    listPendingWakeDeliveries,
+    listPendingWakeDeliveriesAny,
+    claimWakeDeliveryResume,
+    refundWakeDeliveryAttempt,
+    pruneWakeDeliveries,
     hasWakeKey,
     transaction,
     countActiveBuilds,

@@ -30,7 +30,7 @@ export function computeStateFingerprint(s) {
     s.archivedTodosTotal,
     s.projects?.map(p => `${p.id}:${p.updatedAt}:${p.displayName || ''}:${(p.avatar || '').length}:${p.accent}`),
     s.agents?.map(a => `${a.id}:${a.updatedAt}:${a.roleLabel || ''}:${a.avatar || ''}:${a.maxTurns}:${a.modelConfigs?.length}:${a.cooldowns?.length || 0}`),
-    s.memories?.map(m => `${m.id}:${m.updatedAt}:${m.enabled}:${m.pinned}`),
+    s.memories?.map(m => `${m.id}:${m.updatedAt}:${m.enabled}:${m.pinned}:${m.status || ''}`),
     // Every scalar topic field takes part: since v0.9.11 settings such as autopilot, project or model config no
     // longer bump updatedAt, so listing fields by hand made those changes invisible (AUTO switch looked dead).
     s.topics?.map(t => [

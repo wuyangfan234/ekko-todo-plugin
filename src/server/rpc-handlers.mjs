@@ -1,5 +1,7 @@
 import { registerRpc as registerContractRpc, validateModel } from '../../sdk/harness/contracts.mjs'
+import { statSync } from 'node:fs'
 import { readLocalFile } from './local-file.mjs'
+import { listWorktreeSkills } from './orchestrator.mjs'
 
 // #158: an RPC that ends with an abort is logged by the host as a bare "This operation was aborted" (no RPC
 // name, topic, session or run). Each handler is wrapped so the plugin records it with those ids first; the
@@ -41,6 +43,21 @@ export function createHeldReplyTraceStore() {
     },
     clear() { scopes.clear() },
   }
+}
+
+// #240: the skills of one card's worktree for the drawer (read-only). The card is read through getTodoDetail, so
+// run.identity scoping and "Todo not found" are the existing ones; the scan is listWorktreeSkills (#235). A missing
+// worktree (never created, or removed after merge / cleanup) is reported as worktreePresent: false, never as an
+// empty skill list.
+export async function listCardSkills(orchestrator, run, { todoId }) {
+  const detail = await orchestrator.getTodoDetail(run, { todoId })
+  const worktreePath = String(detail?.todo?.worktreePath || '')
+  let worktreePresent = false
+  if (worktreePath) try { worktreePresent = statSync(worktreePath).isDirectory() } catch {}
+  const skills = worktreePresent
+    ? listWorktreeSkills(worktreePath).map(s => ({ ...s, path: `.agents/skills/${s.dir}/SKILL.md` }))
+    : []
+  return { todoId: String(detail?.todoId || todoId), worktreePath, worktreePresent, skills }
 }
 
 export function registerAllRpcs(ctx, contract, orchestrator, heldTrace = createHeldReplyTraceStore()) {
@@ -106,6 +123,7 @@ export function registerAllRpcs(ctx, contract, orchestrator, heldTrace = createH
     registerRpc(ctx, contract, 'quick-configure-chief', async (input, run) => orchestrator.quickConfigureChief(run, input)),
     registerRpc(ctx, contract, 'save-memory', async (input, run) => (await orchestrator.saveMemory(run, input)).state),
     registerRpc(ctx, contract, 'delete-memory', async (input, run) => orchestrator.removeMemory(run, input.id)),
+    registerRpc(ctx, contract, 'list-card-skills', async (input, run) => listCardSkills(orchestrator, run, input)),
     registerRpc(ctx, contract, 'create-topic', async (input, run) => (await orchestrator.createTopic(run, input || {})).state),
     registerRpc(ctx, contract, 'update-topic', async (input, run) => orchestrator.updateTopicMeta(run, input)),
     registerRpc(ctx, contract, 'clear-topic-waiting', async (input, run) => orchestrator.markBriefWaitingDone(run, input)),

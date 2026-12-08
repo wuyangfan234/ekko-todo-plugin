@@ -132,8 +132,10 @@ test('v0.9.1: Chief busy-poll (sleep / direct sqlite reads) is warned once then 
 
 test('v0.9.1: Chief prompt forbids busy-waiting and tells the Chief to end its turn after dispatch', () => {
   const src = readFileSync(new URL('../src/server/prompts.mjs', import.meta.url), 'utf8')
-  assert.match(src, /NEVER busy-wait/)
-  assert.match(src, /END your turn/)
+  // #238 R6: same rule without capitals.
+  assert.match(src, /不 sleep、不轮询、不读 Ekko ToDo 的 SQLite/)
+  assert.match(src, /简报后结束本轮（忙等会被检测并停轮）/)
+  assert.doesNotMatch(src, /NEVER busy-wait|END your turn/)
   assert.equal(typeof buildChiefInstructions, 'function')
 })
 

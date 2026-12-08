@@ -563,7 +563,7 @@ test('#192 prompts: AUTO wakes for a card marked acceptanceMissing say to add th
 test('#192 contract: the five tools describe the checklist; tool count unchanged; review prompt and assertMergeAllowed untouched by #192', () => {
   const contract = JSON.parse(readFileSync(new URL('../contracts/plugin.json', import.meta.url), 'utf8'))
   for (const name of ['create_todo', 'update_todo', 'complete_todo', 'merge_build', 'get_todo_detail']) assert.match(contract.tools[name].description, /#192/, name)
-  assert.equal(Object.keys(contract.tools).length, 35)
+  assert.equal(Object.keys(contract.tools).length, 36)
   const src = readFileSync(new URL('../src/server/orchestrator.mjs', import.meta.url), 'utf8')
   const gate = src.slice(src.indexOf('function assertMergeAllowed('), src.indexOf('function assertMergeAllowed(') + 2600)
   assert.doesNotMatch(gate.slice(0, gate.indexOf('\n  }\n') + 4), /acceptanceGate|acceptanceResults|cardAcceptance|judgeAcceptance/)

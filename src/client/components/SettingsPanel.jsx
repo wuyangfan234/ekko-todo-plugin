@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as Tabs from '@radix-ui/react-tabs'
 import { recentMemoryIds } from '../memory-notice.js'
+import { MEMORY_STATUS_BADGE, MEMORY_STATUS_FILTERS, filterMemoriesByStatus, memoryReviewOutcome, memoryStatusCounts, memoryStatusNote, memoryStatusOf } from '../memory-review.js'
 import * as Switch from '@radix-ui/react-switch'
 import * as Slider from '@radix-ui/react-slider'
 import * as Collapsible from '@radix-ui/react-collapsible'
@@ -326,6 +327,7 @@ export function SettingsContent({
   onQuickConfigureChief,
   onSaveMemory,
   onDeleteMemory,
+  onReviewMemory,
   onFetchModelCatalog,
   onFetchHostMemory,
   onFetchHostCapabilities,
@@ -411,6 +413,10 @@ export function SettingsContent({
   const [retention, setRetention] = useState(null)
   const [retentionError, setRetentionError] = useState('')
   const [memScopeFilter, setMemScopeFilter] = useState('all')
+  // #240: status filter of the memory library and the per-row review call / result (judged on the returned snapshot).
+  const [memStatusFilter, setMemStatusFilter] = useState('all')
+  const [memReviewing, setMemReviewing] = useState({})
+  const [memReviewNotes, setMemReviewNotes] = useState({})
   const [memSearch, setMemSearch] = useState('')
   const [editingMemory, setEditingMemory] = useState(null)
 
@@ -564,6 +570,24 @@ export function SettingsContent({
       return true
     })
   }, [state.memories, memScopeFilter, memSearch])
+  const memStatusCounts = memoryStatusCounts(filteredMemories)
+  const shownMemories = filterMemoriesByStatus(filteredMemories, memStatusFilter)
+
+  const reviewMemory = async (mem, status) => {
+    if (!onReviewMemory || memReviewing[mem.id]) return
+    setMemReviewing(prev => ({ ...prev, [mem.id]: status }))
+    setMemReviewNotes(prev => { const next = { ...prev }; delete next[mem.id]; return next })
+    let outcome
+    try {
+      const next = await onReviewMemory(mem.id, status)
+      outcome = memoryReviewOutcome(next, mem.id, status, mem.title)
+    } catch (err) {
+      outcome = { ok: false, text: `「${mem.title}」没有写入：${String(err?.message || err).slice(0, 200)}` }
+    } finally {
+      setMemReviewing(prev => { const next = { ...prev }; delete next[mem.id]; return next })
+    }
+    setMemReviewNotes(prev => ({ ...prev, [mem.id]: outcome }))
+  }
 
   const auth = state.settings?.chiefAuthority || {}
   const workers = (state.agents || []).filter(a => a.role !== 'chief')
@@ -1102,6 +1126,23 @@ export function SettingsContent({
             </button>
           </div>
 
+          <div className="ot-mem-filter-row" data-testid="memory-status-filter">
+            <div className="ot-seg" role="group" aria-label="按审核状态筛选">
+              {MEMORY_STATUS_FILTERS.map(([st, lbl]) => (
+                <button
+                  key={st}
+                  type="button"
+                  className={`ot-seg-btn ${memStatusFilter === st ? 'is-active' : ''}`}
+                  aria-pressed={memStatusFilter === st}
+                  data-testid={`memory-status-filter-${st}`}
+                  onClick={() => setMemStatusFilter(st)}
+                >
+                  {lbl} {memStatusCounts[st]}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <div className="ot-seg">
               {[
@@ -1224,13 +1265,18 @@ export function SettingsContent({
             </div>
           )}
 
-          {filteredMemories.length === 0 ? (
-            <div style={{ padding: '12px 0', textAlign: 'center', fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}>
-              暂无记忆
+          {Object.entries(memReviewNotes).filter(([id]) => !shownMemories.some(m => m.id === id)).map(([id, note]) => (
+            <div key={id} className={`ot-mem-review-msg ${note.ok ? 'is-ok' : 'is-error'}`} role={note.ok ? 'status' : 'alert'} data-testid={`memory-review-msg-${id}`}>
+              {note.text}
+            </div>
+          ))}
+          {shownMemories.length === 0 ? (
+            <div style={{ padding: '12px 0', textAlign: 'center', fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }} data-testid="memory-list-empty">
+              {memStatusFilter === 'pending' ? '没有待审记忆' : memStatusFilter === 'rejected' ? '没有已驳回的记忆' : '暂无记忆'}
             </div>
           ) : (
-            filteredMemories.map(mem => (
-              <div key={mem.id} className={`ot-mem-item ${mem.enabled ? '' : 'is-disabled'}`}>
+            shownMemories.map(mem => (
+              <div key={mem.id} className={`ot-mem-item ${mem.enabled ? '' : 'is-disabled'} is-${memoryStatusOf(mem)}`} data-testid={`memory-row-${mem.id}`} data-status={memoryStatusOf(mem)}>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     {mem.pinned && <PushPin size={12} weight="fill" style={{ color: 'var(--ot-dot-confirm)' }} />}
@@ -1239,10 +1285,43 @@ export function SettingsContent({
                     <span className="ot-pill-soft">{MEMORY_CATEGORY_LABEL[mem.category] || mem.category}</span>
                     {mem.source === 'chief' && <span className="ot-pill-mono">总管沉淀</span>}
                     {recentIdSet.has(mem.id) && <span className="ot-mem-updated-tag" data-testid={`memory-updated-${mem.id}`}>刚更新</span>}
+                    {MEMORY_STATUS_BADGE[memoryStatusOf(mem)] && (
+                      <span className={`ot-mem-status ot-mem-status--${memoryStatusOf(mem)}`} data-testid={`memory-status-${mem.id}`}>{MEMORY_STATUS_BADGE[memoryStatusOf(mem)]}</span>
+                    )}
                   </div>
                   <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-text-2)', marginTop: 3, whiteSpace: 'pre-wrap' }}>
                     {mem.content}
                   </div>
+                  {memoryStatusOf(mem) !== 'approved' && (
+                    <div className="ot-mem-status-note" data-testid={`memory-status-note-${mem.id}`}>{memoryStatusNote(mem, state.todos)}</div>
+                  )}
+                  {memoryStatusOf(mem) === 'pending' && onReviewMemory && (
+                    <div className="ot-mem-review">
+                      <button
+                        type="button"
+                        className="ot-btn ot-btn--primary ot-btn--sm"
+                        disabled={Boolean(memReviewing[mem.id])}
+                        data-testid={`btn-approve-memory-${mem.id}`}
+                        onClick={() => reviewMemory(mem, 'approved')}
+                      >
+                        {memReviewing[mem.id] === 'approved' ? '批准中…' : '批准'}
+                      </button>
+                      <button
+                        type="button"
+                        className="ot-btn ot-btn--sm"
+                        disabled={Boolean(memReviewing[mem.id])}
+                        data-testid={`btn-reject-memory-${mem.id}`}
+                        onClick={() => reviewMemory(mem, 'rejected')}
+                      >
+                        {memReviewing[mem.id] === 'rejected' ? '驳回中…' : '驳回'}
+                      </button>
+                    </div>
+                  )}
+                  {memReviewNotes[mem.id] && (
+                    <div className={`ot-mem-review-msg ${memReviewNotes[mem.id].ok ? 'is-ok' : 'is-error'}`} role={memReviewNotes[mem.id].ok ? 'status' : 'alert'} data-testid={`memory-review-msg-${mem.id}`}>
+                      {memReviewNotes[mem.id].text}
+                    </div>
+                  )}
                 </div>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flex: 'none' }}>
                   <button

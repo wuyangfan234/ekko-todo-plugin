@@ -354,7 +354,8 @@ test('#164 host clarify of a Chief session becomes a topic decision; other sessi
 })
 
 test('#164 prompts: the Chief learns when to escalate; Chief and worker are told not to use clarify', () => {
-  for (const k of ['real business fork', 'personal preference', 'deployment redline', 'outside what the user has authorized', 'message_todo', 'ask_user(todo_id']) {
+  // #246: the four escalation cases in Chinese.
+  for (const k of ['真正的业务分岔', '用户个人偏好', '部署红线', '超出用户授权的选择', 'message_todo', 'ask_user(todo_id']) {
     assert.ok(QUESTION_GATE_RULE.includes(k), k)
   }
   const worker = buildWorkerPrompt({ todo: { number: 1, title: 't', branch: 'b', worktreePath: '/w', spec: 's', kind: 'feature' }, project: { name: 'P', defaultBranch: 'main' }, withPlan: false })

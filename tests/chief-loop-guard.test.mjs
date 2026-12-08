@@ -184,9 +184,10 @@ test('loop guard: Chief instructions carry the describe-then-call rule', () => {
     projects: [], agents: [], activeTodos: [], chiefAgent: {}, settings: {},
   })
   assert.match(text, /tool_describe/)
-  assert.match(text, /IMMEDIATELY call that tool/)
-  assert.match(text, /NEVER describe the same tool twice/)
-  assert.match(text, /announc/i)
+  // #238 R7: same meaning, no capitals.
+  assert.match(text, /tool_describe 一次即可调用，同一轮不必再描述/)
+  assert.doesNotMatch(text, /IMMEDIATELY|NEVER describe/)
+  assert.match(text, /不以「我先查一下…」这类打算结束本轮/, 'the announce-only rule (#238 R8: Chinese, same meaning)')
 })
 
 test('loop guard: the stop notice and the live warning render as visible rows and are wired into the chat pane', async () => {

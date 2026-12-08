@@ -1655,7 +1655,7 @@ function hostTurnBudget({ configured = null, envOverride = null } = {}) {
 // src/server/db.mjs
 import { mkdirSync as mkdirSync2 } from "node:fs";
 import { join as join3 } from "node:path";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { createHash, randomBytes as randomBytes2, randomUUID as randomUUID2, timingSafeEqual } from "node:crypto";
 
 // src/server/failover.mjs
 import { randomUUID } from "node:crypto";
@@ -2354,6 +2354,22 @@ function createSearchEngine(db) {
     return out;
   }
   return { search };
+}
+
+// src/server/memory-token.mjs
+var MEMORY_TOKEN_PREFIXES = Object.freeze({ chief: "mat", build: "mct", review: "mrt" });
+var MEMORY_TOKEN_KIND_BY_PREFIX = Object.freeze(Object.fromEntries(Object.entries(MEMORY_TOKEN_PREFIXES).map(([k2, v]) => [v, k2])));
+var MEMORY_TOKEN_SHAPE = /^(mat|mct|mrt)\.([A-Za-z0-9_-]{1,120})\.([0-9a-f]{32})$/;
+var MEMORY_TOKEN_ANYWHERE = /\bm(?:at|ct|rt)\.[A-Za-z0-9_-]{1,120}\.[0-9a-f]{32}\b/g;
+var REDACTED_MEMORY_TOKEN = "[\u5DF2\u64A4\u4E0B\u7684\u8BB0\u5FC6\u4EE4\u724C]";
+function redactMemoryTokens(text) {
+  const found = [];
+  const out = String(text ?? "").replace(MEMORY_TOKEN_ANYWHERE, (match) => {
+    const m3 = MEMORY_TOKEN_SHAPE.exec(match);
+    if (m3) found.push({ kind: MEMORY_TOKEN_KIND_BY_PREFIX[m3[1]], ownerId: m3[2] });
+    return REDACTED_MEMORY_TOKEN;
+  });
+  return { text: out, found };
 }
 
 // src/server/retention.mjs
@@ -4808,6 +4824,8 @@ function cleanClientNonce(value) {
   const text = String(value || "");
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(text) ? text : "";
 }
+var MEMORY_STATUSES = ["approved", "pending", "rejected"];
+var hashMemoryToken = (token) => createHash("sha256").update(String(token)).digest();
 function ensureColumn(db, table, column, definition) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c3) => c3.name);
   if (!cols.includes(column)) {
@@ -5024,6 +5042,8 @@ function createDatabase(dataDir, options = {}) {
       pinned INTEGER NOT NULL DEFAULT 0,
       enabled INTEGER NOT NULL DEFAULT 1,
       source TEXT NOT NULL DEFAULT 'user',
+      status TEXT NOT NULL DEFAULT 'approved',
+      source_todo_id TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -5145,6 +5165,30 @@ function createDatabase(dataDir, options = {}) {
       resumed_at INTEGER NOT NULL DEFAULT 0
     );
 
+    -- #247: the wake ledger. wake_log says whether a wake was sent (dedupe key); this table says whether the Chief
+    -- turn it started ended with a conclusion. One row per wake key: pending before the turn starts, settled when a
+    -- turn that carried it replied, abandoned when automatic recovery gave up (or a person took over).
+    CREATE TABLE IF NOT EXISTS wake_deliveries (
+      wake_key TEXT PRIMARY KEY,
+      todo_id TEXT NOT NULL,
+      topic_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      profile TEXT NOT NULL,
+      session_id TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '',
+      phase TEXT NOT NULL DEFAULT '',
+      gate_kind TEXT NOT NULL DEFAULT '',
+      wake_text TEXT NOT NULL DEFAULT '',
+      attempt INTEGER NOT NULL DEFAULT 1,
+      state TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL,
+      launched_at INTEGER NOT NULL,
+      settled_at INTEGER NOT NULL DEFAULT 0,
+      resumed_at INTEGER NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_wake_deliveries_state ON wake_deliveries(user_id, profile, state);
+
     -- #215: the library (\u6863\u6848). Plans and text deliverables of the agents, archived by time. One row per card and
     -- kind (partial unique index below, cards only), updated in place; never part of the board snapshot and never
     -- touched by retention. text is capped at DOCUMENT_MAX_CHARS (truncated = 1 when it was cut).
@@ -5171,11 +5215,25 @@ function createDatabase(dataDir, options = {}) {
     CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_agents_scope ON agents(user_id, profile);
     CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(user_id, profile, pinned DESC, updated_at DESC);
+
+    -- #241: memory capability tokens (sha256 only; see MEMORY_TOKEN_PREFIXES). One row per (kind, owner).
+    CREATE TABLE IF NOT EXISTS memory_tokens (
+      kind TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      profile TEXT NOT NULL,
+      token_hash BLOB NOT NULL,
+      -- #242: the chief token itself ('' for build / review), so the topic's one stable token can be handed out again.
+      token_value TEXT NOT NULL DEFAULT '',
+      issued_at INTEGER NOT NULL,
+      PRIMARY KEY (kind, owner_id)
+    );
     CREATE INDEX IF NOT EXISTS idx_topics_scope ON topics(user_id, profile, pinned DESC, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_todos_scope ON todos(user_id, profile, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_topic_msgs ON topic_messages(topic_id, created_at ASC);
   `);
   ensureColumn(db, "settings", "chief_authority_json", "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, "memory_tokens", "token_value", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "documents", "base_dir", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "settings", "default_clone_root", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "settings", "charter", "TEXT NOT NULL DEFAULT ''");
@@ -5192,6 +5250,12 @@ function createDatabase(dataDir, options = {}) {
   ensureColumn(db, "agents", "approval_policy", "TEXT NOT NULL DEFAULT 'on-request'");
   ensureColumn(db, "agents", "sandbox_mode", "TEXT NOT NULL DEFAULT 'workspace-write'");
   ensureColumn(db, "agents", "memory_enabled", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn(db, "memories", "status", "TEXT NOT NULL DEFAULT 'approved'");
+  ensureColumn(db, "memories", "source_todo_id", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "memories", "promoted_from", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "memories", "promote_reason", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "memories", "promoted_by", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "memories", "promoted_at", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "agents", "max_turns", "INTEGER NOT NULL DEFAULT 500");
   ensureColumn(db, "agents", "model_cooldown_minutes", "INTEGER NOT NULL DEFAULT 60");
   ensureColumn(db, "agents", "quota_cooldown_minutes", "INTEGER NOT NULL DEFAULT 10080");
@@ -5630,6 +5694,15 @@ function createDatabase(dataDir, options = {}) {
       pinned: Boolean(row.pinned),
       enabled: Boolean(row.enabled),
       source: row.source || "user",
+      status: MEMORY_STATUSES.includes(row.status) ? row.status : "approved",
+      sourceTodoId: row.source_todo_id || "",
+      // #243: only on a promoted row, so every other memory keeps its shape.
+      ...row.promoted_from ? {
+        promotedFrom: row.promoted_from,
+        promoteReason: row.promote_reason || "",
+        promotedBy: row.promoted_by || "",
+        promotedAt: Number(row.promoted_at || 0)
+      } : {},
       createdAt: row.created_at,
       updatedAt: row.updated_at
     };
@@ -6402,8 +6475,12 @@ function createDatabase(dataDir, options = {}) {
       sql += " AND category = ?";
       params.push(filter.category);
     }
+    if (filter.status && filter.status !== "all") {
+      sql += " AND status = ?";
+      params.push(filter.status);
+    }
     if (filter.onlyEnabled) {
-      sql += " AND enabled = 1";
+      sql += " AND enabled = 1 AND status = 'approved'";
     }
     sql += " ORDER BY pinned DESC, updated_at DESC";
     let rows = db.prepare(sql).all(...params).map(mapMemory);
@@ -6442,19 +6519,37 @@ function createDatabase(dataDir, options = {}) {
     if (!title.trim() || !content.trim()) throw new Error("Memory title and content are required");
     const pinned = input.pinned !== void 0 ? Boolean(input.pinned) : Boolean(existing?.pinned);
     const enabled = input.enabled !== void 0 ? Boolean(input.enabled) : existing ? existing.enabled : true;
-    const source = ["user", "chief", "host-import"].includes(input.source) ? input.source : existing?.source || "user";
+    const source = ["user", "chief", "host-import", "worker"].includes(input.source) ? input.source : existing?.source || "user";
+    const status = MEMORY_STATUSES.includes(input.status) ? input.status : existing?.status || "approved";
+    const sourceTodoId = input.sourceTodoId != null ? assertMaxLength("sourceTodoId", String(input.sourceTodoId).trim(), MAX_AGENT_REF_CHARS) : String(existing?.sourceTodoId ?? "");
     if (existing) {
       db.prepare(`
-        UPDATE memories SET scope=?, scope_id=?, category=?, title=?, content=?, pinned=?, enabled=?, source=?, updated_at=?
+        UPDATE memories SET scope=?, scope_id=?, category=?, title=?, content=?, pinned=?, enabled=?, source=?, status=?, source_todo_id=?, updated_at=?
         WHERE id=? AND user_id=? AND profile=?
-      `).run(scope, scopeId, category, title, content, pinned ? 1 : 0, enabled ? 1 : 0, source, ts2, id, userId, profile);
+      `).run(scope, scopeId, category, title, content, pinned ? 1 : 0, enabled ? 1 : 0, source, status, sourceTodoId, ts2, id, userId, profile);
     } else {
       db.prepare(`
-        INSERT INTO memories (id, user_id, profile, scope, scope_id, category, title, content, pinned, enabled, source, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, userId, profile, scope, scopeId, category, title, content, pinned ? 1 : 0, enabled ? 1 : 0, source, ts2, ts2);
+        INSERT INTO memories (id, user_id, profile, scope, scope_id, category, title, content, pinned, enabled, source, status, source_todo_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, userId, profile, scope, scopeId, category, title, content, pinned ? 1 : 0, enabled ? 1 : 0, source, status, sourceTodoId, ts2, ts2);
     }
     return getMemory(userId, profile, id);
+  }
+  function findPromotedMemory(userId, profile, sourceId) {
+    return mapMemory(db.prepare("SELECT * FROM memories WHERE user_id = ? AND profile = ? AND promoted_from = ? AND scope = 'chief' ORDER BY created_at ASC LIMIT 1").get(userId, profile, String(sourceId || "")));
+  }
+  function promoteMemory(userId, profile, { source, reason, promotedBy }) {
+    return transaction(() => {
+      const existing = findPromotedMemory(userId, profile, source.id);
+      if (existing) return { memory: existing, already: true };
+      const ts2 = nowMs();
+      const id = `mem-${randomUUID2().slice(0, 8)}`;
+      db.prepare(`
+        INSERT INTO memories (id, user_id, profile, scope, scope_id, category, title, content, pinned, enabled, source, status, source_todo_id, promoted_from, promote_reason, promoted_by, promoted_at, created_at, updated_at)
+        VALUES (?, ?, ?, 'chief', '', ?, ?, ?, 0, 1, 'chief', 'approved', ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, userId, profile, source.category, source.title, source.content, String(source.sourceTodoId || ""), source.id, String(reason), String(promotedBy || ""), ts2, ts2, ts2);
+      return { memory: getMemory(userId, profile, id), already: false };
+    });
   }
   function deleteMemory(userId, profile, id) {
     db.prepare("DELETE FROM memories WHERE id = ? AND user_id = ? AND profile = ?").run(resolveMemoryId(userId, profile, id), userId, profile);
@@ -6712,6 +6807,7 @@ function createDatabase(dataDir, options = {}) {
       db.prepare("DELETE FROM schedules WHERE user_id = ? AND profile = ? AND todo_id = ?").run(userId, profile, todoId);
       db.prepare("UPDATE topic_messages SET question_todo_id = '' WHERE user_id = ? AND profile = ? AND question_todo_id = ?").run(userId, profile, todoId);
       const res = db.prepare("DELETE FROM todos WHERE id = ? AND user_id = ? AND profile = ?").run(todoId, userId, profile);
+      db.prepare("DELETE FROM memory_tokens WHERE kind IN ('build', 'review') AND owner_id = ? AND user_id = ? AND profile = ?").run(todoId, userId, profile);
       db.exec("COMMIT");
       return Number(res.changes || 0);
     } catch (err) {
@@ -6915,12 +7011,48 @@ function createDatabase(dataDir, options = {}) {
       userId,
       profile
     );
+    if (patch.archived) revokeMemoryTokens(userId, profile, id, ["chief"]);
     return getTopic(userId, profile, id);
   }
   function deleteTopic(userId, profile, id) {
     db.prepare("DELETE FROM topic_queue WHERE topic_id = ? AND user_id = ? AND profile = ?").run(id, userId, profile);
     db.prepare("DELETE FROM todo_watches WHERE topic_id = ? AND user_id = ? AND profile = ?").run(id, userId, profile);
     db.prepare("DELETE FROM topics WHERE id = ? AND user_id = ? AND profile = ?").run(id, userId, profile);
+    revokeMemoryTokens(userId, profile, id, ["chief"]);
+  }
+  function issueMemoryToken(userId, profile, kind, ownerId) {
+    const prefix = MEMORY_TOKEN_PREFIXES[kind];
+    const owner = String(ownerId || "");
+    if (!prefix || !/^[A-Za-z0-9_-]{1,120}$/.test(owner)) throw new Error(`memory token: bad kind or owner (${kind})`);
+    if (kind === "chief") {
+      const row = db.prepare("SELECT user_id, profile, token_hash, token_value FROM memory_tokens WHERE kind = ? AND owner_id = ?").get(kind, owner);
+      const kept = String(row?.token_value || "");
+      if (row && row.user_id === userId && row.profile === profile && kept) {
+        const stored = Buffer.from(row.token_hash);
+        const given = hashMemoryToken(kept);
+        if (stored.length === given.length && timingSafeEqual(stored, given)) return kept;
+      }
+    }
+    const token = `${prefix}.${owner}.${randomBytes2(16).toString("hex")}`;
+    db.prepare(`INSERT INTO memory_tokens (kind, owner_id, user_id, profile, token_hash, token_value, issued_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(kind, owner_id) DO UPDATE SET user_id = excluded.user_id, profile = excluded.profile, token_hash = excluded.token_hash, token_value = excluded.token_value, issued_at = excluded.issued_at`).run(kind, owner, userId, profile, hashMemoryToken(token), kind === "chief" ? token : "", nowMs());
+    return token;
+  }
+  function verifyMemoryToken(userId, profile, token) {
+    const m3 = MEMORY_TOKEN_SHAPE.exec(String(token || ""));
+    if (!m3) return null;
+    const kind = MEMORY_TOKEN_KIND_BY_PREFIX[m3[1]];
+    const row = db.prepare("SELECT user_id, profile, token_hash FROM memory_tokens WHERE kind = ? AND owner_id = ?").get(kind, m3[2]);
+    if (!row || row.user_id !== userId || row.profile !== profile) return null;
+    const stored = Buffer.from(row.token_hash);
+    const given = hashMemoryToken(token);
+    if (stored.length !== given.length || !timingSafeEqual(stored, given)) return null;
+    return { kind, ownerId: m3[2] };
+  }
+  function revokeMemoryTokens(userId, profile, ownerId, kinds = Object.keys(MEMORY_TOKEN_PREFIXES)) {
+    for (const kind of kinds) {
+      db.prepare("DELETE FROM memory_tokens WHERE kind = ? AND owner_id = ? AND user_id = ? AND profile = ?").run(kind, String(ownerId || ""), userId, profile);
+    }
   }
   function mapQueueRow(row) {
     if (!row) return null;
@@ -7867,6 +7999,11 @@ function createDatabase(dataDir, options = {}) {
       userId,
       profile
     );
+    if (patch.phase !== void 0) {
+      const phase = String(patch.phase);
+      const drop = [...phase !== "building" ? ["build"] : [], ...phase !== "reviewing" ? ["review"] : []];
+      if (drop.length) revokeMemoryTokens(userId, profile, id, drop);
+    }
     return getTodo(userId, profile, id);
   }
   function setTodoTopic(userId, profile, id, topicId) {
@@ -7999,6 +8136,101 @@ function createDatabase(dataDir, options = {}) {
   }
   function deletePendingSettle(todoId) {
     return Number(db.prepare("DELETE FROM pending_settles WHERE todo_id = ?").run(todoId).changes || 0) > 0;
+  }
+  const WAKE_DELIVERY_STATES = /* @__PURE__ */ new Set(["pending", "settled", "abandoned"]);
+  function mapWakeDelivery(r2) {
+    return r2 ? {
+      wakeKey: r2.wake_key,
+      todoId: r2.todo_id,
+      topicId: r2.topic_id,
+      userId: r2.user_id,
+      profile: r2.profile,
+      sessionId: r2.session_id,
+      reason: r2.reason,
+      phase: r2.phase,
+      gateKind: r2.gate_kind,
+      text: r2.wake_text,
+      attempt: Number(r2.attempt || 0),
+      state: r2.state,
+      note: r2.note,
+      createdAt: Number(r2.created_at || 0),
+      launchedAt: Number(r2.launched_at || 0),
+      settledAt: Number(r2.settled_at || 0),
+      resumedAt: Number(r2.resumed_at || 0)
+    } : null;
+  }
+  function getWakeDelivery(wakeKey) {
+    return mapWakeDelivery(db.prepare("SELECT * FROM wake_deliveries WHERE wake_key = ?").get(String(wakeKey || "")));
+  }
+  function upsertWakeDelivery(userId, profile, wake, { sessionId = "", at: at2 = nowMs() } = {}) {
+    const key = String(wake?.wakeKey || "");
+    if (!key) return null;
+    const cur = getWakeDelivery(key);
+    if (cur) {
+      db.prepare(`UPDATE wake_deliveries SET attempt = attempt + 1, state = 'pending', session_id = ?, launched_at = ?, settled_at = 0,
+        wake_text = CASE WHEN ? <> '' THEN ? ELSE wake_text END, note = '' WHERE wake_key = ?`).run(String(sessionId), at2, String(wake.text || ""), String(wake.text || ""), key);
+    } else {
+      db.prepare(`INSERT INTO wake_deliveries (wake_key, todo_id, topic_id, user_id, profile, session_id, reason, phase, gate_kind, wake_text, attempt, state, created_at, launched_at, settled_at, resumed_at, note)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?, 0, 0, '')`).run(
+        key,
+        String(wake.todoId || ""),
+        String(wake.topicId || ""),
+        String(userId),
+        profile,
+        String(sessionId),
+        String(wake.reason || ""),
+        String(wake.phase || ""),
+        String(wake.gateKind || ""),
+        String(wake.text || ""),
+        at2,
+        at2
+      );
+    }
+    return getWakeDelivery(key);
+  }
+  function markWakeDeliveriesLaunched(wakeKeys, sessionId = "", at2 = nowMs()) {
+    let n = 0;
+    for (const key of wakeKeys || []) {
+      n += Number(db.prepare("UPDATE wake_deliveries SET session_id = ?, launched_at = ? WHERE wake_key = ? AND state = 'pending'").run(String(sessionId), at2, String(key)).changes || 0);
+    }
+    return n;
+  }
+  function settleWakeDeliveries(wakeKeys, state, note = "", at2 = nowMs()) {
+    if (!WAKE_DELIVERY_STATES.has(state)) throw new Error(`Unknown wake delivery state: ${state}`);
+    let n = 0;
+    for (const key of wakeKeys || []) {
+      const res = state === "pending" ? db.prepare("UPDATE wake_deliveries SET note = ? WHERE wake_key = ? AND state = 'pending'").run(String(note).slice(0, 300), String(key)) : db.prepare("UPDATE wake_deliveries SET state = ?, settled_at = ?, note = ? WHERE wake_key = ? AND state = 'pending'").run(state, at2, String(note).slice(0, 300), String(key));
+      n += Number(res.changes || 0);
+    }
+    return n;
+  }
+  function listPendingWakeDeliveries(userId, profile, { topicId = "", todoId = "" } = {}) {
+    const where = ["user_id = ?", "profile = ?", "state = 'pending'"];
+    const args = [String(userId), profile];
+    if (topicId) {
+      where.push("topic_id = ?");
+      args.push(String(topicId));
+    }
+    if (todoId) {
+      where.push("todo_id = ?");
+      args.push(String(todoId));
+    }
+    return db.prepare(`SELECT * FROM wake_deliveries WHERE ${where.join(" AND ")} ORDER BY created_at ASC, wake_key ASC`).all(...args).map(mapWakeDelivery);
+  }
+  function listPendingWakeDeliveriesAny(userId, profile, { topicId = "", todoId = "" } = {}) {
+    if (topicId) return db.prepare("SELECT * FROM wake_deliveries WHERE user_id = ? AND profile = ? AND topic_id = ? AND state = 'pending'").all(String(userId), String(profile), String(topicId)).map(mapWakeDelivery);
+    if (todoId) return db.prepare("SELECT * FROM wake_deliveries WHERE user_id = ? AND profile = ? AND todo_id = ? AND state = 'pending'").all(String(userId), String(profile), String(todoId)).map(mapWakeDelivery);
+    return [];
+  }
+  function claimWakeDeliveryResume(wakeKey, windowMs, at2 = nowMs()) {
+    const res = db.prepare("UPDATE wake_deliveries SET resumed_at = ? WHERE wake_key = ? AND state = 'pending' AND resumed_at <= ?").run(at2, String(wakeKey), at2 - windowMs);
+    return Number(res.changes || 0) > 0 ? getWakeDelivery(wakeKey) : null;
+  }
+  function refundWakeDeliveryAttempt(wakeKey) {
+    return Number(db.prepare("UPDATE wake_deliveries SET attempt = MAX(1, attempt - 1), resumed_at = 0 WHERE wake_key = ?").run(String(wakeKey)).changes || 0) > 0;
+  }
+  function pruneWakeDeliveries(before) {
+    return Number(db.prepare("DELETE FROM wake_deliveries WHERE state <> 'pending' AND MAX(launched_at, settled_at) < ?").run(Number(before) || 0).changes || 0);
   }
   function countActiveBuilds(userId, profile) {
     const row = db.prepare(`
@@ -8464,6 +8696,9 @@ function createDatabase(dataDir, options = {}) {
     listMemories,
     getMemory,
     upsertMemory,
+    findPromotedMemory,
+    promoteMemory,
+    resolveMemoryId,
     deleteMemory,
     upsertDocument,
     listDocumentsPage,
@@ -8515,6 +8750,9 @@ function createDatabase(dataDir, options = {}) {
     getTodo,
     findTodoBySessionId,
     findTopicBySessionId,
+    issueMemoryToken,
+    verifyMemoryToken,
+    revokeMemoryTokens,
     listActiveRuntimeItems,
     setTopicChiefIdle,
     setTopicChiefContext,
@@ -8539,6 +8777,15 @@ function createDatabase(dataDir, options = {}) {
     claimPendingSettleResume,
     refundPendingSettleAttempt,
     deletePendingSettle,
+    getWakeDelivery,
+    upsertWakeDelivery,
+    markWakeDeliveriesLaunched,
+    settleWakeDeliveries,
+    listPendingWakeDeliveries,
+    listPendingWakeDeliveriesAny,
+    claimWakeDeliveryResume,
+    refundWakeDeliveryAttempt,
+    pruneWakeDeliveries,
     hasWakeKey,
     transaction,
     countActiveBuilds,
@@ -8562,10 +8809,10 @@ function createDatabase(dataDir, options = {}) {
 }
 
 // src/server/orchestrator.mjs
-import { existsSync as existsSync9, mkdirSync as mkdirSync4, readFileSync as readFileSync5, statSync as statSync4, writeFileSync as writeFileSync2 } from "node:fs";
-import { basename as basename2, extname, join as join8, resolve as resolve3 } from "node:path";
+import { closeSync, existsSync as existsSync9, mkdirSync as mkdirSync4, openSync, readFileSync as readFileSync5, readSync, readdirSync as readdirSync4, realpathSync as realpathSync2, statSync as statSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { basename as basename2, extname, isAbsolute as isAbsolute3, join as join8, relative as relative2, resolve as resolve3 } from "node:path";
 import { homedir as homedir5 } from "node:os";
-import { createHash, randomBytes as randomBytes2, randomUUID as randomUUID4 } from "node:crypto";
+import { createHash as createHash2, randomBytes as randomBytes3, randomUUID as randomUUID4 } from "node:crypto";
 
 // node_modules/xstate/dist/xstate-dev.esm.js
 function getGlobal() {
@@ -15609,16 +15856,16 @@ async function inspectRepo(repoPath) {
   if (!existsSync4(abs) || !statSync2(abs).isDirectory()) {
     throw new Error(`Directory does not exist: ${abs}`);
   }
-  const git = No({ baseDir: abs });
-  const isRepo = await git.checkIsRepo();
+  const git2 = No({ baseDir: abs });
+  const isRepo = await git2.checkIsRepo();
   if (!isRepo) {
     throw new Error(`Not a Git repository: ${abs}`);
   }
-  const branchSummary = await git.branchLocal();
-  const status = await git.status();
+  const branchSummary = await git2.branchLocal();
+  const status = await git2.status();
   let headSha = "";
   try {
-    headSha = (await git.revparse(["--short", "HEAD"])).trim();
+    headSha = (await git2.revparse(["--short", "HEAD"])).trim();
   } catch {
     headSha = "";
   }
@@ -16243,8 +16490,8 @@ async function ensureWorktree({ repoPath, worktreesDir, worktreeName, branchName
   const absRepo = resolve(repoPath);
   mkdirSync3(worktreesDir, { recursive: true });
   const worktreePath = join4(worktreesDir, worktreeName);
-  const git = No({ baseDir: absRepo });
-  const baseCommit = (await git.revparse([baseBranch || "HEAD"])).trim();
+  const git2 = No({ baseDir: absRepo });
+  const baseCommit = (await git2.revparse([baseBranch || "HEAD"])).trim();
   if (existsSync4(worktreePath)) {
     const wtGit = No({ baseDir: worktreePath });
     const valid = await wtGit.checkIsRepo().catch(() => false);
@@ -16256,13 +16503,13 @@ async function ensureWorktree({ repoPath, worktreesDir, worktreeName, branchName
     cleanupBootstrapSymlinks(worktreePath);
     rmSync(worktreePath, { recursive: true, force: true });
   }
-  await git.raw(["worktree", "prune"]).catch(() => {
+  await git2.raw(["worktree", "prune"]).catch(() => {
   });
-  const localBranches = (await git.branchLocal()).all || [];
+  const localBranches = (await git2.branchLocal()).all || [];
   if (localBranches.includes(branchName)) {
-    await git.raw(["worktree", "add", worktreePath, branchName]);
+    await git2.raw(["worktree", "add", worktreePath, branchName]);
   } else {
-    await git.raw(["worktree", "add", "-b", branchName, worktreePath, baseBranch || "HEAD"]);
+    await git2.raw(["worktree", "add", "-b", branchName, worktreePath, baseBranch || "HEAD"]);
   }
   const linkedDeps = await bootstrapWorktreeDependencies(absRepo, worktreePath);
   return { worktreePath, branchName, baseCommit, linkedDeps };
@@ -16989,6 +17236,117 @@ async function readProjectCommitDiff(repoPath, sha) {
     patch: truncated ? patchRaw.slice(0, MAX_DIFF_CHARS) : patchRaw,
     truncated
   };
+}
+
+// src/server/skill-ledger.mjs
+import { execFile as execFile3 } from "node:child_process";
+var SKILLS_ROOT = ".agents/skills";
+var TEAM_SKILL_LIST_MAX = 200;
+var SKILL_TIMELINE_NAMES_MAX = 20;
+var SKILL_HEAD_CHARS = 4096;
+var SKILL_DESCRIPTION_MAX = 300;
+var GIT_TIMEOUT_MS = 1e4;
+var unsafeSkillDir = (n) => !n || n.includes("..") || /[\\/]/.test(n) || n.startsWith(".") || /[\u0000-\u001f]/.test(n);
+function git(repoPath, args) {
+  return new Promise((resolve5, reject) => {
+    execFile3("git", args, { cwd: repoPath, env: buildAugmentedEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+      if (err) reject(err);
+      else resolve5(String(stdout));
+    });
+  });
+}
+async function readBranchTip(repoPath, branch) {
+  if (!repoPath || !branch) return "";
+  try {
+    return (await git(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`])).trim();
+  } catch {
+    return "";
+  }
+}
+function skillDirsOfPaths(paths = []) {
+  const dirs = /* @__PURE__ */ new Set();
+  for (const raw of paths) {
+    const p2 = String(raw || "").trim();
+    if (!p2.startsWith(`${SKILLS_ROOT}/`)) continue;
+    const dir = p2.slice(SKILLS_ROOT.length + 1).split("/")[0];
+    if (!dir || dir === p2.slice(SKILLS_ROOT.length + 1) || unsafeSkillDir(dir)) continue;
+    dirs.add(dir);
+  }
+  return [...dirs].sort();
+}
+async function skillsChangedBetween(repoPath, fromSha, toSha) {
+  if (!repoPath || !fromSha || !toSha || fromSha === toSha) return [];
+  try {
+    const out = await git(repoPath, ["diff", "--name-only", "--no-renames", "--diff-filter=AM", fromSha, toSha, "--", `${SKILLS_ROOT}/`]);
+    return skillDirsOfPaths(out.split("\n"));
+  } catch {
+    return [];
+  }
+}
+function skillsMergedTimelineText(baseBranch, dirs = []) {
+  if (!dirs.length) return "";
+  const shown = dirs.slice(0, SKILL_TIMELINE_NAMES_MAX);
+  const more = dirs.length > shown.length ? ` \u7B49\uFF08\u53E6 ${dirs.length - shown.length} \u4E2A\u672A\u5217\u51FA\uFF09` : "";
+  return `\u672C\u5361\u5E26\u5165 ${dirs.length} \u4E2A\u6280\u80FD\u8FDB ${baseBranch}\uFF1A${shown.join("\u3001")}${more}`;
+}
+function parseSkillFrontmatter(head) {
+  const m3 = String(head || "").replace(/^\uFEFF/, "").slice(0, SKILL_HEAD_CHARS).match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const fields = {};
+  for (const line of (m3 ? m3[1] : "").split(/\r?\n/)) {
+    const kv = line.match(/^(name|description)\s*:\s*(.*)$/);
+    if (kv) fields[kv[1]] = kv[2].trim().replace(/^(['"])(.*)\1$/, "$2");
+  }
+  return fields;
+}
+async function skillOrigin(repoPath, branch, dir) {
+  const path2 = `${SKILLS_ROOT}/${dir}/SKILL.md`;
+  const earliest = async (extra) => {
+    try {
+      const out = await git(repoPath, ["log", ...extra, branch, "--diff-filter=A", "--format=%H%x09%s", "--", path2]);
+      const lines = out.split("\n").filter(Boolean);
+      const [sha = "", ...rest] = (lines[lines.length - 1] || "").split("	");
+      const num = rest.join("	").match(/#(\d+)/);
+      return { sha, card: num ? Number(num[1]) : null };
+    } catch {
+      return { sha: "", card: null };
+    }
+  };
+  const line = await earliest(["--first-parent"]);
+  const card = line.card ?? (await earliest([])).card;
+  return { commit: line.sha ? line.sha.slice(0, 12) : "", card: card ?? null };
+}
+async function listTeamSkills(repoPath, branch) {
+  if (!repoPath || !branch) return { skills: [], error: "no repository or branch" };
+  const tip = await readBranchTip(repoPath, branch);
+  if (!tip) return { skills: [], error: `branch ${branch} not found` };
+  let listing = "";
+  try {
+    listing = await git(repoPath, ["ls-tree", "--name-only", `${tip}:${SKILLS_ROOT}`]);
+  } catch {
+    return { skills: [], error: "" };
+  }
+  const dirs = listing.split("\n").map((s) => s.trim()).filter((d2) => d2 && !unsafeSkillDir(d2)).sort().slice(0, TEAM_SKILL_LIST_MAX);
+  const skills = [];
+  for (const dir of dirs) {
+    let head = "";
+    try {
+      const type = (await git(repoPath, ["cat-file", "-t", `${tip}:${SKILLS_ROOT}/${dir}/SKILL.md`])).trim();
+      if (type !== "blob") continue;
+      head = (await git(repoPath, ["cat-file", "blob", `${tip}:${SKILLS_ROOT}/${dir}/SKILL.md`])).slice(0, SKILL_HEAD_CHARS);
+    } catch {
+      continue;
+    }
+    const fields = parseSkillFrontmatter(head);
+    const origin = await skillOrigin(repoPath, tip, dir);
+    skills.push({
+      dir,
+      name: fields.name && !unsafeSkillDir(fields.name) ? fields.name : dir,
+      description: String(fields.description || "").slice(0, SKILL_DESCRIPTION_MAX),
+      sourceCard: origin.card,
+      sourceCommit: origin.commit
+    });
+  }
+  return { skills, error: "" };
 }
 
 // src/server/session-usage.mjs
@@ -17781,7 +18139,7 @@ function getTeamPreset(id) {
 }
 
 // src/server/gate-runner.mjs
-import { execFile as execFile3, spawn as spawn2 } from "node:child_process";
+import { execFile as execFile4, spawn as spawn2 } from "node:child_process";
 import { existsSync as existsSync7, lstatSync as lstatSync2, mkdtempSync, readdirSync as readdirSync3, readFileSync as readFileSync4, realpathSync, rmSync as rmSync2, symlinkSync as symlinkSync2 } from "node:fs";
 import { homedir as homedir4, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join as join6, resolve as resolve2 } from "node:path";
@@ -17865,7 +18223,7 @@ function probeNode(file, timeoutMs = NODE_PROBE_TIMEOUT_MS) {
       settle({ file, version: "", broken: true, timedOut: true });
     }, Math.max(1, timeoutMs));
     try {
-      child = execFile3(file, ["--version"], { windowsHide: true, detached: process.platform !== "win32" }, (err, stdout) => {
+      child = execFile4(file, ["--version"], { windowsHide: true, detached: process.platform !== "win32" }, (err, stdout) => {
         const version = String(stdout || "").trim().split("\n")[0] || "";
         if (!err && /^v\d+\.\d+\.\d+/.test(version)) settle({ file, version });
         else settle({ file, version: "", broken: true });
@@ -19490,6 +19848,7 @@ var EKKO_TODO_TOOLS = /* @__PURE__ */ new Set([
   "delete_schedule",
   "get_system_config",
   "get_todo_conversation",
+  "get_memory",
   "get_todo_detail",
   "get_todo_diff",
   "import_github_project",
@@ -19963,20 +20322,30 @@ async function generateTopicTitleWithModel(run, { userText, preferredModel = "",
 }
 
 // src/server/prompts.mjs
-function formatMemoryBlock(memories = [], maxChars = 3200) {
-  const active = memories.filter((m3) => m3 && m3.enabled !== false);
+var MEMORY_INDEX_SUMMARY_CHARS = 80;
+function formatMemoryIndex(memories = [], { maxChars = 3200, summaryChars = MEMORY_INDEX_SUMMARY_CHARS } = {}) {
+  const active = memories.filter((m3) => m3 && m3.enabled !== false && (m3.status === void 0 || m3.status === "approved"));
   if (!active.length) return "";
+  const ordered = [...active.filter((m3) => m3.pinned), ...active.filter((m3) => !m3.pinned)];
   const lines = [];
   let used = 0;
-  for (const m3 of active) {
+  for (const m3 of ordered) {
     const prefix = m3.pinned ? "[\u7F6E\u9876]" : `[${m3.category || "convention"}]`;
     const scopeTag = m3.scope === "chief" ? "\u5168\u5C40" : m3.scope === "project" ? "\u9879\u76EE" : "Agent";
-    const entry = `- ${prefix}(${scopeTag}) ${m3.title}: ${m3.content}`;
+    const chars = Array.from(String(m3.content || ""));
+    const folded = Array.from(String(m3.content || "").replace(/\s+/g, " ").trim());
+    const summary = folded.length > summaryChars ? `${folded.slice(0, summaryChars).join("")}\u2026` : folded.join("");
+    const entry = `- ${prefix}(${scopeTag}) ${m3.id ? `${m3.id} ` : ""}${m3.title}: ${summary}\uFF08\u5171 ${chars.length} \u5B57\uFF09`;
     if (used + entry.length > maxChars) break;
     lines.push(entry);
     used += entry.length + 1;
   }
+  if (!lines.length) return "";
+  lines.push("\uFF08\u4EE5\u4E0A\u4E3A\u8BB0\u5FC6\u7D22\u5F15\uFF1B\u9700\u8981\u5168\u6587\u65F6\u7528 ekko-todo \u7684 get_memory \u6309 memory_id \u8BFB\u53D6\u3002\uFF09");
   return lines.join("\n");
+}
+function formatMemoryBlock(memories = [], maxChars = 3200) {
+  return formatMemoryIndex(memories, { maxChars });
 }
 function formatTopicBrief(brief) {
   if (!brief) return "";
@@ -19993,8 +20362,7 @@ function chiefRoleSection(chiefAgent, charter) {
   return [
     "## ROLE",
     chiefAgent?.systemPrompt || "You are the Chief Orchestrator inside Ekko ToDo.",
-    "Act as the user's single point of contact for this topic. Respond in the user's language.",
-    "\u4F60\u7684\u4EA7\u51FA\u662F\u5224\u65AD\u3001\u62C6\u89E3\u3001\u6D3E\u53D1\u4E0E\u9A8C\u6536\uFF0C\u4E0D\u662F\u4EE3\u7801\u3002",
+    "\u4F60\u662F\u7528\u6237\u5728\u672C\u8BDD\u9898\u7684\u552F\u4E00\u5BF9\u63A5\u4EBA\uFF0C\u7528\u7528\u6237\u7684\u8BED\u8A00\u56DE\u590D\u3002",
     // The user's standing charter ranks right after the Chief's own system prompt.
     ...charter ? ["Standing Charter (User-authored team rules \u2014 highest priority):", charter.slice(0, 3e3)] : []
   ].join("\n");
@@ -20013,21 +20381,17 @@ var CHIEF_LOOP_SECTION = [
   "\u3010\u6D3E\u53D1\u3011",
   "- \u505A\uFF1Aspec \u56DB\u6BB5\u56FA\u5B9A\u987A\u5E8F \u2460 \u7528\u6237\u539F\u8BDD\uFF08\u9010\u5B57\uFF09\u2461 \u5DF2\u6838\u5B9E\u4E8B\u5B9E\uFF08\u5E26\u51FA\u5904\uFF09\u2462 \u786C\u7EA6\u675F / \u975E\u76EE\u6807 \u2463 \u5F00\u653E\u95EE\u9898\uFF08\u81EA\u4E3B\u51B3\u5B9A\u7684\u5199\u300C\u5F00\u653E\u95EE\u9898\uFF08\u81EA\u884C\u51B3\u5B9A\uFF09\u300D\uFF09\u3002\u6D3E\u5DE5\u56DB\u4EF6\u5957\uFF1A\u76EE\u6807 / \u4EA7\u51FA\u5F62\u6001\uFF08\u5206\u652F + \u63D0\u4EA4\uFF0C\u6216\u6587\u672C\u62A5\u544A\uFF09/ \u53EF\u7528\u7D20\u6750\uFF08\u8DEF\u5F84\u3001\u547D\u4EE4\u3001\u53EA\u8BFB\u6302\u8F7D\uFF09/ \u8FB9\u754C\uFF08\u4E0D\u8981\u52A8\u7684\u4E1C\u897F\uFF09\u3002",
   "- \u5224\u636E\uFF1Aspec \u5FC5\u987B\u81EA\u8DB3\uFF0C\u5361\u7247\u672C\u8EAB\u53EF\u8BFB\uFF1B\u5916\u90E8\u6587\u4EF6\u53EA\u4F5C\u9644\u52A0\u8BC1\u636E\uFF0C\u5173\u952E\u4E8B\u5B9E\u5199\u8FDB spec \u6B63\u6587\u3002",
-  "- \u7981\uFF1A\u300C\u8BE6\u89C1\u540E\u7EED\u6D88\u606F / \u89C1\u67D0\u5916\u90E8\u6587\u4EF6\u300D\u8FD9\u7C7B\u5360\u4F4D\uFF1B\u6D3E\u5B8C\u91CD\u8FF0 spec\uFF08\u53EA\u62A5\u4E00\u884C\uFF1A\u5361\u53F7 + \u505A\u4EC0\u4E48 + \u8C01\u5728\u505A\uFF09\u3002",
+  "- \u7981\uFF1A\u300C\u8BE6\u89C1\u540E\u7EED\u6D88\u606F / \u89C1\u67D0\u5916\u90E8\u6587\u4EF6\u300D\u8FD9\u7C7B\u5360\u4F4D\u3002\u6D3E\u5B8C\u53EA\u62A5\u4E00\u884C\uFF1A\u5361\u53F7 + \u505A\u4EC0\u4E48 + \u8C01\u5728\u505A\u3002",
   "\u3010\u89C2\u5BDF\u3011",
   "- \u505A\uFF1A\u8FDB\u5EA6\u9760\u67E5\uFF0C\u4E0D\u9760\u8BB0\u3002\u6BCF\u6B21\u88AB\u5524\u9192\u5148\u53D6\u771F\u5B9E\u72B6\u6001\uFF08list_todos / get_todo_detail / get_todo_diff / get_todo_conversation / inspect_project_repo\uFF09\uFF0C\u518D\u6309 OBSERVE \u8868\u5904\u7406\u5230\u8FBE\u6001\u3002",
   "- \u5224\u636E\uFF1A\u540C\u4E00\u5361\u8FDE\u7EED 3 \u6B21\u5931\u8D25\u6216\u9000\u56DE \u2192 \u7981\u6B62\u539F\u6837\u91CD\u6D3E\uFF0C\u5FC5\u987B\u6362\u8DEF\uFF08\u6362 agent / \u6362\u5207\u6CD5 / \u62C6\u5C0F\uFF09\u5E76\u8BB0\u8FDB brief\uFF0C\u65E0\u8DEF\u624D\u505C\u5E76\u4E0A\u62A5\uFF1B24 \u5C0F\u65F6\u5185\u540C\u4E00\u8BDD\u9898\u591A\u5F20\u5361\u53CD\u590D\u8FDB\u5BA1\u67E5\u73AF \u2192 \u505C\u8865\u4E01\u5FAA\u73AF\uFF0C\u6539\u5F00\u7814\u7A76 / \u91CD\u8BBE\u8BA1\u5361\u3002",
-  "- \u7981\uFF1A\u5F15\u7528\u4E0A\u4E00\u8F6E\u7ED3\u8BBA\u3001\u51ED\u5370\u8C61\u5224\u65AD\u8FDB\u5EA6\u3002\u6C47\u62A5\u4E94\u6BB5\uFF08\u22646 \u884C\uFF09\uFF1A\u7ED3\u8BBA / \u8BC1\u636E / \u6211\u505A\u4E86\u4EC0\u4E48 / \u73B0\u5728\u5361\u5728\u54EA / \u8981\u4E0D\u8981\u4F60\u51B3\u7B56\uFF1B\u4E0D\u91CD\u8FF0\u4E0A\u4E00\u8F6E\u5DF2\u53D1\u8FC7\u7684\u5185\u5BB9\u3002",
+  "- \u7981\uFF1A\u5F15\u7528\u4E0A\u4E00\u8F6E\u7ED3\u8BBA\u3001\u51ED\u5370\u8C61\u5224\u65AD\u8FDB\u5EA6\u3002\u6C47\u62A5\u7ED3\u8BBA\u5148\u884C\uFF0C\u5E26\u8BC1\u636E\u4E0E\u5F85\u4F60\u51B3\u7B56\u9879\uFF0C\u4E0D\u91CD\u8FF0\u4E0A\u4E00\u8F6E\u5DF2\u53D1\u8FC7\u7684\u5185\u5BB9\u3002",
   "\u3010\u6536\u53E3\u3011",
   "- \u8BDD\u9898\u5185\u7684\u5361\u5168\u90E8\u843D\u5730 \u2192 brief \u66F4\u65B0\u4E3A\u300C\u5DF2\u5B8C\u6210 + \u4EA4\u4ED8\u7269\u4F4D\u7F6E + \u9057\u7559\u9879\u300D\uFF0C\u4E00\u53E5\u8BDD\u6536\u5C3E\u3002"
 ].join("\n");
 var CHIEF_READ_SECTION = [
   "## READ\uFF08\u8BFB\u53D6\uFF09",
-  "- \u6280\u80FD \u2192 \u53EA\u8BFB References \u4E2D\u5BF9\u5E94\u90A3\u4EFD\uFF0C\u4E0D\u6574\u5305\u8BFB\u3002",
-  "- \u6587\u4EF6 \u2192 search_files/grep -n \u5B9A\u4F4D\uFF0Cread_file \u5E26 offset/limit \u8BFB\u547D\u4E2D\u533A\u3002",
-  "- \u547D\u4EE4 \u2192 \u5148\u8BA1\u6570\uFF08grep -c/wc -l/--stat\uFF09\uFF0C\u7EC6\u8282\u624D\u53D6\u5C3E\u90E8\u6216\u6307\u5B9A\u884C\u3002",
-  "- \u5361 \u2192 get_todo_diff/get_todo_detail\uFF1B\u62A5\u544A\u7F3A\u5931\u6216\u622A\u65AD\u624D\u8C03 get_todo_conversation\u3002",
-  "- \u672C\u8F6E\u5DF2\u53D6\u5230\u7684\u4E8B\u5B9E \u2192 \u5199\u8FDB\u56DE\u590D/brief\uFF0C\u4E0D\u91CD\u8BFB\u3002"
+  "\u8BFB\u5361\u5148 get_todo_diff / get_todo_detail\uFF0C\u62A5\u544A\u7F3A\u5931\u6216\u622A\u65AD\u624D\u8C03 get_todo_conversation\uFF08\u5DE5\u5177\u8FD4\u56DE\u5B9E\u6D4B\u5360\u603B\u7BA1\u4E0A\u4E0B\u6587 69.9%\uFF09\u3002"
 ].join("\n");
 var CHIEF_OBSERVE_SECTION = [
   "## OBSERVE\uFF08\u5230\u8FBE\u6001 \u2192 \u5148\u770B\u8BC1\u636E \u2192 \u53EF\u81EA\u884C\u63A8\u8FDB \u2192 \u5FC5\u987B\u95EE\u4EBA\uFF09",
@@ -20035,7 +20399,7 @@ var CHIEF_OBSERVE_SECTION = [
   "|---|---|---|---|",
   "| confirm | plan \u4E0E spec \u662F\u5426\u4E00\u81F4 | \u4E00\u81F4 \u2192 confirm_plan | \u7F3A\u5224\u636E\u6216\u504F\u79BB\u76EE\u6807 |",
   "| review/approved | \u95E8\u7981\u7ED3\u8BBA\uFF1Bdiff \u662F\u5426\u8986\u76D6 spec | \u6EE1\u8DB3 \u2192 merge_build | auto-merge \u5173\u95ED\u6216\u90E8\u7F72\u7EA2\u7EBF \u2192 \u4EA4\u7528\u6237 |",
-  "| review/changes | \u5BA1\u67E5\u610F\u89C1 | \u8F6C\u6210\u9010\u6761\u8FD4\u5DE5\u6307\u4EE4\uFF08\u5E26 file:line\uFF09\u7528 message_todo \u4E0B\u53D1\uFF0C\u4E0D\u5199\u300C\u8BF7\u6309\u610F\u89C1\u4FEE\u6539\u300D | \u610F\u89C1\u4E0E\u7528\u6237\u76EE\u6807\u51B2\u7A81 |",
+  "| review/changes | \u5BA1\u67E5\u610F\u89C1 | \u8F6C\u6210\u9010\u6761\u8FD4\u5DE5\u6307\u4EE4\uFF08\u5E26 file:line\uFF09\u7528 message_todo \u4E0B\u53D1 | \u610F\u89C1\u4E0E\u7528\u6237\u76EE\u6807\u51B2\u7A81 |",
   "| failed | lastError\uFF1B\u62A5\u544A\u7F3A\u5931\u518D\u770B get_todo_conversation | \u5B9A\u4F4D\u540E\u6539\u6389\u539F\u56E0\u518D\u91CD\u6D3E\uFF1B\u8FDE\u7EED 3 \u6B21 \u2192 \u6362\u8DEF | \u65E0\u8DEF\u53EF\u8D70 |",
   "| deliverable | \u4EA4\u4ED8\u6B63\u6587\u662F\u5426\u7B54\u4E86\u4EFB\u52A1 | autopilot \u5F00 \u2192 complete_todo\uFF0C\u5426\u5219\u603B\u7ED3\u4EA4\u7528\u6237\u9A8C\u6536\uFF1B\u4E0D\u8DD1 review / merge | \u7ED3\u8BBA\u9700\u7528\u6237\u53D6\u820D |",
   "| question\uFF08chief \u4EE3\u7B54\uFF09 | \u95EE\u9898\u4E0E\u7528\u6237\u5DF2\u6388\u6743\u8303\u56F4 | \u8303\u56F4\u5185 \u2192 message_todo \u76F4\u63A5\u7B54 | \u8D8A\u6743 \u2192 ask_user\uFF08\u89C4\u5219 12\uFF09 |"
@@ -20045,9 +20409,13 @@ function chiefRecordSection() {
     "## RECORD",
     // #133: a Chief session is woken many times a day; progress written to the host memory fills a store every
     // other session of the user loads. The call is refused (built-in agent) or flagged and corrected (Hermes).
-    "RECORD-KEEPING: NEVER call the host `memory` tool or any host `memory_*` tool. \u8FDB\u5EA6/\u72B6\u6001\u4E00\u5F8B\u7528 update_topic_brief \u8BB0. Durable team rules go to `manage_memory`. The host memory is a read-only reference: never write, edit or delete its entries.",
+    // #239: the 'RECORD-KEEPING: ' prefix went (the heading says it) to make room for the pending-memory line.
+    // #246: the host memory's read-only rule is the 宿主记忆 line of the list below (written once).
+    "NEVER call the host `memory` tool or any host `memory_*` tool. \u8FDB\u5EA6/\u72B6\u6001\u4E00\u5F8B\u7528 update_topic_brief \u8BB0. Durable team rules go to `manage_memory`.",
     // #175: the brief is a ledger, not a diary.
     "brief \u662F\u8D26\u672C\u4E0D\u662F\u65E5\u8BB0\uFF1AGoal=\u5B8C\u6210\u5F62\u6001\uFF1BProgress=\u5DF2\u5B8C\u6210 + \u8BC1\u636E\uFF1BNext=\u4E0B\u4E00\u52A8\u4F5C + \u8C01\u505A\uFF1BWaiting=\u5F85\u7528\u6237\u5B9A\u7684\u4E8B\u4E0E\u63A8\u8350\uFF1BBlocked=\u5361\u70B9\u4E0E\u539F\u56E0\u3002\u66F4\u65B0\u65F6\u673A\uFF1A\u6D3E\u53D1\u540E / \u8FC7\u5173\u540E / \u5931\u8D25\u540E / \u51B3\u7B56\u540E\u3002",
+    // #239: worker memories wait in a queue (TOOLS 5 says how it drains).
+    "\u6BCF\u8F6E\u9192\u6765\u82E5\u6709\u5F85\u5BA1\u8BB0\u5FC6\u5148\u5904\u7406\u3002",
     // #171: where each kind of record goes, and what to do when a write is refused (same chain as the refusal).
     "\u8BB0\u5F55\u843D\u70B9\uFF08\u5199\u4E4B\u524D\u5148 list_memories \u67E5\u91CD\uFF0C\u540C\u4E00\u4EF6\u4E8B\u53EA\u7559\u4E00\u6761\uFF0C\u5DF2\u6709\u5C31\u5E26 memory_id \u66F4\u65B0\uFF09\uFF1A",
     "- \u8FDB\u5EA6 / \u5F53\u524D\u5728\u7B49\u4EC0\u4E48 / \u4E0B\u4E00\u6B65 \u2192 update_topic_brief\uFF08goal / progress / next / waiting_on_you / blocked\uFF09",
@@ -20060,29 +20428,34 @@ function chiefRecordSection() {
 }
 function chiefScopeSection({ topic, ownProject, firstCardBinds }) {
   const id = topic?.id || "";
-  const readBeforeTakeOver = "Before taking a card over, call get_todo_detail (todo_id of the card) to read its spec, timeline and what its previous topic said; never guess from the title.";
+  const readBeforeTakeOver = "\u63A5\u7BA1\u524D\u5148 get_todo_detail\uFF08\u8BE5\u5361 todo_id\uFF09\u8BFB spec\u3001\u65F6\u95F4\u7EBF\u4E0E\u539F\u8BDD\u9898\u8BF4\u8FC7\u7684\u8BDD\uFF0C\u4E0D\u51ED\u6807\u9898\u731C\u3002";
+  const oneManager = "- \u6BCF\u5F20\u5361\u53EA\u6709\u4E00\u4E2A\u7BA1\u7406\u8BDD\u9898\uFF08`list_todos` \u663E\u793A\uFF09\uFF0C\u522B\u7684\u8BDD\u9898\u7BA1\u7684\u5361\u53EA\u8BFB\uFF0C\u64CD\u4F5C\u5B83\u4F1A\u88AB\u62D2\uFF08TODO_TOPIC_NOT_MANAGER\uFF09\u3002";
   const existingCardChain = `- When the user asks, in this topic, for work on an existing card instead of a new one, do three steps yourself: (1) bind this topic with set_topic_project first (to the project of that card); (2) if that card is managed by another topic (a tool answers TODO_TOPIC_NOT_MANAGER, or the card is shown with another managing topic) and the user did ask this topic to handle it, call watch_todos (topic_id ${id}, todo_id of the card, take_over: true); (3) then act on the card. ${readBeforeTakeOver}`;
   const neverTakeOver = "- Never take a card over on your own: when the user only mentions the card and has not asked this topic to handle it, do not take it over, only say which topic manages it. Taking a card over makes its previous topic lose every progress notice of that card.";
   const callerRetry = `- \u5DE5\u5177\u56DE [CALLER_AMBIGUOUS]\uFF08\u591A\u603B\u7BA1\u5E76\u5B58\uFF09\u2192 \u5E26 caller_topic_id=${id} \u91CD\u53D1\u4E00\u6B21\uFF08\u6309\u672C\u540D\u76F4\u547C\uFF0C\u6216\u5BBF\u4E3B\u6838\u5B9E\u672C\u8BDD\u9898\u603B\u7BA1\u5728\u8FD0\u884C\u5373\u91C7\u4FE1\uFF09\uFF1B\u4ECD\u88AB\u62D2\u5C31\u522B\u518D\u8BD5\uFF0C\u6309\u62D2\u7EDD\u8BF4\u660E\u5904\u7406\u3002`;
   const lines = ownProject ? [
-    `PROJECT SCOPE: this topic belongs to project ${ownProject.name} (${ownProject.id}) and handles cards of that project only.`,
+    `PROJECT SCOPE: this topic belongs to project ${ownProject.name} (${ownProject.id})\uFF0C\u53EA\u5904\u7406\u8BE5\u9879\u76EE\u7684\u5361\u3002`,
     "- \u5E26 todo_id \u7684\u5DE5\u5177\u62D2\u7EDD\u4ED6\u9879\u76EE\u7684\u5361\uFF08TOPIC_PROJECT_MISMATCH\uFF09\uFF0C\u5E76\u70B9\u540D\u8BDD\u9898\u3002",
     callerRetry,
     "- \u4E3A\u522B\u7684\u9879\u76EE\u5EFA\u7684\u5361\u6302\u5230\u90A3\u4E2A\u9879\u76EE\u7684\u8BDD\u9898\uFF1A\u544A\u8BC9\u7528\u6237\uFF0C\u8FD9\u91CC\u4E0D\u8DDF\u8FDB\u3002",
     `- When the user says this topic actually belongs to another project, call set_topic_project (topic_id ${id}, project_id of that project, \u6309\u672C\u540D\u76F4\u547C) yourself; never send the user to the topic menu.`,
-    "- If refused (cards here cannot move with it), the answer says what to do.",
-    `- \u672C\u9879\u76EE\u91CC\u522B\u7684\u8BDD\u9898\u7BA1\u7684\u5361\u8FD9\u91CC\u53EA\u8BFB\uFF0C\u7528\u6237\u5728\u672C\u8BDD\u9898\u660E\u8BF4\u8981\u5904\u7406\u65F6\u624D\u63A5\u7BA1\uFF08watch_todos take_over: true\uFF09\u3002${readBeforeTakeOver}`
+    "- \u88AB\u62D2\uFF08\u672C\u8BDD\u9898\u5DF2\u6709\u5361\u4E0D\u80FD\u968F\u8FC1\uFF09\u5C31\u6309\u62D2\u7EDD\u8BF4\u660E\u529E\u3002",
+    oneManager,
+    "- \u672C\u9879\u76EE\u91CC\u522B\u7684\u8BDD\u9898\u7BA1\u7684\u5361\u8FD9\u91CC\u53EA\u8BFB\uFF0C\u7528\u6237\u5728\u672C\u8BDD\u9898\u660E\u8BF4\u8981\u5904\u7406\u65F6\u624D\u63A5\u7BA1\uFF08watch_todos take_over: true\uFF09\uFF1B\u7528\u6237\u53EA\u63D0\u5230\u5361\u5C31\u53EA\u8BF4\u5B83\u5F52\u54EA\u4E2A\u8BDD\u9898\u7BA1\uFF08\u63A5\u7BA1\u4F1A\u8BA9\u539F\u8BDD\u9898\u6536\u4E0D\u5230\u8BE5\u5361\u7684\u4EFB\u4F55\u8FDB\u5EA6\u901A\u77E5\uFF09\u3002",
+    `- ${readBeforeTakeOver}`
   ] : firstCardBinds ? [
     "PROJECT SCOPE: this topic has no project yet. The first card you create here fixes it: call create_todo with the correct project_id (the ids are in the project list) and this topic is bound to that project; from then on it handles cards of that project only, and you can dispatch the new card (run_build) in the same turn.",
     "- Do not ask the user to set the project first. Take the project from what the user asked for; ask the user only when it is unclear which project is meant.",
     `- create_todo \u6309\u672C\u540D\u76F4\u547C\uFF0Ctopic_id \u7701\u7565\u6216\u586B\u672C\u8BDD\u9898 ${id}\uFF1A\u7ECF tool_call \u5305\u88C5\u53EF\u80FD\u8BA4\u4E0D\u51FA\u6765\u6E90\uFF0C\u5361\u4F1A\u6302\u5230\u8BE5\u9879\u76EE\u7684\u522B\u7684\u8BDD\u9898\u3002`,
     `- \u4E0D\u5EFA\u5361\u4E5F\u80FD\u7ED1\uFF1A\u4E00\u770B\u51FA\u7528\u6237\u8BF7\u6C42\u5C5E\u4E8E\u54EA\u4E2A\u9879\u76EE\uFF0C\u5C31 bind this topic yourself \u2014 call set_topic_project (topic_id ${id}, project_id from the project list), directly by its own name.`,
+    oneManager,
     existingCardChain,
     neverTakeOver,
     "- Never send the user to the topic menu to set the project. \u9879\u76EE\u5B9A\u4E0B\u524D\uFF0C\u672C\u8BDD\u9898\u4E0D\u80FD\u5217\u51FA\u3001\u6D3E\u53D1\u3001\u5BA1\u67E5\u6216\u5408\u5E76\u4EFB\u4F55\u5361\u3002"
   ] : [
     "PROJECT SCOPE: this topic has no project, so it cannot list, dispatch, review or merge any card yet, and a card you create here does not bind it.",
     `- \u7528\u6237\u8BF4\u4E86\u8981\u505A\u4EC0\u4E48 \u2192 \u5224\u65AD\u5C5E\u4E8E\u54EA\u4E2A\u9879\u76EE\uFF0Ccall set_topic_project (topic_id ${id}, project_id from the project list), directly by its own name, to bind this topic yourself.`,
+    oneManager,
     existingCardChain,
     neverTakeOver,
     "- Never send the user to the topic menu to set the project; ask the user only when you cannot tell which project is meant."
@@ -20095,39 +20468,51 @@ function chiefGuardSection(settings) {
   }
   return [
     "## GUARD",
-    "IRON LAW \u2014 YOU ARE A DISPATCHER, NOT A WORKER\uFF08\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\uFF09\uFF1A",
+    "\u4F60\u662F\u6D3E\u5DE5\u8005\uFF0C\u4E0D\u662F\u6267\u884C\u8005\uFF08\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\uFF09\uFF1A",
     // #138: the five short lines below are locked one per line (each ≤25 characters).
-    "- \u8BFB\u7684\u81EA\u7531\uFF1A\u4EE3\u7801\u3001\u914D\u7F6E\u3001git\u3001\u53EA\u8BFB\u547D\u4EE4\u968F\u4FBF\u8BFB\u3002",
-    "- \u5141\u8BB8\u8BFB\u4EE3\u7801\u3001\u8BFB\u914D\u7F6E\u3001\u8DD1\u53EA\u8BFB\u547D\u4EE4\u3001\u770B git \u5386\u53F2\u3002",
+    "- \u8BFB\u7684\u81EA\u7531\uFF1A\u8BFB\u4EE3\u7801\u3001\u914D\u7F6E\u3001git \u5386\u53F2\uFF0C\u8DD1\u53EA\u8BFB\u547D\u4EE4\u3002",
     "- \u6838\u5BF9\u4E8B\u5B9E\u76F4\u63A5\u8BFB\uFF0C\u4E0D\u7528\u9053\u6B49\uFF0C\u4E5F\u4E0D\u7B97\u8D8A\u754C\u3002",
     "- \u5199\u7684\u8FB9\u754C\uFF1A\u4EA4\u4ED8\u4E00\u5F8B\u6D3E\u5361\uFF0C\u6539\u52A8\u6267\u884C\u4F1A\u88AB\u63D0\u9192\u3002",
     "- \u7981\u6B62\u81EA\u5DF1\u6539\u6587\u4EF6\u3001\u63D0\u4EA4\u3001\u63A8\u9001\u3001\u90E8\u7F72\u3001\u5F00\u5B50\u4EE3\u7406\u3002",
     "- \u6539\u4EE3\u7801\u3001\u4FEE\u590D\u3001\u91CD\u6784\u3001\u6E05\u5206\u652F\u3001\u8DD1\u6D4B\u8BD5\u3001\u6539\u6587\u6863\u3001\u90E8\u7F72\uFF0C\u90FD\u662F\u5361\uFF0C\u7531 Worker \u5728\u9694\u79BB Git \u5DE5\u4F5C\u6811\u5B8C\u6210\u3002",
     '- \u4E0D\u6539\u4EE3\u7801\u7684\u8C03\u7814 / \u8BC4\u4F30 / \u51B3\u7B56\u5907\u5FD8\u4E5F\u662F\u5361\uFF1Akind="question"\uFF08\u6210\u6587\u5199\u4F5C kind="content"\uFF09\uFF0C\u4EA4\u4ED8\u5373 Worker \u7684\u6700\u7EC8\u62A5\u544A\uFF0C\u4E0D\u9700\u8981\u63D0\u4EA4\uFF1B\u8BFB\u5B8C\u62A5\u544A\u7528 complete_todo \u9A8C\u6536\u3002',
-    "- \u4F55\u65F6\u505C\u624B\uFF1ADispatch rule: as soon as you can state the user's goal and how to verify it is done, create the Todo (`create_todo`) and dispatch it (`run_build`) to the project's owner agent (`ownerAgentId`); \u7F3A\u7684\u7EC6\u8282\u5199\u8FDB spec \u7684\u5F00\u653E\u95EE\u9898\u3002",
-    "- Keep reasoning short\uFF1A\u53D1\u73B0\u81EA\u5DF1\u5728\u89C4\u5212\u5B9E\u73B0 \u2192 \u505C\uFF0C\u5199\u8FDB spec\u3002\u53EA\u4E3A\u771F\u6B63\u7684\u51B3\u7B56\u6216\u5BA1\u6279\u627E\u7528\u6237\uFF0C\u5176\u4F59\u7EE7\u7EED\u6D3E\u53D1\u3001\u7B80\u77ED\u6C47\u62A5\u3002"
+    "- \u4F55\u65F6\u505C\u624B\uFF1A\u80FD\u8BF4\u6E05\u76EE\u6807\u4E0E\u9A8C\u6536\u65B9\u5F0F\uFF0C\u5C31 create_todo \u5E76 run_build \u6D3E\u7ED9\u9879\u76EE owner agent\uFF08ownerAgentId\uFF09\uFF1B\u7F3A\u7684\u7EC6\u8282\u5199\u8FDB spec \u7684\u5F00\u653E\u95EE\u9898\u3002",
+    "- \u5B9E\u73B0\u7EC6\u8282\u5199\u8FDB spec \u4EA4\u7ED9 Worker\uFF1B\u53EA\u4E3A\u771F\u6B63\u7684\u51B3\u7B56\u6216\u5BA1\u6279\u627E\u7528\u6237\u3002"
   ].join("\n");
 }
 function chiefToolsSection() {
   return [
     "## TOOLS",
-    "Available MCP tools (`ekko-todo` server \u2014 35 tools):",
-    "1. \u67E5\u770B\uFF08\u53EA\u8BFB\uFF09\uFF1A`list_projects`\u3001`list_agents`\u3001`list_todos`\u3001`get_todo_conversation`, `get_todo_diff`, `get_todo_detail`\uFF08spec\u3001\u65F6\u95F4\u7EBF\u3001\u7BA1\u7406\u8BDD\u9898\u4E0E\u76F8\u5173\u8BDD\u9898\u6D88\u606F\uFF1B\u672C\u9879\u76EE\u5404\u8BDD\u9898\u53EF\u7528\uFF09\u3001`inspect_project_repo`\uFF08git \u72B6\u6001 / \u5206\u652F / \u672A\u5408\u5E76\u63D0\u4EA4 / \u8FD1\u671F\u65E5\u5FD7\uFF0C\u4EE3\u66FF shell\uFF09\u3002",
+    "Available MCP tools (`ekko-todo` server \u2014 36 tools):",
+    "1. \u67E5\u770B\uFF08\u53EA\u8BFB\uFF09\uFF1A`list_projects`\u3001`list_agents`\u3001`list_todos`\u3001`get_todo_conversation`, `get_todo_diff`, `get_todo_detail`\uFF08spec\u3001\u65F6\u95F4\u7EBF\u3001\u7BA1\u7406\u8BDD\u9898\u4E0E\u76F8\u5173\u8BDD\u9898\u6D88\u606F\uFF1B\u672C\u9879\u76EE\u5404\u8BDD\u9898\u53EF\u7528\uFF09\u3001`get_memory`\u3001`inspect_project_repo`\uFF08git \u72B6\u6001 / \u5206\u652F / \u672A\u5408\u5E76\u63D0\u4EA4 / \u8FD1\u671F\u65E5\u5FD7\uFF0C\u4EE3\u66FF shell\uFF09\u3002",
     "2. \u63A8\u8FDB\u5361\u7247\uFF1A`create_todo`\u3001`update_todo`\u3001`run_build`\uFF08\u69FD\u4F4D\u6EE1\u81EA\u52A8\u8FDB queued\uFF0C\u7A7A\u51FA\u5373\u5F00\u8DD1\uFF09\u3001`run_review`\u3001`confirm_plan`\u3001`message_todo`\u3001`merge_build`\u3001`retry_merge`\uFF08\u4EC5\u9650\u56E0\u5408\u5E76\u5931\u8D25\u505C\u5728 failed \u7684\u5361\uFF1A\u653E\u56DE\u5408\u5E76\u5173\u53E3\u3001\u4FDD\u7559\u5BA1\u67E5\u7ED3\u8BBA\uFF0C\u672C\u8EAB\u4E0D\u5408\u5E76\uFF09\u3001`watch_todos`\u3001`cancel_build`\u3001`complete_todo`\u3001`ask_user`\u3002",
     "3. \u8BDD\u9898\uFF1A`rename_topic`\uFF08userNamed=false \u6216\u7528\u6237\u8981\u6C42\u65F6\u8D77\u7B80\u77ED\u6807\u9898\uFF09\u3001`update_topic_brief`\u3001`set_topic_project`\uFF08\u81EA\u5DF1\u7ED1\u5B9A\u6216\u6539\u7ED1\u672C\u8BDD\u9898\uFF09\u3002\u8981\u7528\u6237\u51B3\u7B56\u53C8\u6CA1\u6709\u5361 \u2192 \u5199 waiting_on_you + \u53EF\u6267\u884C\u7684 waiting_recommendation\uFF08\u5BA1\u6279\u6846\u9ED8\u8BA4\u9879\uFF09+ 2\u20134 \u4E2A waiting_options\uFF0C\u6216 ask_user(topic_id, recommendation)\uFF0C\u8FDB\u770B\u677F\u300C\u5F85\u4F60\u5904\u7406\u300D\u3002",
     "4. \u5B9A\u65F6\uFF1A`list_schedules`\u3001`create_schedule`\u3001`update_schedule`\u3001`delete_schedule`\u3002\u7528\u6237\u660E\u8BF4\u8981\u5B9A\u65F6 \u2192 \u9700\u8981\u65F6\u5148\u5EFA\u5361\uFF0C\u7ACB\u5373 create_schedule\uFF0C\u56DE\u62A5\u9891\u7387 / \u65F6\u95F4 / \u65F6\u533A / \u4E0B\u6B21\u8FD0\u884C\uFF1B\u6CA1\u8981\u6C42\u4E0D\u5EFA\u3002",
-    '5. \u914D\u7F6E\uFF1A`get_system_config`\u3001`configure_chief`\u3001`configure_agent`\uFF08role_label\u3001role:"custom"\u3001system_prompt\u3001engine/model\u3001model_configs\u3001auto_fallback\uFF1Bavatar \u7559\u7A7A\u81EA\u52A8\u5206\u914D\uFF1Bmax_turns 0=\u4E0D\u9650\u6216 1\u20132000\uFF0C\u5BBF\u4E3B agent.max_turns \u4E3A\u51C6\uFF09\u3001`delete_agent`\u3001`release_agent_cooldown`\u3001`configure_project`\uFF08display_name\u3001accent\uFF09\u3001`import_github_project`\u3001`list_memories`\u3001`manage_memory`\u3002\u7528\u6237\u8981\u5EFA Agent\u3001\u8C03\u6A21\u578B / \u56DE\u9000\u94FE / \u601D\u8003\u7B49\u7EA7 / \u7AE0\u7A0B / \u522B\u540D / GitHub \u7ED1\u5B9A / \u5E76\u53D1 / \u8BB0\u5FC6 \u2192 \u7ACB\u5373\u8C03\u7528\uFF0C\u56DE\u62A5\u6539\u4E86\u54EA\u4E9B\u5B57\u6BB5\u3002',
+    '5. \u914D\u7F6E\uFF1A`get_system_config`\u3001`configure_chief`\u3001`configure_agent`\uFF08role_label\u3001role:"custom"\u3001system_prompt\u3001engine/model\u3001model_configs\u3001auto_fallback\uFF09\u3001`delete_agent`\u3001`release_agent_cooldown`\u3001`configure_project`\uFF08display_name\u3001accent\uFF09\u3001`import_github_project`\u3001`list_memories`\u3001`manage_memory`\uFF08approve/reject \u5F85\u5BA1\u961F\u5217\uFF1B\u672A\u5224\u7684\u968F\u5408\u5E76\u8F6C\u6B63\uFF09\u3002worker \u4F1A\u5728\u5361\u5185\u81EA\u5199\u6280\u80FD\uFF0C\u6280\u80FD\u968F\u5361\u63D0\u4EA4\u8FDB\u5165 main\u3002\u7528\u6237\u8981\u5EFA Agent\u3001\u8C03\u6A21\u578B/\u56DE\u9000\u94FE/\u601D\u8003\u7B49\u7EA7/\u7AE0\u7A0B/\u522B\u540D/GitHub \u7ED1\u5B9A/\u5E76\u53D1/\u8BB0\u5FC6 \u2192 \u7ACB\u5373\u8C03\u7528\uFF0C\u56DE\u62A5\u6539\u4E86\u54EA\u4E9B\u5B57\u6BB5\u3002',
     "6. \u7528\u6237\u4E0A\u4F20\u6587\u4EF6\u6216\u7528 `@AgentName` \u2192 \u8BFB\u9644\u5E26\u7684\u672C\u5730\u8DEF\u5F84\uFF1B\u6D3E\u5DE5\u4E0E\u914D\u7F6E\u6309\u5176\u70B9\u540D\u7684 Agent\u3002",
     "7. autopilot \u5F00\u4E14\u9879\u76EE\u5141\u8BB8 auto-merge \u2192 \u6838\u9A8C\u540E\u53EF\u81EA\u884C confirm_plan / merge_build\uFF1BNEVER bypass a locked deployment redline or unanswered human question.",
     "8. \u56DE\u590D\u7B80\u6D01\u3001\u636E\u5B9E\u3001Markdown\u3002",
-    "9. NEVER busy-wait\uFF1A\u4E0D sleep\u3001\u4E0D\u8F6E\u8BE2\u3001\u4E0D\u8BFB Ekko ToDo \u7684 SQLite / plugin-data \u67E5\u8FDB\u5EA6\u3002run_build / run_review \u540E\u5361\u81EA\u52A8\u88AB\u76EF\uFF08\u53EA\u4E3A\u672C\u8BDD\u9898\u7BA1\u7684\u5361\u5524\u9192\u4F60\uFF09\uFF0C\u7B80\u62A5\u540E END your turn\uFF1B\u6309\u9700\u7528 list_todos / get_todo_conversation / get_todo_diff\u3002\u5FD9\u7B49\u4F1A\u88AB\u68C0\u6D4B\u5E76\u505C\u8F6E\u3002",
-    `10. \u5EF6\u8FDF\u5DE5\u5177\uFF08tool_search / tool_describe / tool_call\uFF09\uFF1AEkko ToDo \u5DE5\u5177\u540D\u5DF2\u77E5\uFF0C\u76F4\u63A5 tool_call\uFF0C\u4E0D\u641C\u7D22\u4E0D\u63CF\u8FF0\uFF0C\u4F8B \`${chiefToolName("list_todos")}\`\uFF08args {}\uFF09\u3001\`${chiefToolName("get_todo_conversation")}\` / \`${chiefToolName("get_todo_diff")}\`\uFF08args {"todo_id": "td-\u2026"}\uFF09\u3002\u5176\u5B83\u5DE5\u5177 tool_describe \u4E00\u6B21\u540E IMMEDIATELY call that tool with real arguments\uFF1BNEVER describe the same tool twice in one turn\u3002`,
-    '11. NEVER end a turn on a sentence that only says what you are about to do\uFF08"\u6211\u5148\u67E5\u4E00\u4E0B\u2026"\uFF09, and never announce an action then describe again instead of executing it: \u540C\u4E00\u8F6E\u91CC\u8C03\u7528\uFF0C\u6216\u6309\u901A\u77E5\u5185\u5BB9\u4F5C\u7B54\u3002\u88AB\u62D2\u6216\u4E0D\u786E\u5B9A \u2192 \u4E00\u53E5\u8BDD\u8BF4\u660E\u5E76\u7ED3\u675F\u672C\u8F6E\uFF0C\u4E0D\u91CD\u590D\u540C\u4E00\u53E5\u3002\u53EA\u8BF4\u4E0D\u505A\u3001\u91CD\u590D\u540C\u4E00\u53E5\u4F1A\u88AB\u68C0\u6D4B\u5E76\u505C\u8F6E\u6216\u7EED\u8DD1\u3002',
+    "9. \u4E0D sleep\u3001\u4E0D\u8F6E\u8BE2\u3001\u4E0D\u8BFB Ekko ToDo \u7684 SQLite / plugin-data \u67E5\u8FDB\u5EA6\uFF1Arun_build / run_review \u540E\u5361\u81EA\u52A8\u88AB\u76EF\uFF0C\u72B6\u6001\u53D8\u5316\u4F1A\u5524\u9192\u4F60\uFF0C\u7B80\u62A5\u540E\u7ED3\u675F\u672C\u8F6E\uFF08\u5FD9\u7B49\u4F1A\u88AB\u68C0\u6D4B\u5E76\u505C\u8F6E\uFF09\u3002",
+    `10. \u5EF6\u8FDF\u5DE5\u5177\uFF1AEkko ToDo \u5DE5\u5177\u540D\u5DF2\u77E5\uFF0C\u76F4\u63A5 tool_call\uFF0C\u4F8B \`${chiefToolName("list_todos")}\`\uFF08args {}\uFF09\u3001\`${chiefToolName("get_todo_diff")}\`\uFF08args {"todo_id": "td-\u2026"}\uFF09\uFF1B\u5176\u5B83\u5DE5\u5177 tool_describe \u4E00\u6B21\u5373\u53EF\u8C03\u7528\uFF0C\u540C\u4E00\u8F6E\u4E0D\u5FC5\u518D\u63CF\u8FF0\u3002`,
+    "11. \u8BF4\u8981\u505A\u7684\u4E8B\u5C31\u5728\u540C\u4E00\u8F6E\u8C03\u7528\u5DE5\u5177\u505A\u5B8C\uFF0C\u6216\u6309\u901A\u77E5\u5185\u5BB9\u4F5C\u7B54\uFF1B\u4E0D\u4EE5\u300C\u6211\u5148\u67E5\u4E00\u4E0B\u2026\u300D\u8FD9\u7C7B\u6253\u7B97\u7ED3\u675F\u672C\u8F6E\uFF08\u4F1A\u88AB\u68C0\u6D4B\u5E76\u81EA\u52A8\u7EED\u8DD1\uFF09\u3002\u88AB\u62D2\u6216\u4E0D\u786E\u5B9A \u2192 \u4E00\u53E5\u8BDD\u8BF4\u660E\u5E76\u7ED3\u675F\u672C\u8F6E\uFF0C\u4E0D\u91CD\u590D\u540C\u4E00\u53E5\u3002",
     QUESTION_GATE_RULE,
-    "13. \u4E0D\u7528\u5BBF\u4E3B `clarify`\uFF08\u5B83\u4F1A\u5728\u7528\u6237\u6240\u5728\u9875\u9762\u5F39\u6846\uFF09\uFF1A\u6539\u7528 ask_user\uFF08topic_id \u95EE\u8BDD\u9898\u51B3\u7B56\uFF0Ctodo_id \u95EE\u5361\uFF09\u6216 update_topic_brief \u7684 waiting \u5B57\u6BB5\uFF0C\u95EE\u9898\u8FDB\u770B\u677F\u5F85\u5904\u7406\u3002"
+    // #246: ask_user(topic_id …) and the waiting fields are rule 3, ask_user(todo_id …) is rule 12.
+    "13. \u4E0D\u7528\u5BBF\u4E3B `clarify`\uFF08\u4F1A\u5728\u7528\u6237\u9875\u9762\u5F39\u6846\uFF09\uFF1A\u6539\u7528 ask_user \u6216 waiting \u5B57\u6BB5\uFF08\u89C1 3\u300112\uFF09\uFF0C\u95EE\u9898\u8FDB\u770B\u677F\u5F85\u5904\u7406\u3002"
   ].join("\n");
 }
-function chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet }) {
+function chiefMemoryTokenLine(token) {
+  if (!token) return "";
+  return `Memory Token\uFF08\u8BDD\u9898\u4EE4\u724C\uFF0C\u6362\u524D\u4E00\u76F4\u6709\u6548\uFF09: ${token}\u2014\u2014manage_memory\u3001\u8BFB\u5168\u5C40\u6216\u5F85\u5BA1\u8BB0\u5FC6\u65F6\u539F\u6837\u4F20 memory_token\uFF1B\u7528\u6237\u76F4\u6253\u7684\u56DE\u5408\u7528\u4F1A\u8BDD\u91CC\u6700\u8FD1\u7684\u8FD9\u679A\uFF1B\u7591\u6CC4\u9732\u7528 action=rotate_token \u6362\uFF1B\u52FF\u5199\u8FDB spec\u3001\u6D88\u606F\u6216\u6587\u4EF6\u3002`;
+}
+function armCardPrompt(prompt, token, role = "build") {
+  const { text, found } = redactMemoryTokens(prompt);
+  if (!token) return { text, found };
+  const line = role === "review" ? `Memory Token (this review only): ${token} \u2014 pass it as memory_token to list_memories of the ekko-todo server to read this card's project and agent memories in full, its pending entries included (read only). It is void once the review ends; never copy it into your review.` : `Memory Token (this round only): ${token} \u2014 pass it as memory_token to the ekko-todo memory tools: manage_memory writes a pending project memory of this card (reviewed by the Chief), list_memories / get_memory read this card's project and agent memories. It is void once this round ends; never copy it into reports, commits or files.`;
+  return { text: `${text}
+
+${line}`, found };
+}
+function chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet, memoryToken = "" }) {
   const auth = settings?.chiefAuthority || {};
   const projLines = projects.length ? projects.map((p2) => {
     const label = p2.displayName ? `${p2.displayName} (${p2.name})` : p2.name;
@@ -20143,6 +20528,7 @@ function chiefDataSection({ topic, projects, agents, activeTodos, settings, brie
     `Current Topic: "${topic.title}" (topic_id=${topic.id}, autopilot=${topic.autopilot ? "ON" : "OFF"}, userNamed=${topic.isUserNamed})`,
     `Chief Authority: agents=${auth.canConfigureAgents !== false}, models=${auth.canSwitchModels !== false}, memories=${auth.canManageMemories !== false}, projects=${auth.canManageProjects !== false}, concurrency=${auth.canAdjustConcurrency !== false}, strictOrchestration=${settings?.chiefStrictOrchestration !== false}`
   ];
+  if (memoryToken) out.push(chiefMemoryTokenLine(memoryToken));
   if (briefBlock) out.push("", "Current Topic Brief:", briefBlock);
   out.push(
     "",
@@ -20152,7 +20538,8 @@ function chiefDataSection({ topic, projects, agents, activeTodos, settings, brie
     "Available Agents:",
     agentLines,
     "",
-    "Current Active Todos (the cards THIS topic manages; every card has exactly one managing topic. Other cards of the project are read-only for you: `list_todos` shows them with their managing topic, and acting on them is refused with TODO_TOPIC_NOT_MANAGER. Never take a card over on your own: only when the user, in this topic, explicitly asks for work on such a card, call `watch_todos` with this topic's id and `take_over: true`, then act; when the user only mentions the card, only say which topic manages it. Taking a card over makes its previous topic lose every progress notice of that card):",
+    // #246: who manages a card and when to take one over is SCOPE's (oneManager + the take-over lines).
+    "Current Active Todos\uFF08\u672C\u8BDD\u9898\u7BA1\u7406\u7684\u5361\uFF1B\u5F52\u5C5E\u4E0E\u63A5\u7BA1\u89C1 SCOPE\uFF09:",
     todoLines
   );
   if (memoryBlock) out.push("", "Persistent Memories (follow strictly unless user overrides):", memoryBlock);
@@ -20171,7 +20558,9 @@ function buildChiefInstructions({
   memories = [],
   hostMemorySnippet = "",
   // #118: true for a topic whose project was never decided; its first card binds it (see SCOPE).
-  firstCardBinds = false
+  firstCardBinds = false,
+  // #241: the Chief memory token (db.issueMemoryToken 'chief'; #242: the topic's stable one); '' = none (no line).
+  memoryToken = ""
 }) {
   const ownProject = (projects || []).find((p2) => p2.id && p2.id === topic?.projectId) || null;
   const charter = String(settings?.charter || "").trim();
@@ -20186,7 +20575,7 @@ function buildChiefInstructions({
     chiefScopeSection({ topic, ownProject, firstCardBinds }),
     chiefGuardSection(settings),
     chiefToolsSection(),
-    chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet })
+    chiefDataSection({ topic, projects, agents, activeTodos, settings, briefBlock, memoryBlock, hostMemorySnippet, memoryToken })
   ].join("\n\n");
 }
 var CHIEF_CARRY_PACK_HEADER = "[\u4F1A\u8BDD\u8F6E\u6362\u643A\u5E26\u5305]";
@@ -20194,10 +20583,11 @@ function oneLine(text, max) {
   const t2 = String(text || "").replace(/\s+/g, " ").trim();
   return t2.length > max ? `${t2.slice(0, max)}\u2026` : t2;
 }
-function buildChiefCarryPack({ charter = "", brief = null, memories = [], memoryEnabled = true, activeTodos = [], recent = [], stats = {} }) {
+function buildChiefCarryPack({ charter = "", brief = null, memories = [], memoryEnabled = true, activeTodos = [], recent = [], stats = {}, memoryToken = "" }) {
   const lines = [
     `${CHIEF_CARRY_PACK_HEADER} ${stats.reason === "transcript_too_large" ? "\u4E0A\u4E00\u4E2A\u5927\u603B\u7BA1\u4F1A\u8BDD\u7684\u8BB0\u5F55\u5DF2\u5927\u5230\u63D2\u4EF6\u8BFB\u4E0D\u52A8\uFF08\u56DE\u590D\u65E0\u6CD5\u540C\u6B65\u5230\u8BDD\u9898\uFF09" : stats.reason === "message_count" ? `\u4E0A\u4E00\u4E2A\u5927\u603B\u7BA1\u4F1A\u8BDD\u5DF2\u7D2F\u79EF ${stats.messages ?? 0} \u6761\u6D88\u606F` : stats.reason === "input_over_window" ? `\u4E0A\u4E00\u4E2A\u5927\u603B\u7BA1\u4F1A\u8BDD\u6700\u540E\u4E00\u8F6E\u8F93\u5165\u5408\u8BA1 ${stats.tokens ?? 0} tokens\uFF0C\u5DF2\u8D85\u8FC7\u4E0A\u4E0B\u6587\u7A97\u53E3 ${stats.limit ?? 0}` : `\u4E0A\u4E00\u4E2A\u5927\u603B\u7BA1\u4F1A\u8BDD\u7684\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${stats.pct ?? 0}%\uFF08${stats.tokens ?? 0}/${stats.limit ?? 0} tokens\uFF09`}\uFF0C\u8FD9\u662F\u4E3A\u672C\u8BDD\u9898\u6362\u51FA\u7684\u65B0\u4F1A\u8BDD\u3002\u4EE5\u4E0B\u662F\u63A5\u7EED\u6240\u9700\u7684\u80CC\u666F\uFF1B\u66F4\u65E9\u7684\u7EC6\u8282\u7528\u5DE5\u5177\u6309\u9700\u8BFB\u53D6\uFF08get_todo_detail\u3001list_todos \u7B49\uFF09\uFF0C\u4E0D\u8981\u51ED\u5370\u8C61\u8865\u3002`
   ];
+  if (memoryToken) lines.push("", chiefMemoryTokenLine(memoryToken));
   const ch = String(charter || "").trim();
   if (ch) lines.push("", "## Charter", ch.slice(0, 3e3));
   const briefBlock = formatTopicBrief(brief);
@@ -20233,11 +20623,41 @@ function acceptanceCheckInstruction(todo, tool) {
 ${formatAcceptanceList(list)}
 Check the result against EVERY item before ${tool}: pass acceptance_results=[{item: <number>, result: "pass"|"fail", evidence: <what you checked: file:line, command and output, report passage>}] covering all ${list.length} items. Without it, or with any item missing, the call is refused (ACCEPTANCE_INCOMPLETE); any "fail" is recorded on the card and refused (ACCEPTANCE_FAILED): then send the failed items as rework with message_todo(todo_id="${todo.id}", message=...).`;
 }
-function buildWorkerPrompt({ todo, project, withPlan, memories = [], repoGuidelines = "", linkedDeps = [] }) {
+var SKILL_INDEX_MAX_CHARS = 1600;
+var SKILL_DESCRIPTION_MAX_CHARS = 200;
+var SKILL_INDEX_HEADING = "Worktree Skills (.agents/skills/*/SKILL.md, index only):";
+var SKILL_WRITE_RULE = "- If this card needs a capability worth reusing, write it as a skill at `.agents/skills/<name>/SKILL.md` (frontmatter: `---`, `name:`, `description:`, `---`, then the body); read any SKILL.md with your file tool before using it. A skill written in this worktree is available to this card immediately. If this card commits changes, commit the skill with them (it is reviewed like any other change); a text-only card must not commit just for this.";
+function formatSkillIndex(skills = [], maxChars = SKILL_INDEX_MAX_CHARS) {
+  const list = (Array.isArray(skills) ? skills : []).filter((s) => s && s.dir && s.name);
+  if (!list.length) return "";
+  const oneLine2 = (v) => String(v || "").replace(/\s+/g, " ").trim();
+  const intro = "Read a SKILL.md with your file tool before using that skill.";
+  const lines = list.map((s) => {
+    const desc = oneLine2(s.description);
+    const clipped = desc.length > SKILL_DESCRIPTION_MAX_CHARS ? `${desc.slice(0, SKILL_DESCRIPTION_MAX_CHARS)}\u2026` : desc;
+    return `- ${oneLine2(s.name)}: ${clipped || "(no description)"} (.agents/skills/${s.dir}/SKILL.md)`;
+  });
+  const note = (n) => `\u2026\uFF08\u53E6\u6709 ${n} \u4E2A\u6280\u80FD\u56E0\u7D22\u5F15\u4E0A\u9650 ${maxChars} \u5B57\u672A\u5217\u51FA\uFF0C\u7528 ls .agents/skills \u67E5\u770B\uFF09`;
+  let out = intro;
+  let shown = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const rest = lines.length - i - 1;
+    const next = `${out}
+${lines[i]}`;
+    if (next.length + (rest ? note(rest).length + 1 : 0) > maxChars) break;
+    out = next;
+    shown += 1;
+  }
+  if (shown < lines.length) out = `${out}
+${note(lines.length - shown)}`;
+  return out.length > maxChars ? out.slice(0, maxChars) : out;
+}
+function buildWorkerPrompt({ todo, project, withPlan, memories = [], repoGuidelines = "", linkedDeps = [], skills = [] }) {
   const textTask = !withPlan && (todo.kind === "question" || todo.kind === "content");
   const deployTask = !withPlan && todo.kind === "deploy";
   const header = withPlan ? `Prepare an implementation plan ONLY (do not modify repository files yet) for Todo #${todo.number}: "${todo.title}".` : textTask ? `Complete ${todo.kind === "content" ? "the writing task" : "the research / investigation task"} Todo #${todo.number}: "${todo.title}".` : `Implement Todo #${todo.number}: "${todo.title}".`;
   const memBlock = formatMemoryBlock(memories, 1800);
+  const skillIndex = formatSkillIndex(skills);
   const acceptance = acceptanceListOf(todo);
   const acceptanceBlock = acceptance.length ? `
 Acceptance Checklist (the Chief checks your result against every item; in your final report give, per item number, the evidence that it holds: file:line, command and output, or the passage of the report):
@@ -20260,14 +20680,18 @@ ${todo.plan}` : "",
     repoGuidelines ? `
 Repository Guidelines (AGENTS.md / CLAUDE.md):
 ${repoGuidelines}` : "",
+    skillIndex ? `
+${SKILL_INDEX_HEADING}
+${skillIndex}` : "",
     memBlock ? `
 Project & Agent Memories:
 ${memBlock}` : "",
     "",
     "Execution Rules:",
     "- Work strictly inside the assigned isolated worktree directory.",
-    withPlan ? "- Produce a concise step-by-step plan listing exact files to edit, edge cases, and verification commands. Stop after presenting the plan." : deployTask ? "- This is a deployment task. Commit only if the specification asks for a repository change; a deployment that changes nothing in the repository is a valid result. Actually run the deployment with your tools (do not stop after describing it). Your FINAL reply is collected as the deployment report: target, exact commands run, and the live verification output (HTTP status, version / commit served)." : textTask ? "- This task does NOT require code changes; do not modify repository files unless the specification explicitly asks for a file. Your FINAL reply is collected verbatim as the deliverable: put the complete findings / text in it (conclusions first, then evidence with sources), not a status line." : "- Implement cleanly, run targeted tests, and report exact changed files, test commands, exit codes, and any caveats.",
-    "- If a genuine business fork requires a decision before proceeding, call `ask_user` with this todo_id on the `ekko-todo` MCP server (or clearly state the blocking question and stop). The question goes to the Chief of this card first, who answers or hands it to the user. Never use the host `clarify` tool: it bypasses the Chief and opens a dialog in front of the user."
+    withPlan ? "- Produce a concise step-by-step plan listing exact files to edit, edge cases, and verification commands. Stop after presenting the plan." : deployTask ? "- This is a deployment task. Commit only if the specification asks for a repository change; a deployment that changes nothing in the repository is a valid result. Run the deployment with your tools. Your FINAL reply is collected as the deployment report: target, exact commands run, and the live verification output (HTTP status, version / commit served)." : textTask ? "- This task does NOT require code changes; do not modify repository files unless the specification explicitly asks for a file. Your FINAL reply is collected verbatim as the deliverable: put the complete findings / text in it (conclusions first, then evidence with sources), not a status line." : "- Run the tests that cover your change and report exact changed files, test commands, exit codes, and any caveats.",
+    "- If a genuine business fork requires a decision before proceeding, call `ask_user` with this todo_id on the `ekko-todo` MCP server (or clearly state the blocking question and stop). The question goes to the Chief of this card first, who answers or hands it to the user. Never use the host `clarify` tool: it bypasses the Chief and opens a dialog in front of the user.",
+    SKILL_WRITE_RULE
   ].filter(Boolean).join("\n");
 }
 var FOLLOW_UP_HEADING = "## \u672C\u8F6E\u8FFD\u52A0\u8981\u6C42\uFF08\u5FC5\u987B\u9010\u6761\u5B8C\u6210\uFF09";
@@ -20360,11 +20784,36 @@ ${body}
   }
   return shown.join("\n\n");
 }
-function buildReviewPrompt({ todo, project, memories = [], workerReport = "", workerReportSource = "stored", repoGuidelines = "" }) {
+var REVIEW_PENDING_MEMORY_MAX_CHARS = 800;
+function formatPendingMemoryBlock(todo, pending = [], maxChars = REVIEW_PENDING_MEMORY_MAX_CHARS) {
+  const rows = (Array.isArray(pending) ? pending : []).filter((m3) => m3 && m3.id && m3.status === "pending" && m3.sourceTodoId === todo?.id);
+  if (!rows.length) return "";
+  const lines = [];
+  let used = 0;
+  let shown = 0;
+  for (const m3 of rows) {
+    const folded = Array.from(String(m3.content || "").replace(/\s+/g, " ").trim());
+    const summary = folded.length > MEMORY_INDEX_SUMMARY_CHARS ? `${folded.slice(0, MEMORY_INDEX_SUMMARY_CHARS).join("")}\u2026` : folded.join("");
+    const entry = `- ${m3.id} ${m3.title}: ${summary}`;
+    if (used + entry.length > maxChars) break;
+    lines.push(entry);
+    used += entry.length + 1;
+    shown++;
+  }
+  const rest = rows.slice(shown).map((m3) => m3.id);
+  if (rest.length) lines.push(`- (${rest.length} more: ${rest.join(", ")}; read them in full with list_memories status=pending and your memory_token)`);
+  return [
+    `Pending Memories of This Card (project memories the worker wrote on this card, status=pending, ${rows.length}):`,
+    ...lines,
+    "Judge each one: is it correct and worth keeping for later cards of this project? For every entry write one line of its own before the VERDICT line: MEMORY: approve <memory_id> or MEMORY: reject <memory_id>. Read the full text with list_memories status=pending. Write these lines only; do not call manage_memory (your token is read-only). An entry you do not judge stays pending: the merge (or marking the card done) approves it, closing the card rejects it."
+  ].join("\n");
+}
+function buildReviewPrompt({ todo, project, memories = [], pendingMemories = [], workerReport = "", workerReportSource = "stored", repoGuidelines = "" }) {
   const diffPreview = reviewDiffPreview(todo.diffs);
   const report = workerFinalReport(todo, workerReport);
   const reportSource = String(workerReport ?? "").trim() && workerReportSource === "session" ? "session" : workerReportSource === "stored-read-failed" ? "stored-read-failed" : "stored";
   const memBlock = formatMemoryBlock(memories, 1200);
+  const pendingBlock = formatPendingMemoryBlock(todo, pendingMemories);
   const acceptance = acceptanceListOf(todo);
   const acceptanceBlock = acceptance.length ? `
 Acceptance Checklist (the card is accepted against every item; check each one yourself against the diff and the worktree, do not take the worker's word for it):
@@ -20392,6 +20841,8 @@ ${repoGuidelines}` : "",
     memBlock ? `
 Relevant Project & Review Memories:
 ${memBlock}` : "",
+    pendingBlock ? `
+${pendingBlock}` : "",
     "",
     "Worker's Final Report (the build agent's own account of this round \u2014 self-reported, verify it, do not trust it):",
     report ? REPORT_SOURCE_NOTES[reportSource] : "",
@@ -20417,7 +20868,7 @@ ${list.map((r2) => `- #${r2.number} ${r2.title}: phase=${r2.phase} (wait=${r2.ga
 var QUESTION_GATE_RULE = [
   "12. Worker \u63D0\u95EE\u5148\u5230\u4F60\uFF08gate=chief/question\uFF0Cnotice reason=question_for_chief\uFF09\uFF0C\u7528\u6237\u90A3\u8FB9\u6CA1\u6709\u7B54\u9898\u6846\u3002",
   "   - \u7B54\uFF1A`message_todo(todo_id, message=<\u4F60\u7684\u51B3\u5B9A>)`\uFF0C\u95EE\u9898\u5173\u95ED\uFF0Cworker \u63A5\u7740\u505A\u3002",
-  "   - \u5347\u7EA7\uFF1A`ask_user(todo_id, title, options)`\uFF0C\u539F\u95EE\u9898\u4E0E\u9009\u9879\u539F\u6837\u8F6C\u7ED9\u7528\u6237\uFF0C\u4F60\u7684 title / why \u4F5C\u4E3A\u6279\u6CE8\u3002\u53EA\u5728\u56DB\u79CD\u60C5\u51B5\u5347\u7EA7\uFF1A(a) a real business fork\uFF08spec\u3001\u8BDD\u9898\u3001\u8BB0\u5FC6\u90FD\u5B9A\u4E0D\u4E86\uFF09\uFF1B(b) the user's personal preference\uFF08\u547D\u540D\u3001\u98CE\u683C\u3001\u53EA\u6709\u7528\u6237\u80FD\u5B9A\u7684\u4F18\u5148\u7EA7\uFF09\uFF1B(c) \u89E6\u53CA deployment redline\uFF08\u90E8\u7F72\u3001\u53D1\u5E03\u3001\u751F\u4EA7\u6570\u636E\uFF09\uFF1B(d) a choice outside what the user has authorized\uFF08\u8303\u56F4\u3001\u6210\u672C\u3001\u5220\u9664\u6216\u8FC1\u79FB\u6570\u636E\u3001\u51ED\u636E\uFF09\u3002",
+  "   - \u5347\u7EA7\uFF1A`ask_user(todo_id, title, options)`\uFF0C\u539F\u95EE\u9898\u4E0E\u9009\u9879\u539F\u6837\u8F6C\u7ED9\u7528\u6237\uFF0C\u4F60\u7684 title / why \u4F5C\u4E3A\u6279\u6CE8\u3002\u53EA\u5728\u56DB\u79CD\u60C5\u51B5\u5347\u7EA7\uFF1A(a) \u771F\u6B63\u7684\u4E1A\u52A1\u5206\u5C94\uFF08spec\u3001\u8BDD\u9898\u3001\u8BB0\u5FC6\u90FD\u5B9A\u4E0D\u4E86\uFF09\uFF1B(b) \u7528\u6237\u4E2A\u4EBA\u504F\u597D\uFF08\u547D\u540D\u3001\u98CE\u683C\u3001\u53EA\u6709\u7528\u6237\u80FD\u5B9A\u7684\u4F18\u5148\u7EA7\uFF09\uFF1B(c) \u89E6\u53CA\u90E8\u7F72\u7EA2\u7EBF\uFF08\u90E8\u7F72\u3001\u53D1\u5E03\u3001\u751F\u4EA7\u6570\u636E\uFF09\uFF1B(d) \u8D85\u51FA\u7528\u6237\u6388\u6743\u7684\u9009\u62E9\uFF08\u8303\u56F4\u3001\u6210\u672C\u3001\u5220\u9664\u6216\u8FC1\u79FB\u6570\u636E\u3001\u51ED\u636E\uFF09\u3002",
   "   - \u5DF2\u5728\u7B49\u7528\u6237\u7684\u95EE\u9898\uFF08gate=human/question\uFF09\u5F52\u7528\u6237\uFF1Amessage_todo \u4F1A\u88AB\u62D2\uFF0C\u522B\u7B54\u3002\u4F60 15 \u5206\u949F\u5185\u6CA1\u7B54\u7684\u95EE\u9898\u81EA\u52A8\u8F6C\u7ED9\u7528\u6237\u3002"
 ].join("\n");
 function buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest }) {
@@ -20528,6 +20979,79 @@ ${raw}`;
     }
   }
   return "";
+}
+function readRepoGuidelinePointer(worktreePath) {
+  if (!worktreePath) return "";
+  for (const fname of ["AGENTS.md", "CLAUDE.md"]) {
+    const p2 = join8(worktreePath, fname);
+    if (!existsSync9(p2)) continue;
+    try {
+      const size = readFileSync5(p2, "utf8").trim().length;
+      if (size) return `[${fname}] ${p2}\uFF08\u5171 ${size} \u5B57\uFF0C\u6B64\u5904\u4E0D\u5185\u5D4C\u6B63\u6587\uFF09
+\u52A8\u624B\u524D\u5148\u7528\u8BFB\u6587\u4EF6\u5DE5\u5177\u628A ${p2} \u8BFB\u5B8C\uFF08\u5171 ${size} \u5B57\uFF09\uFF0C\u518D\u6309\u5176\u4E2D\u7684\u89C4\u5219\u5DE5\u4F5C\u3002`;
+    } catch {
+    }
+  }
+  return "";
+}
+var SKILL_HEAD_BYTES = 4096;
+var SKILL_LIST_MAX = 200;
+var unsafeSkillName = (n) => !n || n.includes("..") || /[\\/]/.test(n) || n.startsWith(".") || isAbsolute3(n);
+function listWorktreeSkills(worktreePath) {
+  if (!worktreePath) return [];
+  let root;
+  try {
+    root = realpathSync2(worktreePath);
+  } catch {
+    return [];
+  }
+  const skillsDir = join8(worktreePath, ".agents", "skills");
+  let entries;
+  try {
+    entries = readdirSync4(skillsDir);
+  } catch {
+    return [];
+  }
+  const inside = (p2) => {
+    const rel = relative2(root, p2);
+    return Boolean(rel) && !rel.startsWith("..") && !isAbsolute3(rel);
+  };
+  const out = [];
+  for (const dir of entries.sort().slice(0, SKILL_LIST_MAX)) {
+    if (unsafeSkillName(dir)) continue;
+    let real;
+    try {
+      real = realpathSync2(join8(skillsDir, dir, "SKILL.md"));
+    } catch {
+      continue;
+    }
+    if (!inside(real)) continue;
+    let head = "";
+    let fd;
+    try {
+      if (!statSync4(real).isFile()) continue;
+      fd = openSync(real, "r");
+      const buf = Buffer.alloc(SKILL_HEAD_BYTES);
+      head = buf.subarray(0, readSync(fd, buf, 0, SKILL_HEAD_BYTES, 0)).toString("utf8");
+    } catch {
+      continue;
+    } finally {
+      if (fd !== void 0) try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+    const m3 = head.replace(/^\uFEFF/, "").match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    const fields = {};
+    for (const line of (m3 ? m3[1] : "").split(/\r?\n/)) {
+      const kv = line.match(/^(name|description)\s*:\s*(.*)$/);
+      if (kv) fields[kv[1]] = kv[2].trim().replace(/^(['"])(.*)\1$/, "$2");
+    }
+    const name = fields.name || dir;
+    if (unsafeSkillName(name)) continue;
+    out.push({ dir, name, description: fields.description || "" });
+  }
+  return out;
 }
 function extractTextFromContent(content) {
   if (typeof content === "string") return content;
@@ -20706,6 +21230,31 @@ var REVIEW_VERDICT_NUDGE = [
   "\u8FD9\u4E00\u884C\u4E0D\u8981\u52A0\u53CD\u5F15\u53F7\u3001\u5F15\u53F7\u3001\u4EE3\u7801\u5757\u3001\u5217\u8868\u7B26\u53F7\u6216\u4EFB\u4F55\u9644\u52A0\u8BF4\u660E\uFF08\u4F8B\u5982\u300C\u524D\u63D0\u662F\u2026\u300D\uFF09\uFF1A\u7ED3\u8BBA\u884C\u4E0D\u662F\u72EC\u5360\u7684\u6700\u540E\u4E00\u884C\u65F6\uFF0C\u5E73\u53F0\u4E0D\u4F1A\u8BB0\u4E3A\u901A\u8FC7\u3002",
   "\u672C\u6761\u56DE\u590D\u91CC\u53EA\u5199\u8FD9\u4E00\u884C\u7ED3\u8BBA\uFF0C\u4E0D\u8981\u518D\u5F15\u7528\u6216\u590D\u8FF0\u53E6\u4E00\u79CD\u7ED3\u8BBA\u884C\uFF1A\u4E24\u79CD\u7ED3\u8BBA\u884C\u540C\u65F6\u51FA\u73B0\u65F6\u5E73\u53F0\u4E0D\u4F1A\u8BB0\u4E3A\u901A\u8FC7\u3002"
 ].join("\n");
+var MEMORY_VERDICT_LINE_RE = /^MEMORY\s*[:：]/i;
+var MEMORY_VERDICT_RE = /^MEMORY\s*[:：]\s*(approve|reject)\s+([A-Za-z0-9_.-]+)$/i;
+function parseMemoryVerdicts(text) {
+  const byId = /* @__PURE__ */ new Map();
+  let malformed = 0;
+  let fenced = false;
+  for (const raw of String(text ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith("```")) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) continue;
+    const row = line.replace(/^[-*]\s+/, "").replace(/^`(.*)`$/, "$1").trim();
+    if (!MEMORY_VERDICT_LINE_RE.test(row)) continue;
+    const m3 = MEMORY_VERDICT_RE.exec(row);
+    if (!m3) {
+      malformed++;
+      continue;
+    }
+    byId.delete(m3[2]);
+    byId.set(m3[2], m3[1].toLowerCase());
+  }
+  return { verdicts: [...byId].map(([id, action]) => ({ id, action })), malformed };
+}
 function readHostHermesMaxTurns(profile = "default") {
   const base = String(process.env.HERMES_HOME || "").trim() || join8(homedir5(), ".hermes");
   const candidates = [
@@ -20869,6 +21418,21 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
   const GATE_RESWEEP_MS = configInt(config.chiefGateResweepMinutes ?? 10, 0, 1440, 10) * 60 * 1e3;
   const GATE_RESWEEP_MAX = configInt(config.chiefGateResweepMax ?? 2, 1, 10, 2);
   const gateResweeps = /* @__PURE__ */ new Map();
+  const CHIEF_WAKE_LEDGER = config.chiefWakeLedger !== false;
+  const EMPTY_REPLY_RESUME_MAX = configInt(config.chiefEmptyReplyResumeMax ?? 2, 0, 5, 2);
+  const EMPTY_REPLY_RESUME_DELAYS_MS = [20 * 1e3, 90 * 1e3];
+  const WAKE_LEDGER_STALE_MS = configInt(config.chiefWakeLedgerStaleSeconds ?? 90, 30, 600, 90) * 1e3;
+  const WAKE_LEDGER_MAX_ATTEMPTS = 4;
+  const WAKE_LEDGER_TTL_MS = 24 * 60 * 60 * 1e3;
+  const WAKE_LEDGER_KEEP_MS = 7 * 24 * 60 * 60 * 1e3;
+  const WAKE_SETTLING_MS = 10 * 60 * 1e3;
+  const emptyReplyResumes = /* @__PURE__ */ new Map();
+  const chiefStopIntent = /* @__PURE__ */ new Map();
+  const emptyReplyNudges = /* @__PURE__ */ new Map();
+  const wakeSettling = /* @__PURE__ */ new Map();
+  const wakeResumedThisInstance = /* @__PURE__ */ new Set();
+  const queueDueAt = /* @__PURE__ */ new Map();
+  let lastWakePruneAt = 0;
   const stallResweeps = /* @__PURE__ */ new Map();
   const REPEAT_FAILED_HINT_LIMIT = configInt(config.repeatFailedToolHintLimit ?? REPEAT_FAILED_TOOL_HINT_LIMIT, 0, 20, REPEAT_FAILED_TOOL_HINT_LIMIT);
   const REPEAT_FAILED_STOP_LIMIT = (() => {
@@ -21303,11 +21867,26 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     emitUpdated(run, `chief.launch.unconfirmed:${topicId}`);
     return true;
   }
+  function armWorkerPrompt(userId, profile, todoId, prompt, token, role) {
+    const { text, found } = armCardPrompt(prompt, token, role);
+    if (found.length) {
+      for (const hit of found) {
+        if (hit.kind === "chief") db.revokeMemoryTokens(userId, profile, hit.ownerId, ["chief"]);
+        else if (hit.ownerId !== todoId) db.revokeMemoryTokens(userId, profile, hit.ownerId, [hit.kind]);
+      }
+      try {
+        db.appendTimeline(userId, profile, todoId, `\u6D3E\u53D1\u5185\u5BB9\u91CC\u5E26\u6709 ${found.length} \u679A\u8BB0\u5FC6\u4EE4\u724C\uFF0C\u5DF2\u64A4\u4E0B${found.some((h) => h.kind === "chief") ? "\uFF0C\u603B\u7BA1\u4EE4\u724C\u5DF2\u4F5C\u5E9F\uFF08\u4E0B\u4E00\u6B21\u603B\u7BA1\u8D77\u8DD1\u6216\u5524\u9192\u65F6\u6362\u65B0\uFF09" : ""}`, "system");
+      } catch {
+      }
+    }
+    return text;
+  }
   async function launchSessionRun(run, sessionId, input, options, launchCtx = {}) {
     const startedAt = Date.now();
     const topicId = String(launchCtx?.topicId || "");
     const todoId = String(launchCtx?.todoId || "");
     const preAborted = Boolean(run?.signal?.aborted);
+    if (topicId && !todoId) dropIdleStopIntent(topicId);
     try {
       const res = await invokeHostSession(run?.host, "run", [sessionId, input, options], { required: true });
       return res.value;
@@ -21502,7 +22081,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     const safeExt = /^\.[A-Za-z0-9]{1,20}$/.test(ext) ? ext : "";
     const dir = join8(uploadsDir, profile);
     mkdirSync4(dir, { recursive: true });
-    const storedName = `${randomBytes2(8).toString("hex")}${safeExt}`;
+    const storedName = `${randomBytes3(8).toString("hex")}${safeExt}`;
     const fullPath = join8(dir, storedName);
     writeFileSync2(fullPath, buf);
     const type = isImageAttachment(rawName, mediaType) ? "image" : "file";
@@ -21715,7 +22294,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
       hostStartupCheck ? hostStartupCheck.mcpToolCount : 0,
       String(process.env.HERMES_BRIDGE_MAX_TURNS || "")
     ]);
-    return createHash("sha256").update(payload).digest("hex");
+    return createHash2("sha256").update(payload).digest("hex");
   }
   async function getState(run, input = {}) {
     const openTopicId = input && typeof input === "object" && typeof input.activeTopicId === "string" ? input.activeTopicId.trim() : "";
@@ -21738,7 +22317,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
   function stateEtagFor(run, openTopicId = "") {
     const base = computeStateEtag(run);
     if (!openTopicId) return base;
-    return createHash("sha256").update(`${base}\0topic:${openTopicId}`).digest("hex");
+    return createHash2("sha256").update(`${base}\0topic:${openTopicId}`).digest("hex");
   }
   async function getHostCapabilities(run) {
     const { userId, profile } = run.identity;
@@ -21991,6 +22570,16 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     const { liveEngines } = resolveLiveEnginesCached(run, { warm: false });
     const agents = buildAgentsView(userId, profile, liveEngines);
     return { agents, liveEngines };
+  }
+  async function listTeamSkillsView(run) {
+    const { userId, profile } = run.identity;
+    const out = [];
+    for (const pj of db.listProjects(userId, profile)) {
+      const branch = pj.defaultBranch || "main";
+      const { skills, error } = await listTeamSkills(pj.repoPath, branch);
+      out.push({ projectId: pj.id, projectName: pj.name, branch, skills, error });
+    }
+    return out;
   }
   function getSystemConfigView(run) {
     const { userId, profile } = run.identity;
@@ -22698,6 +23287,25 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     emitUpdated(run, `memory.saved:${memory.id}`);
     return { memory, state: await getSnapshot(run) };
   }
+  async function promoteMemory(run, { source, reason, topicId }) {
+    const { userId, profile } = run.identity;
+    const { memory, already } = db.promoteMemory(userId, profile, { source, reason, promotedBy: topicId });
+    if (!already) {
+      const card = source.sourceTodoId ? db.getTodo(userId, profile, source.sourceTodoId) : null;
+      const from = card ? `\uFF08\u51FA\u81EA #${card.number}\uFF09` : "";
+      const line = `\u9879\u76EE\u8BB0\u5FC6\u300C${source.title}\u300D(${source.id})${from}\u5DF2\u664B\u5347\u4E3A\u5168\u5C40\u8BB0\u5FC6 ${memory.id}\uFF0C\u7406\u7531\uFF1A${reason}`;
+      try {
+        db.addTopicMessage(userId, profile, topicId, { kind: "system", text: line, progressNotice: line });
+      } catch {
+      }
+      if (card) try {
+        db.appendTimeline(userId, profile, card.id, line, "chief");
+      } catch {
+      }
+      emitUpdated(run, `memory.promoted:${memory.id}`);
+    }
+    return { memory, already };
+  }
   async function removeMemory(run, memoryId) {
     const { userId, profile } = run.identity;
     db.deleteMemory(userId, profile, memoryId);
@@ -22857,6 +23465,56 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
       if (agentId && m3.scope === "agent" && m3.scopeId === agentId) return true;
       return false;
     });
+  }
+  function pendingMemoriesOfCard(userId, profile, todoId) {
+    if (!todoId) return [];
+    return db.listMemories(userId, profile, { status: "pending" }).filter((m3) => m3.sourceTodoId === todoId);
+  }
+  const memoryNames = (rows) => rows.map((m3) => `${m3.id}\u300C${m3.title}\u300D`).join("\u3001");
+  function applyReviewMemoryVerdicts(userId, profile, todo, text) {
+    const out = { approved: [], rejected: [], ignored: [] };
+    try {
+      const { verdicts, malformed } = parseMemoryVerdicts(text);
+      if (!verdicts.length && !malformed) return out;
+      const changed = { approved: [], rejected: [] };
+      for (const { id, action } of verdicts) {
+        const row = db.getMemory(userId, profile, id);
+        if (!row || row.sourceTodoId !== todo.id) {
+          out.ignored.push(id);
+          continue;
+        }
+        if (row.status !== "pending") continue;
+        const status = action === "approve" ? "approved" : "rejected";
+        db.upsertMemory(userId, profile, { id: row.id, status });
+        changed[status].push(row);
+        out[status].push(row.id);
+      }
+      const parts = [];
+      if (changed.approved.length) parts.push(`\u8F6C\u6B63 ${changed.approved.length} \u6761\uFF1A${memoryNames(changed.approved)}`);
+      if (changed.rejected.length) parts.push(`\u9A73\u56DE ${changed.rejected.length} \u6761\uFF08\u6570\u636E\u4FDD\u7559\uFF09\uFF1A${memoryNames(changed.rejected)}`);
+      if (out.ignored.length) parts.push(`\u5FFD\u7565 ${out.ignored.length} \u6761\uFF08\u4E0D\u5B58\u5728\u6216\u4E0D\u5C5E\u4E8E\u672C\u5361\uFF09\uFF1A${out.ignored.join("\u3001")}`);
+      if (malformed) parts.push(`${malformed} \u884C MEMORY \u683C\u5F0F\u4E0D\u5BF9\uFF0C\u672A\u5904\u7406`);
+      if (parts.length) db.appendTimeline(userId, profile, todo.id, `\u5BA1\u67E5\u5224\u5B9A\u672C\u5361\u5F85\u5BA1\u8BB0\u5FC6\uFF1A${parts.join("\uFF1B")}`, "reviewer");
+    } catch (err) {
+      log?.warn?.("review memory verdicts not applied", { todoId: todo?.id, error: String(err?.message || err).slice(0, 200) });
+    }
+    return out;
+  }
+  function settleCardMemories(userId, profile, todo, status, why) {
+    try {
+      const rows = pendingMemoriesOfCard(userId, profile, todo?.id);
+      if (!rows.length) return [];
+      for (const m3 of rows) db.upsertMemory(userId, profile, { id: m3.id, status });
+      const verb = status === "approved" ? "\u8F6C\u6B63" : "\u9A73\u56DE\uFF08\u6570\u636E\u4FDD\u7559\uFF09";
+      try {
+        db.appendTimeline(userId, profile, todo.id, `${why}\uFF1A\u672C\u5361 ${rows.length} \u6761\u5F85\u5BA1\u8BB0\u5FC6${verb}\uFF1A${memoryNames(rows)}`, "system");
+      } catch {
+      }
+      return rows.map((m3) => m3.id);
+    } catch (err) {
+      log?.warn?.("card memories not settled", { todoId: todo?.id, status, error: String(err?.message || err).slice(0, 200) });
+      return [];
+    }
   }
   async function maybeAutoGenerateTopicTitle(run, userId, profile, topicId, userText, activeCfg, { retried = false } = {}) {
     const cur = db.getTopic(userId, profile, topicId);
@@ -23070,7 +23728,9 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
         memoryEnabled: carry.memoryEnabled !== false,
         activeTodos: carry.activeTodos || [],
         recent,
-        stats
+        stats,
+        // #242: the topic's stable Chief token rides into the fresh session (not a new one).
+        memoryToken: carry.memoryToken || ""
       });
       if (!pack) throw new Error("\u643A\u5E26\u5305\u4E3A\u7A7A");
     } catch (err) {
@@ -23350,7 +24010,7 @@ ${promptText}`;
     if (busy) throw new Error("\u5927\u603B\u7BA1\u6B63\u5728\u8FD0\u884C\uFF0C\u7B49\u8FD9\u4E00\u8F6E\u7ED3\u675F\u540E\u518D\u538B\u7F29");
     if (isTopicCompressing(topic.id) || launchingTopics.has(topic.id)) throw new Error("\u5927\u603B\u7BA1\u6B63\u5728\u542F\u52A8\u65B0\u4E00\u8F6E\uFF0C\u7ED3\u675F\u540E\u518D\u538B\u7F29");
     const now = Date.now();
-    const lock = { since: now, until: now + COMPRESS_LOCK_MS, lockId: randomBytes2(8).toString("hex") };
+    const lock = { since: now, until: now + COMPRESS_LOCK_MS, lockId: randomBytes3(8).toString("hex") };
     compressLocks.set(topic.id, lock);
     emitUpdated(run, `topic.compress.started:${topic.id}`);
     return { ok: true, topicId: topic.id, since: lock.since, until: lock.until, lockId: lock.lockId };
@@ -23409,7 +24069,8 @@ ${promptText}`;
     }
     if (!isWake) {
       wakeInFlight.delete(topic.id);
-      clearChiefWakeRetries({ topicId: topic.id });
+      clearChiefWakeRetries({ userId, profile, topicId: topic.id });
+      emptyReplyResumes.delete(topic.id);
     }
     if (!isWake && recordHumanBubble) {
       const storedId = db.addTopicMessage(userId, profile, topic.id, { kind: "human", text: cleanText, attachments, clientNonce, pendingBind });
@@ -23452,6 +24113,7 @@ ${promptText}`;
       includeChief: true
     });
     const hostMemorySnippet = await chiefHostMemorySnippet(run, settings, chiefAgent);
+    const chiefToken = db.issueMemoryToken(userId, profile, "chief", topic.id);
     const instructions = buildChiefInstructions({
       topic,
       firstCardBinds: topicBindsOnFirstCard(topic),
@@ -23461,7 +24123,8 @@ ${promptText}`;
       chiefAgent,
       settings,
       memories,
-      hostMemorySnippet
+      hostMemorySnippet,
+      memoryToken: chiefToken
     });
     const { activeCfg } = await launchChiefRunWithFailover(run, {
       userId,
@@ -23474,7 +24137,7 @@ ${promptText}`;
       activeProject,
       digestAsOf: digest.asOf,
       // #178 (A): what a context rotation carries into a fresh session (the message of this turn is in the prompt).
-      carry: { memories, memoryEnabled: chiefAgent?.memoryEnabled !== false, activeTodos, skipMessageId: isWake ? "" : launchingMessages.get(topic.id) || "" }
+      carry: { memories, memoryEnabled: chiefAgent?.memoryEnabled !== false, activeTodos, skipMessageId: isWake ? "" : launchingMessages.get(topic.id) || "", memoryToken: chiefToken }
     });
     if (!isWake && !topic.isUserNamed && isFirstMessage) {
       void maybeAutoGenerateTopicTitle(run, userId, profile, topic.id, cleanText, activeCfg).catch((err) => {
@@ -23507,6 +24170,7 @@ ${promptText}`;
       const first = queued[0];
       const retryAfter = queueRetryAfter.get(first.id) || 0;
       if (retryAfter > Date.now()) return false;
+      if ((queueDueAt.get(first.id) || 0) > clock()) return false;
       const batch = [];
       if (first.kind === "wake") {
         for (const q3 of queued) {
@@ -23519,7 +24183,7 @@ ${promptText}`;
       for (const q3 of batch) db.removeTopicQueueItem(userId, profile, topicId, q3.id);
       const attempts = queueAttempts.get(first.id) || 0;
       const bubbleRef = { id: "" };
-      const carriedWakes = first.kind === "wake" ? takeQueuedWakes(topicId) : [];
+      const carriedWakes = first.kind === "wake" ? withLedgerWakes(userId, profile, topicId, batch, takeQueuedWakes(topicId)) : [];
       try {
         if (first.kind === "wake") {
           if (carriedWakes.length) wakeInFlight.set(topicId, { sessionId: topic.chiefSessionId || "", wakes: carriedWakes });
@@ -23555,6 +24219,10 @@ ${w2.text}`).join("\n\n")}`;
         for (const q3 of batch) {
           queueAttempts.delete(q3.id);
           queueRetryAfter.delete(q3.id);
+          queueDueAt.delete(q3.id);
+        }
+        if (CHIEF_WAKE_LEDGER && carriedWakes.length) {
+          db.markWakeDeliveriesLaunched(carriedWakes.map((w2) => w2.wakeKey), db.getTopic(userId, profile, topicId)?.chiefSessionId || "", clock());
         }
         return true;
       } catch (err) {
@@ -23662,6 +24330,7 @@ ${w2.text}`).join("\n\n")}`;
         }
         if (busyNow && interrupt) {
           if (topic.chiefSessionId) {
+            noteChiefStopIntent(topic.id, "user-interrupt");
             await safeHostSessionCall(run?.host, "stop", [topic.chiefSessionId]);
             sessionActivity.delete(topic.chiefSessionId);
           }
@@ -23716,6 +24385,7 @@ ${w2.text}`).join("\n\n")}`;
     const work = settled(async () => {
       try {
         if (topic.chiefSessionId) {
+          noteChiefStopIntent(topic.id, "user-promote");
           await safeHostSessionCall(run?.host, "stop", [topic.chiefSessionId]);
           sessionActivity.delete(topic.chiefSessionId);
         }
@@ -23817,6 +24487,7 @@ ${w2.text}`).join("\n\n")}`;
       return;
     }
     if (String(msgs[msgs.length - 1]?.text || "").startsWith(CHIEF_POLL_STOP_PREFIX)) {
+      noteChiefStopIntent(topicId, "busy-poll");
       await safeHostSessionCall(run?.host, "stop", [sessionId]);
       return;
     }
@@ -23833,6 +24504,7 @@ ${w2.text}`).join("\n\n")}`;
       topicId,
       detail: "Chief busy-poll guard"
     });
+    noteChiefStopIntent(topicId, "busy-poll");
     await safeHostSessionCall(run?.host, "stop", [sessionId]);
     sessionActivity.delete(sessionId);
     db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: "" });
@@ -24719,6 +25391,7 @@ ${w2.text}`).join("\n\n")}`;
     chiefLoopStopped.set(sessionId, Date.now());
     if (chiefLoopStopped.size > 200) chiefLoopStopped.delete(chiefLoopStopped.keys().next().value);
     chiefDescribeStreak.delete(sessionId);
+    noteChiefStopIntent(topicId, "loop-guard");
     await safeHostSessionCall(run?.host, "stop", [sessionId]);
     sessionActivity.delete(sessionId);
     db.updateTopic(userId, profile, topicId, { isRunning: false, activeRunId: "" });
@@ -24811,6 +25484,7 @@ ${w2.text}`).join("\n\n")}`;
     const topic = db.getTopic(userId, profile, topicId);
     if (!topic) throw new Error(`Topic not found: ${topicId}`);
     if (topic.chiefSessionId) {
+      noteChiefStopIntent(topic.id, "user", chiefTurnKnownRunning(topic));
       await safeHostSessionCall(run?.host, "stop", [topic.chiefSessionId]);
       sessionActivity.delete(topic.chiefSessionId);
     }
@@ -25261,7 +25935,7 @@ ${w2.text}`).join("\n\n")}`;
       if (db.getTodo(userId, profile, w2.todoId)) db.appendTimeline(userId, profile, w2.todoId, line, "orchestrator");
     }
   }
-  async function handleChiefFailureWithFailover(run, userId, profile, topicId, errorText) {
+  async function handleChiefFailureWithFailover(run, userId, profile, topicId, errorText, { wakeText = "" } = {}) {
     const topic = db.getTopic(userId, profile, topicId);
     if (!topic) return false;
     const liveEngines = await probeLiveEngines(run);
@@ -25278,7 +25952,8 @@ ${w2.text}`).join("\n\n")}`;
       });
       if (next) {
         const lastHuman = [...topic.messages].reverse().find((m3) => m3.kind === "human");
-        if (lastHuman) {
+        const replayText = wakeText || lastHuman?.text || "";
+        if (replayText) {
           const notice = `${formatConfigLabel(failedCfg, failedIdx)} \u5F02\u5E38\uFF08${classified.label}\uFF09\uFF0C\u5DF2\u81EA\u52A8\u5207\u6362\u81F3 ${formatConfigLabel(next.config, next.index)} \u91CD\u8BD5\u3002`;
           db.addTopicMessage(userId, profile, topic.id, { kind: "system", text: notice, progressNotice: notice });
           const projects = db.listProjects(userId, profile);
@@ -25294,7 +25969,9 @@ ${w2.text}`).join("\n\n")}`;
             settings,
             memories: collectRelevantMemories(userId, profile, { projectId: activeProject?.id || "", agentId: chiefAgent.id, includeChief: true }),
             // #171: the retry gets the same host memory excerpt as the first run (it was dropped here before).
-            hostMemorySnippet: await chiefHostMemorySnippet(run, settings, chiefAgent)
+            hostMemorySnippet: await chiefHostMemorySnippet(run, settings, chiefAgent),
+            // #242: the topic's stable Chief memory token (the same one the failed run had).
+            memoryToken: db.issueMemoryToken(userId, profile, "chief", topic.id)
           });
           const updatedTopic = db.updateTopic(userId, profile, topic.id, { activeConfigId: next.config.id });
           await launchChiefRunWithFailover(run, {
@@ -25302,7 +25979,7 @@ ${w2.text}`).join("\n\n")}`;
             profile,
             topic: updatedTopic,
             chiefAgent,
-            promptText: lastHuman.text,
+            promptText: replayText,
             instructions,
             activeProject,
             forceNewSession: true
@@ -25640,7 +26317,7 @@ ${w2.text}`).join("\n\n")}`;
     const { userId, profile } = run.identity;
     let todo = db.getTodo(userId, profile, todoId);
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
-    clearChiefWakeRetries({ todoId: todo.id });
+    clearChiefWakeRetries({ userId, profile, todoId: todo.id });
     if (startingTodos.has(todoId)) {
       throw new Error(`#${todo.number} \u7684\u6784\u5EFA\u8FD8\u5728\u542F\u52A8\u4E2D\uFF0C\u8FD9\u6B21\u64CD\u4F5C\u6CA1\u6709\u53D1\u51FA\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002`);
     }
@@ -25842,7 +26519,8 @@ ${w2.text}`).join("\n\n")}`;
     if (!roundBase) db.appendTimeline(userId, profile, todo.id, "\u672C\u8F6E\u65E0\u6CD5\u786E\u5B9A\u57FA\u7EBF\uFF0C\u8DF3\u8FC7\u4EA7\u51FA\u6821\u9A8C", "orchestrator");
     if (buildPick.reason && buildPick.reason !== "all-cooling") db.appendTimeline(userId, profile, todo.id, describeStartPick(buildPick, buildCooldownMs), "failover");
     const memories = assignedAgent.memoryEnabled ? collectRelevantMemories(userId, profile, { projectId: project.id, agentId: assignedAgent.id }) : [];
-    const repoGuidelines = readRepoGuidelines(wt.worktreePath);
+    const repoGuidelines = readRepoGuidelinePointer(wt.worktreePath);
+    const skills = listWorktreeSkills(wt.worktreePath);
     let instructionText = extraMessage ? String(extraMessage) : "";
     let instructionOrigin = instructionKind;
     const parked = !instructionText && todo.phase === "queued" ? db.listTodoQueue(userId, profile, todo.id) : [];
@@ -25857,7 +26535,8 @@ ${w2.text}`).join("\n\n")}`;
       withPlan: effectiveWithPlan,
       memories,
       repoGuidelines,
-      linkedDeps: wt.linkedDeps || []
+      linkedDeps: wt.linkedDeps || [],
+      skills
     });
     const followUpPrompt = () => buildFollowUpPrompt({
       todo: updatedPre,
@@ -25870,6 +26549,7 @@ ${w2.text}`).join("\n\n")}`;
     let prompt = !instructionText ? basePrompt() : followUp ? followUpPrompt() : instructionText;
     let sessionId = updatedPre.buildSessionId;
     let launched = null;
+    const cardToken = db.issueMemoryToken(userId, profile, "build", todo.id);
     for (let attempt = 0; attempt < Math.max(1, assignedAgent.modelConfigs.length); attempt += 1) {
       try {
         sessionId = await ensureSessionForConfig(run, {
@@ -25887,7 +26567,7 @@ ${w2.text}`).join("\n\n")}`;
           ...assignedAgent.systemPrompt ? { instructions: assignedAgent.systemPrompt } : {},
           ...buildRunModelOptions(activeCfg, assignedAgent)
         };
-        launched = await launchSessionRun(run, sessionId, prompt, runOptions);
+        launched = await launchSessionRun(run, sessionId, armWorkerPrompt(userId, profile, todo.id, prompt, cardToken, "build"), runOptions);
         break;
       } catch (err) {
         const errText = err?.message || String(err);
@@ -26096,7 +26776,8 @@ ${w2.text}`).join("\n\n")}`;
       }
       workerReportSource = "stored-read-failed";
     }
-    const prompt = buildReviewPrompt({ todo: fresh, project, memories, workerReport, workerReportSource, repoGuidelines: readRepoGuidelines(fresh.worktreePath) });
+    const pendingMemories = pendingMemoriesOfCard(userId, profile, fresh.id);
+    const prompt = buildReviewPrompt({ todo: fresh, project, memories, pendingMemories, workerReport, workerReportSource, repoGuidelines: readRepoGuidelines(fresh.worktreePath) });
     const runOptions = {
       wait: false,
       workspace: fresh.worktreePath || project.repoPath,
@@ -26136,7 +26817,8 @@ ${w2.text}`).join("\n\n")}`;
     emitUpdated(run, `todo.review.launching:${todo.id}`);
     let launched;
     try {
-      launched = await launchSessionRun(run, sessionId, prompt, runOptions);
+      const reviewToken = db.issueMemoryToken(userId, profile, "review", todo.id);
+      launched = await launchSessionRun(run, sessionId, armWorkerPrompt(userId, profile, todo.id, prompt, reviewToken, "review"), runOptions);
     } catch (err) {
       const errText = String(err?.message || err).replace(/\s+/g, " ").trim();
       if (!stillOwnsWrite(todo.id, writeLock)) {
@@ -26635,6 +27317,7 @@ ${tail}`;
             if (launched?.alreadyRunning) return db.getTodo(userId, profile, todo.id);
             const now = Date.now();
             sessionActivity.set(sessionId, { running: true, startedAt: now, updatedAt: now, activeTool: "", toolCount: 0, stage: "reviewing" });
+            applyReviewMemoryVerdicts(userId, profile, todo, workerOutput);
             db.updateTodo(userId, profile, todo.id, {
               reviewRunId: String(launched?.run_id || launched?.queue_id || ""),
               buildChat: updatedChat,
@@ -26717,6 +27400,8 @@ ${workerOutput}` });
           db.appendTimeline(userId, profile, todo.id, `\u8B66\u544A\uFF1A\u5BA1\u67E5\u671F\u95F4\u5DE5\u4F5C\u6811\u88AB\u6539\u52A8\uFF08${reviewDrift.slice(0, REVIEW_DRIFT_MAX)}\uFF09\u3002\u672C\u6B21\u5BA1\u67E5\u7ED3\u8BBA\u4E0D\u80FD\u76F4\u63A5\u7528\u4E8E\u5408\u5E76\uFF0C\u8BF7\u63D0\u4EA4\u6539\u52A8\u540E\u91CD\u65B0\u6D3E\u53D1\u5BA1\u67E5`, "system");
         }
         const reviewFailRetries = Number(todo.evidence?.reviewFailRetries) || 0;
+        if (verdict !== "review_failed") applyReviewMemoryVerdicts(userId, profile, todo, workerOutput);
+        else if (reviewFailRetries >= MAX_REVIEW_FAIL_RETRIES) settleCardMemories(userId, profile, todo, "rejected", "\u5BA1\u67E5\u8FD0\u884C\u5931\u8D25\u8D85\u8FC7\u81EA\u52A8\u91CD\u6D3E\u4E0A\u9650");
         if (REVIEW_FAIL_AUTO_RETRY && verdict === "review_failed" && !stopped && topic?.autopilot && !topic.archived && !todo.question?.active && reviewFailRetries < MAX_REVIEW_FAIL_RETRIES) {
           db.updateTodo(userId, profile, todo.id, { evidence: { reviewFailRetries: reviewFailRetries + 1 } });
           db.appendTimeline(
@@ -27209,7 +27894,7 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
     }
   }
   function wakeRecord(userId, profile, todo, topic, wakeKey, reason) {
-    return { wakeKey, todoId: todo.id, topicId: topic.id, userId, profile, reason, phase: todo.phase, gateKind: todo.gateKind || "" };
+    return { wakeKey, todoId: todo.id, topicId: topic.id, userId, profile, reason, phase: todo.phase, gateKind: todo.gateKind || "", text: "" };
   }
   function noteQueuedWake(topicId, wake) {
     const list = wakePending.get(topicId) || [];
@@ -27228,10 +27913,262 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
     wakeInFlight.delete(topicId);
     return entry.wakes || [];
   }
-  function clearChiefWakeRetries({ topicId = "", todoId = "" } = {}) {
+  function clearChiefWakeRetries({ userId, profile, topicId = "", todoId = "" } = {}) {
     for (const [key, e] of [...wakeRetries]) {
       if (topicId && e.wake.topicId === topicId || todoId && e.wake.todoId === todoId) wakeRetries.delete(key);
     }
+    dropEmptyReplyNudges({ topicId, todoId });
+    if (CHIEF_WAKE_LEDGER && (topicId || todoId)) {
+      try {
+        const rows = [...topicId ? db.listPendingWakeDeliveriesAny(userId, profile, { topicId }) : [], ...todoId ? db.listPendingWakeDeliveriesAny(userId, profile, { todoId }) : []];
+        if (rows.length) db.settleWakeDeliveries(rows.map((r2) => r2.wakeKey), "abandoned", "person-took-over", clock());
+      } catch (err) {
+        log?.warn?.("Could not end the pending wake rows after a person took over", { topicId, todoId, error: err?.message });
+      }
+    }
+  }
+  function dropEmptyReplyNudges({ topicId = "", todoId = "" } = {}) {
+    for (const [tid, n] of [...emptyReplyNudges]) {
+      const mine = topicId && tid === topicId || todoId && n.todoIds.length > 0 && n.todoIds.every((id) => id === todoId);
+      if (!mine) continue;
+      emptyReplyNudges.delete(tid);
+      queueDueAt.delete(n.itemId);
+      try {
+        if (!db.listTopicQueue(n.userId, n.profile, tid).some((q3) => q3.id === n.itemId)) continue;
+        db.removeTopicQueueItem(n.userId, n.profile, tid, n.itemId);
+        const left = (wakePending.get(tid) || []).filter((w2) => !n.wakeKeys.includes(w2.wakeKey));
+        if (left.length) wakePending.set(tid, left);
+        else wakePending.delete(tid);
+        try {
+          log?.info?.("Queued empty-reply resume dropped: a person took over", { topicId: tid, itemId: n.itemId });
+        } catch {
+        }
+      } catch (err) {
+        log?.warn?.("Could not drop the queued empty-reply resume", { topicId: tid, error: err?.message });
+      }
+    }
+  }
+  function noteChiefStopIntent(topicId, why, armed = true) {
+    if (!topicId) return;
+    chiefStopIntent.set(topicId, { at: clock(), why, armed: Boolean(armed) });
+    if (chiefStopIntent.size > 400) chiefStopIntent.delete(chiefStopIntent.keys().next().value);
+  }
+  function dropIdleStopIntent(topicId) {
+    const e = chiefStopIntent.get(topicId);
+    if (e && !e.armed) chiefStopIntent.delete(topicId);
+  }
+  function chiefTurnKnownRunning(topic) {
+    return Boolean(topic.isRunning || launchingTopics.has(topic.id) || topic.chiefSessionId && sessionActivity.get(topic.chiefSessionId)?.running);
+  }
+  function takeChiefStopIntent(topicId) {
+    const e = chiefStopIntent.get(topicId);
+    chiefStopIntent.delete(topicId);
+    return e && clock() - e.at < 5 * 60 * 1e3 ? e : null;
+  }
+  function wakeFromLedgerRow(row) {
+    return { wakeKey: row.wakeKey, todoId: row.todoId, topicId: row.topicId, userId: Number.isFinite(Number(row.userId)) ? Number(row.userId) : row.userId, profile: row.profile, reason: row.reason, phase: row.phase, gateKind: row.gateKind, text: row.text };
+  }
+  function withLedgerWakes(userId, profile, topicId, batch, carried) {
+    if (!CHIEF_WAKE_LEDGER) return carried;
+    const texts = new Set(batch.map((q3) => String(q3.text || "")).filter(Boolean));
+    if (!texts.size) return carried;
+    const have = new Set(carried.map((w2) => w2.wakeKey));
+    const out = [...carried];
+    for (const row of db.listPendingWakeDeliveries(userId, profile, { topicId })) {
+      if (have.has(row.wakeKey) || !texts.has(row.text)) continue;
+      have.add(row.wakeKey);
+      out.push(wakeFromLedgerRow(row));
+    }
+    return out;
+  }
+  function composeWakeText(wakes = []) {
+    const texts = [];
+    for (const w2 of wakes) if (w2?.text && !texts.includes(w2.text)) texts.push(w2.text);
+    if (!texts.length) return "";
+    if (texts.length === 1) return texts[0];
+    return `Automated consolidated wake notices (${texts.length} task updates arrived while you were busy):
+
+${texts.map((t2, i) => `--- Update #${i + 1} ---
+${t2}`).join("\n\n")}`;
+  }
+  function ledgerEnd(wakes, state, note) {
+    if (!CHIEF_WAKE_LEDGER || !wakes?.length) return 0;
+    return db.settleWakeDeliveries(wakes.map((w2) => w2.wakeKey), state, note, clock());
+  }
+  function cardsOfTurn(userId, profile, topic, wakes = []) {
+    const out = [];
+    for (const w2 of wakes) {
+      if (out.some((t3) => t3.id === w2.todoId)) continue;
+      const t2 = db.getTodo(userId, profile, w2.todoId);
+      if (t2) out.push(t2);
+    }
+    if (out.length) return out;
+    const cardMsg = [...topic?.messages || []].reverse().find((m3) => m3.todoId);
+    const card = cardMsg ? db.getTodo(userId, profile, cardMsg.todoId) : null;
+    return card ? [card] : [];
+  }
+  function noteRecovery(userId, profile, topicId, cards, msg) {
+    const label = cards.map((c3) => `#${c3.number}`).join("\u3001");
+    const text = label ? `${label} ${msg}` : msg;
+    db.addTopicMessage(userId, profile, topicId, { kind: "system", text, progressNotice: text, todoId: cards[0]?.id || "" });
+    for (const c3 of cards) db.appendTimeline(userId, profile, c3.id, msg, "orchestrator");
+  }
+  function noteInterruptedWakes(userId, profile, topicId, wakes) {
+    db.settleWakeDeliveries(wakes.map((w2) => w2.wakeKey), "pending", "stopped", clock());
+    const topic = db.getTopic(userId, profile, topicId);
+    const reasons = [...new Set(wakes.map((w2) => w2.reason).filter(Boolean))].join("\u3001");
+    const msg = `\u5524\u9192\u672A\u5B8C\u6210\uFF08\u4F1A\u8BDD\u88AB\u505C\u6B62${reasons ? `\uFF0C\u5524\u9192\u539F\u56E0 ${reasons}` : ""}\uFF09\uFF1A\u5524\u9192\u5DF2\u4EA4\u56DE\u5524\u9192\u8D26\u672C\uFF0C\u603B\u7BA1\u7A7A\u95F2\u7EA6 ${Math.round(WAKE_LEDGER_STALE_MS / 1e3)} \u79D2\u540E\u81EA\u52A8\u91CD\u65B0\u6295\u9012\u3002`;
+    noteRecovery(userId, profile, topicId, cardsOfTurn(userId, profile, topic, wakes), msg);
+  }
+  function handleEmptyChiefReply(run, matchedTopic, job, idle) {
+    const { userId, profile, topicId } = matchedTopic;
+    const wakes = job.wakes || [];
+    const prefix = `${CHIEF_EMPTY_REPLY_PREFIX}${job.model ? `\uFF08${job.model}\uFF09` : ""}`;
+    const passive = () => {
+      const msg = `${prefix}\uFF0C\u672C\u8F6E\u6CA1\u6709\u7ED3\u8BBA\u3002\u53EF\u53D1\u300C\u7EE7\u7EED\u300D\u91CD\u8BD5\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u6362\u603B\u7BA1\u6A21\u578B\u3002`;
+      db.addTopicMessage(userId, profile, topicId, { kind: "system", text: msg, progressNotice: msg });
+    };
+    if (!EMPTY_REPLY_RESUME_MAX || idle?.broken) {
+      passive();
+      return false;
+    }
+    const topic = db.getTopic(userId, profile, topicId);
+    const cards = cardsOfTurn(userId, profile, topic, wakes);
+    const state = emptyReplyResumes.get(topicId) || { count: 0, exhaustedNoticed: false };
+    if (state.count >= EMPTY_REPLY_RESUME_MAX) {
+      if (!state.exhaustedNoticed) {
+        state.exhaustedNoticed = true;
+        emptyReplyResumes.set(topicId, state);
+        noteRecovery(userId, profile, topicId, cards, `${prefix}\uFF1A\u5DF2\u81EA\u52A8\u7EED\u8DD1 ${state.count} \u6B21\u4ECD\u6CA1\u6709\u7ED3\u8BBA\uFF0C\u505C\u6B62\u81EA\u52A8\u7EED\u8DD1\uFF0C\u9700\u8981\u4EBA\u5DE5\u4ECB\u5165\uFF1A\u53D1\u300C\u7EE7\u7EED\u300D\u91CD\u8BD5\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u6362\u603B\u7BA1\u6A21\u578B\u3002`);
+        try {
+          log?.warn?.("Chief empty-reply resumes used up", { topicId, count: state.count });
+        } catch {
+        }
+      } else {
+        passive();
+      }
+      ledgerEnd(wakes, "abandoned", "empty-reply-exhausted");
+      return false;
+    }
+    state.count += 1;
+    emptyReplyResumes.set(topicId, state);
+    if (emptyReplyResumes.size > 400) emptyReplyResumes.delete(emptyReplyResumes.keys().next().value);
+    const delay = EMPTY_REPLY_RESUME_DELAYS_MS[Math.min(state.count, EMPTY_REPLY_RESUME_DELAYS_MS.length) - 1];
+    noteRecovery(userId, profile, topicId, cards, `${prefix}\uFF0C\u672C\u8F6E\u6CA1\u6709\u7ED3\u8BBA\uFF1A${Math.round(delay / 1e3)} \u79D2\u540E\u81EA\u52A8\u7EED\u8DD1\uFF08\u7A7A\u56DE\u590D\u7EED\u8DD1\u7B2C ${state.count}/${EMPTY_REPLY_RESUME_MAX} \u6B21\uFF09\u3002`);
+    const original = composeWakeText(wakes);
+    const nudge = [
+      `[\u7CFB\u7EDF \xB7 \u81EA\u52A8\u7EED\u8DD1] \u4F60\u4E0A\u4E00\u8F6E\u6CA1\u6709\u7ED9\u51FA\u4EFB\u4F55\u56DE\u590D\uFF08\u4E0A\u6E38\u8FD4\u56DE\u4E86\u7A7A\u5185\u5BB9\uFF1B\u7A7A\u56DE\u590D\u7EED\u8DD1\u7B2C ${state.count}/${EMPTY_REPLY_RESUME_MAX} \u6B21\uFF09\u3002`,
+      original ? "\u8BF7\u63A5\u7740\u5904\u7406\u4E0B\u9762\u8FD9\u6761\u5524\u9192\uFF0C\u7ED3\u675F\u65F6\u7528\u4E2D\u6587\u5199\u660E\u7ED3\u8BBA\uFF08\u5361\u53F7\u3001\u72B6\u6001\u3001\u4F60\u505A\u4E86\u4EC0\u4E48\uFF09\u3002" : "\u8BF7\u63A5\u7740\u5904\u7406\u7528\u6237\u7684\u4E0A\u4E00\u6761\u6D88\u606F\uFF0C\u7ED3\u675F\u65F6\u7528\u4E2D\u6587\u5199\u660E\u7ED3\u8BBA\u3002",
+      ...original ? ["", original] : []
+    ].join("\n");
+    const item = db.enqueueTopicItem(userId, profile, topicId, { kind: "wake", text: nudge });
+    if (item) {
+      queueDueAt.set(item.id, clock() + delay);
+      emptyReplyNudges.set(topicId, { itemId: item.id, userId, profile, todoIds: [...new Set(wakes.map((w2) => w2.todoId).filter(Boolean))], wakeKeys: wakes.map((w2) => w2.wakeKey) });
+      if (emptyReplyNudges.size > 400) emptyReplyNudges.delete(emptyReplyNudges.keys().next().value);
+    }
+    for (const w2 of wakes) noteQueuedWake(topicId, w2);
+    ledgerEnd(wakes, "pending", `empty-reply ${state.count}/${EMPTY_REPLY_RESUME_MAX}`);
+    try {
+      log?.warn?.("Chief turn ended without a reply; resume queued", { topicId, attempt: state.count, delayMs: delay });
+    } catch {
+    }
+    emitUpdated(run, `chief.empty.resume:${topicId}`);
+    return true;
+  }
+  function wakeOwnedInMemory(rec, now) {
+    if (wakeInFlight.get(rec.topicId)?.wakes?.some((w2) => w2.wakeKey === rec.wakeKey)) return true;
+    if ((wakePending.get(rec.topicId) || []).some((w2) => w2.wakeKey === rec.wakeKey)) return true;
+    const settlingAt = wakeSettling.get(rec.wakeKey);
+    if (settlingAt !== void 0 && now - settlingAt < WAKE_SETTLING_MS) return true;
+    const retry = wakeRetries.get(`${rec.topicId}|${rec.todoId}`);
+    return Boolean(retry && !retry.stopped && retry.nextAt > 0);
+  }
+  function wakeOrphanedInFlight(rec, now) {
+    if (!wakeInFlight.get(rec.topicId)?.wakes?.some((w2) => w2.wakeKey === rec.wakeKey)) return false;
+    if ((wakePending.get(rec.topicId) || []).some((w2) => w2.wakeKey === rec.wakeKey)) return false;
+    const settlingAt = wakeSettling.get(rec.wakeKey);
+    if (settlingAt !== void 0 && now - settlingAt < WAKE_SETTLING_MS) return false;
+    const retry = wakeRetries.get(`${rec.topicId}|${rec.todoId}`);
+    return !(retry && !retry.stopped && retry.nextAt > 0);
+  }
+  const LEDGER_NOTE_LABEL = {
+    stopped: "\u4F1A\u8BDD\u88AB\u505C\u6B62",
+    "person-took-over": "\u5DF2\u7531\u4EBA\u5DE5\u63A5\u624B"
+  };
+  function ledgerWhy(note) {
+    const n = String(note || "");
+    if (!n) return "\u8FD0\u884C\u7ED3\u675F\u672A\u88AB\u8BB0\u5F55\uFF08\u63D2\u4EF6\u91CD\u8F7D\u6216\u4F1A\u8BDD\u5DF2\u66F4\u6362\uFF09";
+    if (n.startsWith("empty-reply")) return "\u603B\u7BA1\u7A7A\u56DE\u590D";
+    if (n.startsWith("failed") || n.startsWith("failover")) return `\u603B\u7BA1\u672C\u8F6E\u5931\u8D25\uFF08${clampText(n.replace(/^(failed|failover):\s*/, ""), 80)}\uFF09`;
+    return LEDGER_NOTE_LABEL[n] || n;
+  }
+  async function resumePendingWakes(run) {
+    if (!CHIEF_WAKE_LEDGER) return 0;
+    const now = clock();
+    const { userId, profile } = run.identity;
+    if (now - lastWakePruneAt > 60 * 60 * 1e3) {
+      lastWakePruneAt = now;
+      try {
+        db.pruneWakeDeliveries(now - WAKE_LEDGER_KEEP_MS);
+      } catch {
+      }
+    }
+    let resumed = 0;
+    const busyTopics = /* @__PURE__ */ new Set();
+    for (const rec of db.listPendingWakeDeliveries(userId, profile)) {
+      if (run?.signal?.aborted || disposed) break;
+      if (wakeOwnedInMemory(rec, now)) continue;
+      if (now - rec.launchedAt < WAKE_LEDGER_STALE_MS) continue;
+      const todo = db.getTodo(userId, profile, rec.todoId);
+      const topic = db.getTopic(userId, profile, rec.topicId);
+      if (!todo || !topic || topic.archived || !topic.chiefSessionId) {
+        db.settleWakeDeliveries([rec.wakeKey], "abandoned", !todo ? "card-gone" : !topic ? "topic-gone" : topic.archived ? "topic-archived" : "no-chief-session", now);
+        continue;
+      }
+      if (todo.phase !== rec.phase || (todo.gateKind || "") !== rec.gateKind) {
+        db.settleWakeDeliveries([rec.wakeKey], "abandoned", "superseded", now);
+        continue;
+      }
+      const why = ledgerWhy(rec.note);
+      if (now - rec.createdAt > WAKE_LEDGER_TTL_MS || rec.attempt >= WAKE_LEDGER_MAX_ATTEMPTS) {
+        const overAge = now - rec.createdAt > WAKE_LEDGER_TTL_MS;
+        db.settleWakeDeliveries([rec.wakeKey], "abandoned", overAge ? "expired" : "attempts-used-up", now);
+        noteRecovery(userId, profile, topic.id, [todo], overAge ? `\u603B\u7BA1\u5524\u9192\uFF08${rec.reason}\uFF09\u8D85\u8FC7 24 \u5C0F\u65F6\u4ECD\u672A\u843D\u5730\uFF08${why}\uFF09\uFF0C\u4E0D\u518D\u81EA\u52A8\u91CD\u6295\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u6216\u624B\u52A8\u63A8\u8FDB\u53EF\u7EE7\u7EED\u3002` : `\u603B\u7BA1\u5524\u9192\uFF08${rec.reason}\uFF09\u5DF2\u6295\u9012 ${rec.attempt} \u6B21\u4ECD\u672A\u843D\u5730\uFF08${why}\uFF09\uFF0C\u505C\u6B62\u81EA\u52A8\u91CD\u6295\uFF0C\u9700\u8981\u4EBA\u5DE5\u4ECB\u5165\uFF1A\u53D1\u4E00\u6761\u6D88\u606F\u6216\u624B\u52A8\u63A8\u8FDB\u53EF\u7EE7\u7EED\u3002`);
+        emitUpdated(run, `chief.wake.ledger.stopped:${topic.id}`);
+        resumed += 1;
+        continue;
+      }
+      if (busyTopics.has(topic.id)) continue;
+      if (!await chiefIdleForResweep(run, userId, profile, topic)) {
+        busyTopics.add(topic.id);
+        continue;
+      }
+      if (!rec.note && rec.sessionId && rec.sessionId === topic.chiefSessionId && await chiefTurnReplied(run, rec.sessionId)) {
+        db.settleWakeDeliveries([rec.wakeKey], "settled", "replied-reconciled", now);
+        continue;
+      }
+      const claimed = db.claimWakeDeliveryResume(rec.wakeKey, RELOAD_STORM_MS, now);
+      if (!claimed) continue;
+      wakeResumedThisInstance.add(rec.wakeKey);
+      if (wakeResumedThisInstance.size > 500) wakeResumedThisInstance.delete(wakeResumedThisInstance.values().next().value);
+      const project = db.getProject(userId, profile, todo.projectId);
+      const wake = wakeFromLedgerRow(rec);
+      wake.text = rec.text || buildAutomatedWakePrompt({ topic, todo, project, reason: rec.reason, recentDigest: [] });
+      db.upsertWakeDelivery(userId, profile, wake, { sessionId: topic.chiefSessionId, at: now });
+      db.enqueueTopicItem(userId, profile, topic.id, { kind: "wake", text: wake.text });
+      noteQueuedWake(topic.id, wake);
+      noteRecovery(userId, profile, topic.id, [todo], `\u603B\u7BA1\u5524\u9192\u672A\u843D\u5730\uFF08${rec.reason}\uFF1B${why}\uFF09\uFF0C\u5DF2\u81EA\u52A8\u91CD\u65B0\u6295\u9012\uFF08\u5524\u9192\u91CD\u6295\u7B2C ${rec.attempt}/${WAKE_LEDGER_MAX_ATTEMPTS - 1} \u6B21\uFF09\u3002`);
+      try {
+        log?.info?.("Pending wake resumed from the ledger", { todoId: todo.id, topicId: topic.id, attempt: rec.attempt, note: rec.note });
+      } catch {
+      }
+      busyTopics.add(topic.id);
+      await drainTopicQueue(run, userId, profile, topic.id);
+      emitUpdated(run, `chief.wake.ledger.resumed:${topic.id}`);
+      resumed += 1;
+    }
+    return resumed;
   }
   function forgetWakeRetries(wakes = []) {
     for (const w2 of wakes) wakeRetries.delete(`${w2.topicId}|${w2.todoId}`);
@@ -27254,12 +28191,14 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
       e.wake = wake;
       if (e.failures < CHIEF_WAKE_MAX_FAILURES) {
         db.releaseWakeKey(wake.wakeKey);
+        ledgerEnd([wake], "pending", `failed: ${why}`);
         const delay = CHIEF_WAKE_RETRY_DELAYS_MS[e.failures - 1];
         e.nextAt = clock() + delay;
         db.appendTimeline(wake.userId, wake.profile, todo.id, `\u603B\u7BA1\u5524\u9192\u5931\u8D25\uFF08${why}\uFF09\uFF0C${Math.round(delay / 1e3)} \u79D2\u540E\u81EA\u52A8\u91CD\u65B0\u5524\u9192\uFF08\u7B2C ${e.failures}/${CHIEF_WAKE_MAX_FAILURES - 1} \u6B21\u91CD\u8BD5\uFF09`, "orchestrator");
       } else {
         e.stopped = true;
         e.nextAt = 0;
+        ledgerEnd([wake], "abandoned", `failed-${CHIEF_WAKE_MAX_FAILURES}x: ${why}`);
         const msg = `\u81EA\u52A8\u5524\u9192\u8FDE\u7EED ${CHIEF_WAKE_MAX_FAILURES} \u6B21\u5931\u8D25\uFF08${why}\uFF09\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u91CD\u8BD5\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u6216\u70B9\u91CD\u8BD5\u53EF\u7EE7\u7EED\u3002`;
         db.appendTimeline(wake.userId, wake.profile, todo.id, msg, "orchestrator");
         db.addTopicMessage(wake.userId, wake.profile, wake.topicId, { kind: "system", text: `#${todo.number} ${msg}`, progressNotice: msg, todoId: todo.id });
@@ -27307,7 +28246,7 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
     const probe = await probeSessionWorking(run, topic.chiefSessionId, { timeoutMs: RECONCILE_PROBE_MS }).catch(() => null);
     return !(probe?.known && probe.isWorking);
   }
-  async function sweepStuckChiefGates(run) {
+  async function sweepStalledChiefGates(run) {
     if (!GATE_RESWEEP_MS) return 0;
     const { userId, profile } = run.identity;
     let swept = 0;
@@ -27332,15 +28271,23 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
       if (state.count >= GATE_RESWEEP_MAX) {
         if (!state.stopNoted) {
           state.stopNoted = true;
-          db.appendTimeline(userId, profile, todo.id, `\u5173\u53E3\u91CD\u626B\u5DF2\u5524\u9192\u603B\u7BA1 ${state.count} \u6B21\uFF0C\u5361\u7247\u4ECD\u505C\u5728\u603B\u7BA1\u5173\u53E3\uFF08${todo.phase}/${todo.gateKind}\uFF09\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u91CD\u626B\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u6216\u624B\u52A8\u63A8\u8FDB\u53EF\u7EE7\u7EED\u3002`, "orchestrator");
+          const stopMsg = `\u5173\u53E3\u91CD\u626B\u5DF2\u5524\u9192\u603B\u7BA1 ${state.count} \u6B21\uFF0C#${todo.number} \u4ECD\u505C\u5728\u603B\u7BA1\u5173\u53E3\uFF08${todo.phase}/${todo.gateKind}\uFF09\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u91CD\u626B\uFF1B\u53D1\u4E00\u6761\u6D88\u606F\u6216\u624B\u52A8\u63A8\u8FDB\u53EF\u7EE7\u7EED\u3002`;
+          db.appendTimeline(userId, profile, todo.id, stopMsg, "orchestrator");
+          db.addTopicMessage(userId, profile, topic.id, { kind: "system", text: stopMsg, progressNotice: stopMsg, todoId: todo.id });
           swept += 1;
         }
         continue;
       }
       if (state.lastAt && now - state.lastAt < GATE_RESWEEP_MS) continue;
+      if (gateInFlightFor(todo.id) || mergingTodos.has(todo.id)) continue;
       if (!await chiefIdleForResweep(run, userId, profile, topic)) continue;
-      const wakeKey = `${todo.phase}:resweep:${todo.id}:${Math.floor(now / GATE_RESWEEP_MS)}`;
-      if (db.hasWakeKey(wakeKey)) continue;
+      if (CHIEF_WAKE_LEDGER) {
+        const pendingRows = db.listPendingWakeDeliveries(userId, profile, { todoId: todo.id });
+        if (pendingRows.some((rec) => !wakeOrphanedInFlight(rec, now))) continue;
+      }
+      const bucket = Math.floor(now / GATE_RESWEEP_MS);
+      const wakeKey = `${todo.phase}:chiefresweep:${todo.id}:${bucket}`;
+      if (db.hasWakeKey(wakeKey) || db.hasWakeKey(`${todo.phase}:resweep:${todo.id}:${bucket}`)) continue;
       const project = db.getProject(userId, profile, todo.projectId);
       await maybeWakeChief(run, userId, profile, todo, project, "gate_resweep", { wakeKey, quiet: true });
       if (!db.hasWakeKey(wakeKey)) continue;
@@ -27529,6 +28476,8 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
         const digest = collectTopicDigest(userId, profile, topic);
         const wakePrompt = buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest: digest.rows });
         const queuedWake = digest.rows.length ? buildAutomatedWakePrompt({ topic, todo, project, reason, recentDigest: [] }) : wakePrompt;
+        wake.text = queuedWake;
+        if (CHIEF_WAKE_LEDGER) db.upsertWakeDelivery(userId, profile, wake, { sessionId: topic.chiefSessionId, at: clock() });
         if (isTopicCompressing(topic.id) || deferRun || run?.signal?.aborted) {
           db.enqueueTopicItem(userId, profile, topic.id, { kind: "wake", text: queuedWake });
           noteQueuedWake(topic.id, wake);
@@ -27548,7 +28497,10 @@ ${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "\u95E8\u7981\u6CA1\u6709
         try {
           setTurnMessage(topic.id, "");
           wakeInFlight.set(topic.id, { sessionId: topic.chiefSessionId, wakes: [wake] });
-          const launched = await launchSessionRun(run, topic.chiefSessionId, wakePrompt, { wait: false }, { topicId: topic.id, detachOnAbort: true });
+          const wakeWithToken = `${wakePrompt}
+
+${chiefMemoryTokenLine(db.issueMemoryToken(userId, profile, "chief", topic.id))}`;
+          const launched = await launchSessionRun(run, topic.chiefSessionId, wakeWithToken, { wait: false }, { topicId: topic.id, detachOnAbort: true });
           if (launched?.detached) noteDetachedLaunch(run, userId, profile, topic.id, topic.chiefSessionId, { wakeText: queuedWake });
           const now = Date.now();
           sessionActivity.set(topic.chiefSessionId, {
@@ -27741,7 +28693,7 @@ ${reason}${note ? `\uFF1A${note}` : ""}`,
     return escalated;
   }
   function instructionKey(todoId, kind, text) {
-    return `${todoId}:${createHash("sha256").update(`${kind}
+    return `${todoId}:${createHash2("sha256").update(`${kind}
 ${text}`).digest("hex").slice(0, 24)}`;
   }
   function pruneRecentInstructions(now) {
@@ -27954,7 +28906,7 @@ Fix the issues in the worktree and re-run tests.`,
     const { userId, profile } = run.identity;
     const todo = db.getTodo(userId, profile, todoId);
     if (!todo) throw new Error(`Todo not found: ${todoId}`);
-    clearChiefWakeRetries({ todoId: todo.id });
+    clearChiefWakeRetries({ userId, profile, todoId: todo.id });
     const text = String(note || "").trim();
     if (!text) {
       db.appendTimeline(userId, profile, todo.id, "\u8865\u5145\u6307\u4EE4\u6CA1\u6709\u53D1\u51FA\uFF1A\u5185\u5BB9\u4E3A\u7A7A", "system");
@@ -28041,6 +28993,14 @@ Fix the issues in the worktree and re-run tests.`,
           log?.warn?.(`\u63D2\u4EF6\u91CD\u8F7D\u4E2D\u6B62\u4E86 #${number} \u7684\u6D4B\u8BD5\u95E8\u7981\uFF0C\u5F85\u7ED3\u7B97\u5DF2\u4FDD\u7559\uFF0C\u91CD\u8F7D\u540E\u91CD\u8DD1`, { todoId });
         } catch (err) {
           log?.warn?.(`dispose: \u5199\u5F85\u7ED3\u7B97\u8BB0\u5F55\u5931\u8D25\uFF1A${err?.message || String(err)}`, { todoId });
+        }
+      }
+    }
+    if (CHIEF_WAKE_LEDGER && wakeResumedThisInstance.size && clock() - instanceStartedAt < RELOAD_STORM_MS) {
+      for (const key of wakeResumedThisInstance) {
+        try {
+          hostDb.refundWakeDeliveryAttempt(key);
+        } catch {
         }
       }
     }
@@ -28133,6 +29093,7 @@ Fix the issues in the worktree and re-run tests.`,
           throw Object.assign(new Error(refusal.message), { mergeRefused: true });
         }
         if (refusal?.note) db.appendTimeline(userId, profile, todo.id, refusal.note, refusal.actor);
+        const baseBeforeSha = await readBranchTip(project.repoPath, project.defaultBranch);
         const merged = await mergeWorktreeBranchImpl({
           repoPath: project.repoPath,
           worktreePath: todo.worktreePath,
@@ -28147,6 +29108,7 @@ Fix the issues in the worktree and re-run tests.`,
           }
         });
         const mergedSha = merged.mergedSha;
+        const skillsIn = await skillsChangedBetween(project.repoPath, baseBeforeSha, merged.mergedFullSha || "");
         if (mergeToken.abandoned) return abandonMerge(`git \u5DF2\u5408\u5E76\uFF0C${project.defaultBranch} \u4E0A\u4E3A ${mergedSha || "\u672A\u77E5\u63D0\u4EA4"}`);
         if (!stillOwnsWrite(todoId, writeLock)) {
           return discardStaleWrite(run, userId, profile, todo.id, `\u5408\u5E76\u5DF2\u6267\u884C\uFF0C${project.defaultBranch} \u4E0A\u4E3A ${mergedSha || "\u672A\u77E5\u63D0\u4EA4"}`);
@@ -28169,6 +29131,9 @@ Fix the issues in the worktree and re-run tests.`,
           lastError: ""
         });
         db.appendTimeline(userId, profile, todo.id, mergedTimelineText(project.defaultBranch, merged), caller === "chief" ? "chief" : "user");
+        const skillsLine = skillsMergedTimelineText(project.defaultBranch, skillsIn);
+        if (skillsLine) db.appendTimeline(userId, profile, todo.id, skillsLine, "system");
+        settleCardMemories(userId, profile, todo, "approved", "\u5408\u5E76");
         const settled2 = db.getTodo(userId, profile, todo.id);
         emitUpdated(run, `todo.merged:${todo.id}`);
         void maybeWakeChief(run, userId, profile, settled2, project, "merged", { skipRun: caller === "chief", deferRun: asyncMode }).catch((err) => {
@@ -28398,6 +29363,7 @@ Fix the issues in the worktree and re-run tests.`,
       forgetStall(todo.id);
       if (reason) db.appendTimeline(userId, profile, todo.id, reason, "system");
       else db.appendTimeline(userId, profile, todo.id, discard ? "\u5DF2\u505C\u6B62\u6784\u5EFA\u5E76\u6E05\u7406\u5DE5\u4F5C\u6811" : "\u5DF2\u505C\u6B62\u5F53\u524D\u8FD0\u884C", "user");
+      if (discard) settleCardMemories(userId, profile, todo, "rejected", "\u5DF2\u53D6\u6D88\u5E76\u6E05\u7406");
       dropTodoQueue(run, userId, profile, todo.id, "\u4EFB\u52A1\u5DF2\u505C\u6B62");
       if (!reason && nextPhase === "todo") db.clearWatchesForTodo(userId, profile, todo.id);
       emitUpdated(run, `todo.cancelled:${todo.id}`);
@@ -28524,6 +29490,7 @@ Fix the issues in the worktree and re-run tests.`,
       if (checked) db.appendTimeline(userId, profile, todo.id, acceptanceTimelineLine(checked), "chief");
       db.updateTodo(userId, profile, todo.id, { phase: nextPhase, gateOwner: "none", gateKind: "none", ...checked ? { evidence: { acceptanceResults: checked } } : {} });
       db.appendTimeline(userId, profile, todo.id, byChief ? "\u603B\u7BA1\u6807\u8BB0\u5B8C\u6210" : "\u6807\u8BB0\u5B8C\u6210", byChief ? "chief" : "user");
+      settleCardMemories(userId, profile, todo, "approved", "\u6807\u8BB0\u5B8C\u6210");
       db.clearWatchesForTodo(userId, profile, todo.id);
       await releaseCleanWorktree(run, userId, profile, todo.id, writeLock);
       emitUpdated(run, `todo.completed:${todo.id}`);
@@ -28561,6 +29528,7 @@ Fix the issues in the worktree and re-run tests.`,
         ...wasRunning ? { buildRunId: "", reviewRunId: "" } : {}
       });
       db.appendTimeline(userId, profile, todo.id, "\u5DF2\u5173\u95ED", "user");
+      settleCardMemories(userId, profile, todo, "rejected", "\u5361\u5DF2\u5173\u95ED");
       dropTodoQueue(run, userId, profile, todo.id, "\u4EFB\u52A1\u5DF2\u7ED3\u675F");
       db.clearWatchesForTodo(userId, profile, todo.id);
       await releaseCleanWorktree(run, userId, profile, todo.id, writeLock);
@@ -28605,6 +29573,7 @@ Fix the issues in the worktree and re-run tests.`,
         discardStaleWrite(run, userId, profile, todo.id, `\u5220\u9664\uFF1A\u5DE5\u4F5C\u6811 ${todo.worktreePath || "\uFF08\u65E0\uFF09"} \u5DF2\u79FB\u9664\u4F46\u5361\u7247\u672A\u5220\u9664`);
         return { branchKept, branch: todo.branch || "", discarded: true };
       }
+      settleCardMemories(userId, profile, todo, "rejected", "\u5361\u5DF2\u5220\u9664");
       db.deleteTodoCascade(userId, profile, todo.id);
       emitUpdated(run, `todo.deleted:${todo.id}`);
       await drainQueuedTodos(run, userId, profile).catch(() => {
@@ -29026,6 +29995,7 @@ Fix the issues in the worktree and re-run tests.`,
       }
       emitUpdated(run, `chief.ended:${topicId}`);
       const wakes = takeInFlightWakes(topicId, sessionId);
+      for (const w2 of wakes) wakeSettling.set(w2.wakeKey, clock());
       const failureFields = outcome === "failed" ? chiefFailureFields(data, payload) : [];
       const endReading = contextReadingOfEvent(data, payload);
       const contextTokens = endReading.context || lastContextTokens.get(sessionId) || 0;
@@ -29051,46 +30021,75 @@ Fix the issues in the worktree and re-run tests.`,
     }
     return null;
   }
+  async function processChiefRunEnd(run, job) {
+    const { sessionId, type, outcome, errorText } = job;
+    const { userId, profile, topicId } = job;
+    if (!db.getTopic(userId, profile, topicId)) return;
+    const matchedTopic = { userId, profile, topicId };
+    if (job.contextTokens || job.inputTokens) await recordChiefContext(run, { userId, profile, topicId, sessionId, contextTokens: job.contextTokens || 0, inputTokens: job.inputTokens || 0 }).catch(() => null);
+    if (outcome === "failed") {
+      const failure = errorText ? { text: errorText, detailMissing: false } : await describeChiefFailure(run, job);
+      if (!errorText) noteChiefFailureDetail(userId, profile, topicId, job.wakes || [], failure);
+      const wakeText = CHIEF_WAKE_LEDGER ? composeWakeText(job.wakes || []) : "";
+      const retried = await handleChiefFailureWithFailover(run, userId, profile, topicId, failure.text, { wakeText });
+      if (retried) {
+        if (job.wakes?.length) {
+          wakeInFlight.set(topicId, { sessionId: "", wakes: job.wakes });
+          if (CHIEF_WAKE_LEDGER) {
+            const keys = job.wakes.map((w2) => w2.wakeKey);
+            db.markWakeDeliveriesLaunched(keys, db.getTopic(userId, profile, topicId)?.chiefSessionId || "", clock());
+            db.settleWakeDeliveries(keys, "pending", `failover: ${clampText(failure.text, 120)}`, clock());
+          }
+        }
+      } else {
+        settleFailedWakes(run, job.wakes || [], failure.text);
+        if (!CHIEF_WAKE_RETRY) ledgerEnd(job.wakes || [], "abandoned", `failed: ${clampText(failure.text, 120)}`);
+      }
+    } else {
+      const stopped = type === "chat.run.stopped";
+      const stopIntent = stopped ? takeChiefStopIntent(topicId) : null;
+      const interruptedWakes = CHIEF_WAKE_LEDGER && stopped && !stopIntent && job.wakes?.length > 0;
+      if (interruptedWakes) {
+        noteInterruptedWakes(userId, profile, topicId, job.wakes);
+      } else {
+        if (outcome !== "failed") forgetWakeRetries(job.wakes || []);
+        if (stopped) ledgerEnd(job.wakes || [], "abandoned", `stopped: ${stopIntent?.why || "user"}`);
+      }
+      const newerRun = Boolean(sessionActivity.get(sessionId)?.running) || launchingTopics.has(topicId);
+      await syncChiefTranscript(run, userId, profile, topicId, !newerRun);
+      await auditChiefRepoMutation(run, userId, profile, topicId);
+      if (type === "chat.run.completed" && await noticeEkkoToolsMissing(run, matchedTopic, sessionId)) {
+        ledgerEnd(job.wakes || [], "abandoned", "tools-missing");
+      } else if (type === "chat.run.completed") {
+        const idle = await settleChiefIdleRound(run, matchedTopic, sessionId);
+        if (await chiefTurnEndedWithoutReply(run, sessionId)) {
+          handleEmptyChiefReply(run, matchedTopic, job, idle);
+        } else {
+          emptyReplyResumes.delete(topicId);
+          const endedTopic = db.getTopic(userId, profile, topicId);
+          const chiefId = db.getSettings(userId, profile, config).chiefAgentId || db.listAgents(userId, profile).find((a) => a.role === "chief")?.id || "";
+          const needReplied = Boolean(endedTopic?.activeConfigId && chiefId) || Boolean(CHIEF_WAKE_LEDGER && job.wakes?.length);
+          const replied = needReplied ? await chiefTurnReplied(run, sessionId) : false;
+          if (endedTopic?.activeConfigId && chiefId && replied) {
+            releaseCooldownOnSuccess(userId, profile, { agentId: chiefId, configId: endedTopic.activeConfigId, topicId });
+          }
+          if (replied) ledgerEnd(job.wakes || [], "settled", "replied");
+          if (!idle.broken) await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict);
+        }
+      }
+      emitUpdated(run, `chief.settled:${topicId}`);
+    }
+    if (type !== "chat.run.stopped") {
+      await drainTopicQueue(run, userId, profile, topicId);
+    }
+  }
   async function processRunEnd(run, job) {
     const { sessionId, type, outcome, errorText } = job;
     if (job.kind === "chief") {
-      const { userId, profile, topicId } = job;
-      if (!db.getTopic(userId, profile, topicId)) return;
-      const matchedTopic = { userId, profile, topicId };
-      if (job.contextTokens || job.inputTokens) await recordChiefContext(run, { userId, profile, topicId, sessionId, contextTokens: job.contextTokens || 0, inputTokens: job.inputTokens || 0 }).catch(() => null);
-      if (outcome === "failed") {
-        const failure = errorText ? { text: errorText, detailMissing: false } : await describeChiefFailure(run, job);
-        if (!errorText) noteChiefFailureDetail(userId, profile, topicId, job.wakes || [], failure);
-        const retried = await handleChiefFailureWithFailover(run, userId, profile, topicId, failure.text);
-        if (retried) {
-          if (job.wakes?.length) wakeInFlight.set(topicId, { sessionId: "", wakes: job.wakes });
-        } else {
-          settleFailedWakes(run, job.wakes || [], failure.text);
-        }
-      } else {
-        if (outcome !== "failed") forgetWakeRetries(job.wakes || []);
-        const newerRun = Boolean(sessionActivity.get(sessionId)?.running) || launchingTopics.has(topicId);
-        await syncChiefTranscript(run, userId, profile, topicId, !newerRun);
-        await auditChiefRepoMutation(run, userId, profile, topicId);
-        if (type === "chat.run.completed" && await noticeEkkoToolsMissing(run, matchedTopic, sessionId)) {
-        } else if (type === "chat.run.completed") {
-          const idle = await settleChiefIdleRound(run, matchedTopic, sessionId);
-          if (await chiefTurnEndedWithoutReply(run, sessionId)) {
-            const msg = `${CHIEF_EMPTY_REPLY_PREFIX}${job.model ? `\uFF08${job.model}\uFF09` : ""}\uFF0C\u672C\u8F6E\u6CA1\u6709\u7ED3\u8BBA\u3002\u53EF\u53D1\u300C\u7EE7\u7EED\u300D\u91CD\u8BD5\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u6362\u603B\u7BA1\u6A21\u578B\u3002`;
-            db.addTopicMessage(userId, profile, topicId, { kind: "system", text: msg, progressNotice: msg });
-          } else {
-            const endedTopic = db.getTopic(userId, profile, topicId);
-            const chiefId = db.getSettings(userId, profile, config).chiefAgentId || db.listAgents(userId, profile).find((a) => a.role === "chief")?.id || "";
-            if (endedTopic?.activeConfigId && chiefId && await chiefTurnReplied(run, sessionId)) {
-              releaseCooldownOnSuccess(userId, profile, { agentId: chiefId, configId: endedTopic.activeConfigId, topicId });
-            }
-            if (!idle.broken) await resumeAnnounceOnlyChiefTurn(run, matchedTopic, sessionId, idle.verdict);
-          }
-        }
-        emitUpdated(run, `chief.settled:${topicId}`);
-      }
-      if (type !== "chat.run.stopped") {
-        await drainTopicQueue(run, userId, profile, topicId);
+      try {
+        await processChiefRunEnd(run, job);
+      } finally {
+        for (const w2 of job.wakes || []) wakeSettling.delete(w2.wakeKey);
       }
       return;
     }
@@ -29690,7 +30689,11 @@ Fix the issues in the worktree and re-run tests.`,
       log?.warn?.("Chief wake retry failed", { error: String(err?.message || err).slice(0, 300) });
       return 0;
     });
-    syncedCount += await sweepStuckChiefGates(run).catch((err) => {
+    syncedCount += await resumePendingWakes(run).catch((err) => {
+      if (!disposed) log?.warn?.("Pending wake resume failed", { error: String(err?.message || err).slice(0, 300) });
+      return 0;
+    });
+    syncedCount += await sweepStalledChiefGates(run).catch((err) => {
       log?.warn?.("Chief gate resweep failed", { error: String(err?.message || err).slice(0, 300) });
       return 0;
     });
@@ -30246,6 +31249,8 @@ Fix the issues in the worktree and re-run tests.`,
     saveSettings,
     quickConfigureChief,
     saveMemory,
+    promoteMemory,
+    listTeamSkillsView,
     removeMemory,
     createTopic,
     renameTopic,
@@ -30260,7 +31265,9 @@ Fix the issues in the worktree and re-run tests.`,
     syncChiefTranscript,
     syncChiefTranscriptDetailed,
     sweepStalledWorkerCards,
+    sweepStalledChiefGates,
     resumePendingSettles,
+    resumePendingWakes,
     catchUpChiefTopics,
     saveLocalChiefReply,
     createTodo,
@@ -30468,7 +31475,9 @@ ${spec}` : "Spec: \uFF08\u7A7A\uFF09",
 function registerMcpTools(ctx, { db, orchestrator }) {
   if (!ctx.extensions?.tools?.register) return [];
   const disposers = [];
-  const CALLER_TOPIC_ID = { type: "string", maxLength: 120, description: `Only when a call was refused with CALLER_AMBIGUOUS: the id of the topic you are the Chief of (topic_id of "Current Topic" in your instructions). Leave it out otherwise. It is accepted when that topic is one of the possible callers and its Chief session has this tool open under its own name, or (#201) when the host confirms that this topic's Chief session is running right now (same account and profile, topic not archived and running; also through a tool_call wrapper). A value the host does not confirm (not running, no answer, timeout), the id of another account or profile, or of an archived topic is refused with CALLER_AMBIGUOUS; do not resend the same call then. A refusal answers ok: true with data.refused: true, data.code and a content starting with [CODE]. #202: get_todo_detail, get_todo_diff and get_todo_conversation only read; they accept it but ignore it (no host query) and are not refused because the caller is unknown; only an id that is no topic of this account and profile, or an archived one, is refused there.` };
+  const CALLER_TOPIC_ID = { type: "string", maxLength: 120, description: "Only after CALLER_AMBIGUOUS: your own topic id; the refusal says when it counts (#201). #202: read-only tools ignore it." };
+  const BOARD_SCOPE = " Use only when the user is working the Ekko ToDo board (a card, topic or agent they name); in an ordinary conversation do not offer to create cards or dispatch builds.";
+  const ACCEPTANCE_RESULTS_TEXT = "#192 required (Chief, AUTO topic, checklist card): each item once. Gaps ACCEPTANCE_INCOMPLETE, a fail ACCEPTANCE_FAILED, no checklist ACCEPTANCE_MISSING.";
   const reg = (def) => {
     if (!def.inputSchema?.properties?.todo_id) {
       disposers.push(ctx.extensions.tools.register(def));
@@ -30506,7 +31515,7 @@ function registerMcpTools(ctx, { db, orchestrator }) {
   };
   reg({
     name: "list_projects",
-    description: "List all registered Git/GitHub projects, local paths, default branches, test gates, and autopilot policies.",
+    description: "List registered projects: paths, default branches, test gates, autopilot policies.",
     readOnly: true,
     inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
@@ -30523,12 +31532,12 @@ function registerMcpTools(ctx, { db, orchestrator }) {
   });
   reg({
     name: "inspect_project_repo",
-    description: "Read-only Git repository inspection for Chief: returns current branch, HEAD, working-tree cleanliness, recent 12 commits, unmerged local branches, and AGENTS.md/CLAUDE.md guidelines without running shell commands in the repo.",
+    description: "Read-only repo inspection: branch, HEAD, clean state, recent commits, unmerged branches, AGENTS.md / CLAUDE.md.",
     readOnly: true,
     inputSchema: {
       type: "object",
       properties: {
-        project_id: { type: "string", description: "Registered Project ID." }
+        project_id: { type: "string" }
       },
       required: ["project_id"],
       additionalProperties: false
@@ -30550,7 +31559,7 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
   });
   reg({
     name: "list_agents",
-    description: "List dispatchable agents with custom role labels, avatars, primary/fallback model chains, reasoning effort, failover status, sandbox, and memory settings.",
+    description: "List agents: role labels, model chains (config_id, cooldowns), effort, sandbox, memory.",
     readOnly: true,
     inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
     async execute(_input, run) {
@@ -30572,15 +31581,15 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
   });
   reg({
     name: "list_todos",
-    description: "List todos. Each card has one managing topic (data.todos[].topicId); a Chief may act only on the cards its own topic manages, the project's other cards are listed read-only with their managing topic. Called from a Chief topic it lists the cards of that topic's project only: a project_id or topic_id of another project, and all_projects, are refused (error TOPIC_PROJECT_MISMATCH) with the topic to use instead. Other callers may filter by project_id, topic_id or phase, or list every project.",
+    description: "List todos with their managing topic (topicId); a Chief acts only on its own topic's cards. From a Chief topic only its project is listed; another project_id / topic_id or all_projects: TOPIC_PROJECT_MISMATCH.",
     readOnly: true,
     inputSchema: {
       type: "object",
       properties: {
-        project_id: { type: "string", description: "Optional project ID filter." },
-        topic_id: { type: "string", description: "Optional topic ID filter." },
-        phase: { type: "string", description: "Optional phase filter (todo/confirm/building/reviewing/review/failed/done/closed)." },
-        all_projects: { type: "boolean", description: "Cross-project overview: list cards of every project. Not available to a Chief session (refused); for the user interface and non-Chief sessions only." },
+        project_id: { type: "string" },
+        topic_id: { type: "string" },
+        phase: { type: "string", description: "todo/confirm/building/reviewing/review/failed/done/closed." },
+        all_projects: { type: "boolean", description: "Every project; refused for a Chief." },
         caller_topic_id: CALLER_TOPIC_ID
       },
       required: [],
@@ -30618,19 +31627,19 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
   });
   reg({
     name: "create_todo",
-    description: "Create a backlog todo in a registered project. Does not start building unless run_build is called. In a topic that has no project yet, the first card you create binds the topic to the card's project (data.topicBoundProjectId and content say so); the topic then handles that project only.",
+    description: "Create a backlog todo (built only via run_build); the first card of a project-less topic binds that topic to its project (data.topicBoundProjectId)." + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        project_id: { type: "string", description: "Target project ID from list_projects." },
-        topic_id: { type: "string", maxLength: 120, description: `Optional topic ID to link and watch. When omitted, the topic of the Chief session making this call is used (identified from the caller session, from the Chief session that has just started this tool, or from the Chief run under way). If data.topicResolvedBy in the answer is "unattended", or the answer says that several Chief sessions are running, the caller could not be identified: pass topic_id explicitly. In a topic without a project leave it out or pass that topic's own id: the first card binds the topic to project_id.` },
-        title: { type: "string", maxLength: 200, description: "Actionable todo title (at most 200 characters)." },
-        spec: { type: "string", maxLength: 2e4, description: "Detailed specification with verified facts and constraints (at most 20,000 characters)." },
-        kind: { type: "string", enum: ["feature", "bug", "question", "deploy", "content"], description: "Task type. Use 'question' for research / investigation / evaluation / decision memos that deliver a written report and need no code change (the worker's final reply is the deliverable; a round without commits is NOT a failure for it). 'content' = written content. When omitted, a research-style title becomes 'question', otherwise 'feature'." },
-        with_plan: { type: "boolean", description: "If true, worker prepares a plan for confirmation before editing files." },
-        agent_id: { type: "string", maxLength: 120, description: "Optional builder agent ID." },
-        acceptance: { type: "array", maxItems: 8, items: { type: "string", minLength: 4, maxLength: 300 }, description: "#192: optional acceptance checklist, 1-8 items, each one checkable sentence (4-300 characters; whitespace is collapsed, duplicates dropped). Stored on the card as evidence.acceptance and shown to the builder. In an AUTO topic complete_todo / merge_build by the Chief then need acceptance_results covering every item. Leave it out only when no checkable item can be stated: an AUTO-topic card created without it is marked acceptanceMissing (the call is not refused)." }
+        project_id: { type: "string" },
+        topic_id: { type: "string", maxLength: 120, description: `Default: the calling Chief's; pass it after topicResolvedBy "unattended".` },
+        title: { type: "string", maxLength: 200 },
+        spec: { type: "string", maxLength: 2e4 },
+        kind: { type: "string", enum: ["feature", "bug", "question", "deploy", "content"], description: "'question' = research report, no code; 'content' = writing." },
+        with_plan: { type: "boolean", description: "Plan first." },
+        agent_id: { type: "string", maxLength: 120 },
+        acceptance: { type: "array", maxItems: 8, items: { type: "string", minLength: 4, maxLength: 300 }, description: "#192: 1-8 checkable items; in AUTO the Chief covers each in acceptance_results (none \u2192 acceptanceMissing)." }
       },
       required: ["project_id", "title"],
       additionalProperties: false
@@ -30671,16 +31680,16 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
   });
   reg({
     name: "update_todo",
-    description: "Update title, specification, or kind on an existing todo.",
+    description: "Update title, spec, kind or acceptance of a todo." + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Todo ID." },
-        title: { type: "string", maxLength: 200, description: "Updated title (at most 200 characters)." },
-        spec: { type: "string", maxLength: 2e4, description: "Updated specification (at most 20,000 characters)." },
-        kind: { type: "string", enum: ["feature", "bug", "question", "deploy", "content"], description: "Updated task type ('question' = research / no code change, see create_todo)." },
-        acceptance: { type: "array", maxItems: 8, items: { type: "string", minLength: 4, maxLength: 300 }, description: "#192: replace the acceptance checklist (1-8 checkable items, see create_todo). It can be added or changed, not removed. Clears acceptanceMissing and voids the previous check (acceptanceResults). Refused for a card that is done, merging or closed. Keep the user's own criteria word for word; never make the list easier to pass." }
+        todo_id: { type: "string" },
+        title: { type: "string", maxLength: 200 },
+        spec: { type: "string", maxLength: 2e4 },
+        kind: { type: "string", enum: ["feature", "bug", "question", "deploy", "content"] },
+        acceptance: { type: "array", maxItems: 8, items: { type: "string", minLength: 4, maxLength: 300 }, description: "#192: replace the checklist (cannot remove); clears acceptanceMissing and acceptanceResults. Refused when done / merging / closed. Keep user criteria verbatim, never easier." }
       },
       required: ["todo_id"],
       additionalProperties: false
@@ -30706,16 +31715,16 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
   });
   reg({
     name: "run_build",
-    description: "Dispatch an agent to execute a todo inside an isolated Git worktree (supports selecting a saved fallback config_id or starting fresh).",
+    description: "Dispatch an agent to build a todo in an isolated Git worktree." + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Todo ID to build." },
-        agent_id: { type: "string", description: "Optional agent ID override." },
-        config_id: { type: "string", description: "Optional model config ID from the agent's modelConfigs list." },
-        with_plan: { type: "boolean", description: "If true, pause at plan confirmation before coding." },
-        fresh: { type: "boolean", description: "If true, discard old worktree and start a fresh build from default branch." }
+        todo_id: { type: "string" },
+        agent_id: { type: "string" },
+        config_id: { type: "string", description: "From list_agents." },
+        with_plan: { type: "boolean", description: "Plan first." },
+        fresh: { type: "boolean", description: "New worktree from the default branch." }
       },
       required: ["todo_id"],
       additionalProperties: false
@@ -30741,11 +31750,11 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
   });
   reg({
     name: "get_todo_conversation",
-    description: "Read a todo's worker/reviewer conversation transcript and latest status.",
+    description: "Read a todo's worker / reviewer transcript and status.",
     readOnly: true,
     inputSchema: {
       type: "object",
-      properties: { todo_id: { type: "string", description: "Todo ID." } },
+      properties: { todo_id: { type: "string" } },
       required: ["todo_id"],
       additionalProperties: false
     },
@@ -30762,11 +31771,11 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
   });
   reg({
     name: "get_todo_detail",
-    description: "Read-only detail of one card: identity and gate, the full spec, its managing topic, its timeline (latest 50 events) and the topic messages about this card only (latest 40; ordinary chat of the topic is never returned). Open to every Chief topic of the card's project, so call it before taking a card over with watch_todos (take_over: true). Changes nothing.",
+    description: "Read-only card detail: gate, spec, managing topic, last 50 timeline events and 40 topic messages about it. Open to every Chief topic of the project; read it before watch_todos take_over.",
     readOnly: true,
     inputSchema: {
       type: "object",
-      properties: { todo_id: { type: "string", description: "Todo ID." } },
+      properties: { todo_id: { type: "string" } },
       required: ["todo_id"],
       additionalProperties: false
     },
@@ -30778,11 +31787,11 @@ ${info.recentCommits.slice(0, 8).map((c3) => `  ${c3}`).join("\n")}`
   });
   reg({
     name: "get_todo_diff",
-    description: "Capture fresh shadow-index worktree snapshot and return file stats, unified diff, and test gate evidence.",
+    description: "Fresh worktree snapshot: file stats, unified diff, test gate evidence.",
     readOnly: true,
     inputSchema: {
       type: "object",
-      properties: { todo_id: { type: "string", description: "Todo ID." } },
+      properties: { todo_id: { type: "string" } },
       required: ["todo_id"],
       additionalProperties: false
     },
@@ -30801,13 +31810,13 @@ ${d2.hunk}`)
   });
   reg({
     name: "run_review",
-    description: "Dispatch an independent read-only review agent to audit a todo's exact diff and test results.",
+    description: "Dispatch an independent read-only reviewer on a todo's diff and tests." + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Todo ID to review." },
-        reviewer_agent_id: { type: "string", description: "Optional reviewer agent ID." }
+        todo_id: { type: "string" },
+        reviewer_agent_id: { type: "string" }
       },
       required: ["todo_id"],
       additionalProperties: false
@@ -30820,25 +31829,24 @@ ${d2.hunk}`)
   });
   reg({
     name: "ask_user",
-    description: "Ask a structured multi-choice question (2-4 options, recommendation first). With topic_id: a decision of that topic for the user (board lane \u5F85\u5904\u7406). With todo_id: a question on the card, which goes to the Chief of the card's managing topic first (the user sees no answer box until the Chief escalates or 15 minutes pass), or straight to the user under the deploy redline, when the project does not let the Chief answer, or when the card has no managing topic with a Chief. The result says which. Called by that Chief on a card whose question waits for it, it escalates the question to the user unchanged; any other caller is then refused.",
+    description: "Ask a 2-4 option question, recommendation first. topic_id: a topic decision for the user (\u5F85\u5904\u7406). todo_id: to the card's Chief first (the user sees it after escalation or 15 min); straight to the user under the deploy redline, when the project bars Chief answers, or with no Chief. That Chief calling it on a waiting question escalates it unchanged; others are refused.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Optional Todo ID (for task-level decisions)." },
-        topic_id: { type: "string", description: "Optional Topic ID (for topic-level decisions when no todo exists yet)." },
-        title: { type: "string", maxLength: 2e3, description: "Clear standalone question (at most 2,000 characters)." },
-        why: { type: "string", maxLength: 2e3, description: "Why this choice matters (at most 2,000 characters)." },
-        recommendation: { type: "string", maxLength: 2e3, description: "Chief concrete recommended decision text, pre-filled directly into the user approval box for one-click confirmation (at most 2,000 characters)." },
+        todo_id: { type: "string" },
+        topic_id: { type: "string" },
+        title: { type: "string", maxLength: 2e3 },
+        why: { type: "string", maxLength: 2e3 },
+        recommendation: { type: "string", maxLength: 2e3, description: "Prefilled in the approval box." },
         options: {
           type: "array",
-          description: "2-4 concrete options, recommendation first.",
           items: {
             type: "object",
             properties: {
-              id: { type: "string", maxLength: 120, description: "Option key (at most 120 characters)." },
-              label: { type: "string", maxLength: 2e3, description: "Option label (at most 2,000 characters)." },
-              recommended: { type: "boolean", description: "Whether recommended." }
+              id: { type: "string", maxLength: 120 },
+              label: { type: "string", maxLength: 2e3 },
+              recommended: { type: "boolean" }
             },
             required: ["label"],
             additionalProperties: false
@@ -30877,13 +31885,13 @@ ${d2.hunk}`)
   });
   reg({
     name: "confirm_plan",
-    description: "Approve a todo's plan at the confirm gate and start full implementation.",
+    description: "Approve a todo's plan at the confirm gate and start implementation.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Todo ID." },
-        note: { type: "string", description: "Optional guidance." }
+        todo_id: { type: "string" },
+        note: { type: "string" }
       },
       required: ["todo_id"],
       additionalProperties: false
@@ -30899,13 +31907,13 @@ ${d2.hunk}`)
   });
   reg({
     name: "message_todo",
-    description: "Send a follow-up instruction or clarification to a todo's worker session.",
+    description: "Send a follow-up instruction to a todo's worker session." + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Todo ID." },
-        message: { type: "string", description: "Follow-up instruction." }
+        todo_id: { type: "string" },
+        message: { type: "string" }
       },
       required: ["todo_id", "message"],
       additionalProperties: false
@@ -30931,23 +31939,23 @@ ${d2.hunk}`)
   });
   reg({
     name: "merge_build",
-    description: "Merge a verified todo worktree branch into the project default branch and clean up the worktree.",
+    description: "Merge a verified todo branch into the default branch and clean up the worktree." + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Todo ID." },
-        commit_message: { type: "string", description: "Optional merge commit message." },
+        todo_id: { type: "string" },
+        commit_message: { type: "string" },
         acceptance_results: {
           type: "array",
           maxItems: 8,
-          description: "#192: your item-by-item check of the card's acceptance checklist (see get_todo_detail). Required, covering every item once, when the Chief calls this on a card that has a checklist in an AUTO topic: missing / incomplete \u2192 ok: false, error: ACCEPTANCE_INCOMPLETE, nothing written; every item covered but one failed \u2192 ok: false, error: ACCEPTANCE_FAILED, the results and one timeline line are written; all pass \u2192 the call goes on. A card marked acceptanceMissing that still has no checklist \u2192 ACCEPTANCE_MISSING, nothing written: add one with update_todo first. Ignored for cards created before #192 (no checklist, no mark).",
+          description: ACCEPTANCE_RESULTS_TEXT,
           items: {
             type: "object",
             properties: {
-              item: { type: "integer", minimum: 1, maximum: 8, description: "1-based number of the checklist item." },
-              result: { type: "string", enum: ["pass", "fail"], description: "pass = verified true; fail = not met." },
-              evidence: { type: "string", maxLength: 1e3, description: "What it was checked against: file:line, command and its output, report passage (at most 1,000 characters)." }
+              item: { type: "integer", minimum: 1, maximum: 8 },
+              result: { type: "string", enum: ["pass", "fail"] },
+              evidence: { type: "string", maxLength: 1e3, description: "file:line or command output." }
             },
             required: ["item", "result", "evidence"],
             additionalProperties: false
@@ -30976,11 +31984,11 @@ ${d2.hunk}`)
   });
   reg({
     name: "retry_merge",
-    description: "Put a todo whose merge failed back at the merge gate, keeping its review verdict, branch and worktree (no rebuild, no second review). \u4EC5\u5F53\u5361\u7247\u56E0\u5408\u5E76\u5931\u8D25\u800C\u505C\u5728 failed \u65F6\u53EF\u7528\uFF1Aphase=failed \u4E14 lastError \u4EE5\u300C\u5408\u5E76\u5931\u8D25\u300D\u5F00\u5934\u3001\u4EFB\u52A1\u5206\u652F\u4E0E\u5DE5\u4F5C\u6811\u4ECD\u5728\u3002\u6784\u5EFA\u5931\u8D25\u3001\u6CA1\u6709\u4EA7\u51FA\u7684\u4EFB\u52A1\u4E0D\u9002\u7528\uFF0C\u8BF7\u7528 run_build\u3002It does not merge: fix the cause first (resolve the conflict on the task branch, or clean the main checkout), call retry_merge, then merge_build, which runs all of its checks again.",
+    description: "Put a todo whose merge failed back at the merge gate, keeping verdict, branch and worktree. \u4EC5\u5F53\u5361\u7247\u56E0\u5408\u5E76\u5931\u8D25\u800C\u505C\u5728 failed \u65F6\u53EF\u7528\uFF08lastError \u4EE5\u300C\u5408\u5E76\u5931\u8D25\u300D\u5F00\u5934\uFF09\uFF1B\u6784\u5EFA\u5931\u8D25\u8BF7\u7528 run_build\u3002It does not merge: fix the cause, call retry_merge, then merge_build.",
     readOnly: false,
     inputSchema: {
       type: "object",
-      properties: { todo_id: { type: "string", description: "Todo ID." } },
+      properties: { todo_id: { type: "string" } },
       required: ["todo_id"],
       additionalProperties: false
     },
@@ -31001,15 +32009,15 @@ ${d2.hunk}`)
   });
   reg({
     name: "watch_todos",
-    description: "Subscribe a topic to wake automatically when a todo reaches a gate or settles. A card has exactly one managing topic and is watched from that topic only: from another topic of the project the call is refused (TODO_TOPIC_NOT_MANAGER) and names the managing topic. With take_over: true the management of the card moves to topic_id instead (the previous topic stops receiving its progress and can no longer act on it); use it only when the user, in this topic, explicitly asked for work on that card or for this topic to take it over, never on your own (#123: a topic without a project calls set_topic_project first). The topic must belong to the todo's project; a topic of another project (or of none) is refused.",
+    description: "Wake a topic when a todo reaches a gate or settles. Only the card's managing topic may watch (else TODO_TOPIC_NOT_MANAGER, naming it); another project's topic is refused. take_over: true moves management to topic_id, only when the user in this topic asked (#123: no project \u2192 set_topic_project first)." + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        topic_id: { type: "string", description: "Topic ID. For a Chief: its own topic." },
-        todo_id: { type: "string", description: "Todo ID." },
-        reason: { type: "string", description: "Why watching." },
-        take_over: { type: "boolean", description: "Default false. true: make topic_id the managing topic of the card (it must be a topic of the card's project; a Chief may only name its own topic). Only when the user, in this topic, explicitly asked for work on that card; never on your own." }
+        topic_id: { type: "string", description: "A Chief: its own." },
+        todo_id: { type: "string" },
+        reason: { type: "string" },
+        take_over: { type: "boolean", description: "Default false. Never on your own." }
       },
       required: ["topic_id", "todo_id"],
       additionalProperties: false
@@ -31030,13 +32038,13 @@ ${d2.hunk}`)
   });
   reg({
     name: "cancel_build",
-    description: "Stop an active build/review session and return the todo to a resting state.",
+    description: "Stop an active build / review and return the todo to rest.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Todo ID." },
-        discard: { type: "boolean", description: "If true, remove the isolated worktree and branch." }
+        todo_id: { type: "string" },
+        discard: { type: "boolean", description: "Also remove worktree and branch." }
       },
       required: ["todo_id"],
       additionalProperties: false
@@ -31049,22 +32057,22 @@ ${d2.hunk}`)
   });
   reg({
     name: "complete_todo",
-    description: "Mark a non-code or already accepted todo as done. Refused (ok: false, error: COMPLETE_REFUSED) for a code card (feature / bug / deploy) at a gate whose branch is not merged into the default branch yet: use merge_build, or cancel it first. Also refused while the card waits for the user's answer or plan approval.",
+    description: "Mark a non-code or accepted todo done. COMPLETE_REFUSED: an unmerged code card (merge_build or cancel), or one awaiting an answer / plan approval." + BOARD_SCOPE,
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Todo ID." },
+        todo_id: { type: "string" },
         acceptance_results: {
           type: "array",
           maxItems: 8,
-          description: "#192: your item-by-item check of the card's acceptance checklist (see get_todo_detail). Required, covering every item once, when the Chief calls this on a card that has a checklist in an AUTO topic: missing / incomplete \u2192 ok: false, error: ACCEPTANCE_INCOMPLETE, nothing written; every item covered but one failed \u2192 ok: false, error: ACCEPTANCE_FAILED, the results and one timeline line are written; all pass \u2192 the call goes on. A card marked acceptanceMissing that still has no checklist \u2192 ACCEPTANCE_MISSING, nothing written: add one with update_todo first. Ignored for cards created before #192 (no checklist, no mark).",
+          description: ACCEPTANCE_RESULTS_TEXT,
           items: {
             type: "object",
             properties: {
-              item: { type: "integer", minimum: 1, maximum: 8, description: "1-based number of the checklist item." },
-              result: { type: "string", enum: ["pass", "fail"], description: "pass = verified true; fail = not met." },
-              evidence: { type: "string", maxLength: 1e3, description: "What it was checked against: file:line, command and its output, report passage (at most 1,000 characters)." }
+              item: { type: "integer", minimum: 1, maximum: 8 },
+              result: { type: "string", enum: ["pass", "fail"] },
+              evidence: { type: "string", maxLength: 1e3, description: "file:line or command output." }
             },
             required: ["item", "result", "evidence"],
             additionalProperties: false
@@ -31089,14 +32097,14 @@ ${d2.hunk}`)
   });
   reg({
     name: "rename_topic",
-    description: "Rename a Chief topic concisely (never overwrites a user-named topic unless force=true per user request).",
+    description: "Rename a Chief topic concisely; a user-named topic only with force=true.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        topic_id: { type: "string", description: "Topic ID." },
-        title: { type: "string", maxLength: 160, description: "Concise topic title (4-14 Chinese chars or 2-5 English words; at most 160 characters)." },
-        force: { type: "boolean", description: "Set true only when the user explicitly asked to rename." }
+        topic_id: { type: "string" },
+        title: { type: "string", maxLength: 160, description: "4-14 Chinese chars or 2-5 English words." },
+        force: { type: "boolean", description: "Only when the user asked to rename." }
       },
       required: ["topic_id", "title"],
       additionalProperties: false
@@ -31113,24 +32121,24 @@ ${d2.hunk}`)
   });
   reg({
     name: "update_topic_brief",
-    description: 'Update the structured Topic Brief card (goal, progress, next, waiting_on_you, waiting_options, blocked). Any non-empty waiting_on_you automatically surfaces as an actionable approval card in the Kanban "\u5F85\u4F60\u5904\u7406" column.',
+    description: "Update the Topic Brief. A non-empty waiting_on_you shows as an approval card in Kanban \u5F85\u4F60\u5904\u7406.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        topic_id: { type: "string", description: "Topic ID." },
-        goal: { type: "string", maxLength: 2e3, description: "Concise overall goal of the topic." },
-        progress: { type: "string", maxLength: 2e3, description: "What is currently running or accomplished." },
-        next: { type: "string", maxLength: 2e3, description: "Planned next step." },
-        waiting_title: { type: "string", maxLength: 2e3, description: "Optional short headline for the pending user decision." },
-        waiting_on_you: { type: "string", maxLength: 2e3, description: `Genuine blockers requiring the user's decision/approval (empty string clears it). Automatically appears in Kanban "\u5F85\u4F60\u5904\u7406".` },
-        waiting_recommendation: { type: "string", maxLength: 2e3, description: "Chief concrete recommended decision text, pre-filled directly into the user approval box so the user can confirm in one click or tweak it." },
+        topic_id: { type: "string" },
+        goal: { type: "string", maxLength: 2e3 },
+        progress: { type: "string", maxLength: 2e3 },
+        next: { type: "string", maxLength: 2e3 },
+        waiting_title: { type: "string", maxLength: 2e3 },
+        waiting_on_you: { type: "string", maxLength: 2e3, description: 'User decision; "" clears it.' },
+        waiting_recommendation: { type: "string", maxLength: 2e3, description: "Prefilled answer." },
         waiting_options: {
           type: "array",
-          description: "Optional 2-4 concise decision buttons so the user can approve in one click.",
+          description: "2-4 decision buttons.",
           items: { type: "string", maxLength: 2e3 }
         },
-        blocked: { type: "string", maxLength: 2e3, description: "Waiting on an agent, external dependency, or another topic." }
+        blocked: { type: "string", maxLength: 2e3 }
       },
       required: ["topic_id"],
       additionalProperties: false
@@ -31151,14 +32159,14 @@ ${d2.hunk}`)
   });
   reg({
     name: "set_topic_project",
-    description: "Bind your own topic to a registered project, or move it to another one, yourself; never send the user to the topic menu for it. Use it when the topic has no project and the user asks for work (also on an existing card), or when the user says the topic belongs to another project. topic_id must be the topic you are the Chief of; project_id must be an id from list_projects. Call it directly by its own name (a call through a tool_call wrapper is refused). Refused with nothing written: CALLER_AMBIGUOUS (the caller cannot be identified), NOT_TOPIC_CHIEF (not your topic), PROJECT_NOT_FOUND, TOPIC_ARCHIVED, TOPIC_HAS_OTHER_CARDS (the topic has a project and holds cards that are not of the target project; content says how to move them first). data: topicId, projectId, previousProjectId, changed (false when the topic already is of that project).",
+    description: "Bind or move your own topic to a registered project yourself (never send the user to the topic menu): when it has no project and the user asks for work, or the user says it belongs elsewhere. Call it by its own name (a tool_call wrapper is refused). Refused, nothing written: CALLER_AMBIGUOUS, NOT_TOPIC_CHIEF, PROJECT_NOT_FOUND, TOPIC_ARCHIVED, TOPIC_HAS_OTHER_CARDS.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        topic_id: { type: "string", minLength: 1, maxLength: 120, description: 'Your own topic: topic_id of "Current Topic" in your instructions. The topic of another Chief is refused.' },
-        project_id: { type: "string", maxLength: 120, description: "ID of a registered project (see list_projects). An unknown or empty id is refused." },
-        reason: { type: "string", maxLength: 500, description: "Optional: why this project, in one sentence. Stored in the system message of the topic." }
+        topic_id: { type: "string", minLength: 1, maxLength: 120, description: "Your own topic (Current Topic topic_id)." },
+        project_id: { type: "string", maxLength: 120 },
+        reason: { type: "string", maxLength: 500 }
       },
       required: ["topic_id", "project_id"],
       additionalProperties: false
@@ -31184,13 +32192,23 @@ ${d2.hunk}`)
       };
     }
   });
+  const memoryTokenProperty = {
+    type: "string",
+    maxLength: 200,
+    description: "#241: your prompt's Memory Token as given (Chief: newest, #242 valid until rotated; card: this round's)."
+  };
   reg({
     name: "get_system_config",
-    description: "Inspect complete Ekko ToDo configuration: Chief settings, Charter, authority flags, Agents with primary/fallback model chains, projects, enabled memories, and live engines.",
+    description: "Full config: Chief, Charter, authority, agents, projects, memories, live engines. #243: data.teamSkills = per-project skills on the default branch (.agents/skills). #241: data.memories follows list_memories' caller rule.",
     readOnly: true,
-    inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
-    async execute(_input, run) {
+    inputSchema: { type: "object", properties: { memory_token: memoryTokenProperty }, required: [], additionalProperties: false },
+    async execute(input, run) {
       const cfg = orchestrator.getSystemConfigView(run);
+      const teamSkills = await orchestrator.listTeamSkillsView(run);
+      const teamSkillCount = teamSkills.reduce((n, p2) => n + p2.skills.length, 0);
+      const caller = memoryCaller(run, input);
+      const memories = caller.kind === "chief" ? cfg.memories : caller.kind === "unknown" || caller.kind === "invalid" ? [] : cfg.memories.filter((m3) => (!cardBound(caller) || m3.status !== "rejected") && memoryReadableBy(run, caller, m3));
+      const hiddenMemories = cfg.memories.length - memories.length;
       const chief = cfg.agents.find((a) => a.id === cfg.settings.chiefAgentId) || cfg.agents[0];
       const lines = [
         `Chief: ${chief?.name || "none"} (${chief?.id || ""}) \xB7 engine=${chief?.engine || ""} \xB7 model=${chief?.model || "default"} \xB7 effort=${chief?.reasoningEffort || "default"} \xB7 fallbacks=${Math.max(0, (chief?.modelConfigs?.length || 1) - 1)}`,
@@ -31199,7 +32217,8 @@ ${d2.hunk}`)
         `Authority: ${JSON.stringify(cfg.settings.chiefAuthority)}`,
         `Agents (${cfg.agents.length}): ${cfg.agents.map((a) => `${a.name}[${a.id}:${a.engine}/${a.model || "default"}/${a.reasoningEffort || "default"}+${Math.max(0, (a.modelConfigs?.length || 1) - 1)}fb]`).join(", ")}`,
         `Projects (${cfg.projects.length}): ${cfg.projects.map((p2) => `${p2.name}[${p2.id}${p2.githubRepo ? `:${p2.githubRepo}` : ""}]`).join(", ") || "none"}`,
-        `Memories (${cfg.memories.length}, enabled=${cfg.enabledMemoriesCount})`
+        `Team skills (${teamSkillCount}): ${teamSkills.filter((p2) => p2.skills.length).map((p2) => `${p2.projectName}@${p2.branch}[${p2.skills.map((k2) => `${k2.dir}${k2.sourceCard ? `\u2190#${k2.sourceCard}` : ""}`).join(", ")}]`).join("; ") || "none"}`,
+        `Memories (${cfg.memories.length}, enabled=${cfg.enabledMemoriesCount})${hiddenMemories ? `; ${hiddenMemories} not listed in data.memories (${caller.kind === "invalid" ? "memory_token invalid" : caller.kind === "unknown" ? "session not recognised" : cardBound(caller) ? "outside this card" : "no identity evidence: pass memory_token"})` : ""}`
       ];
       return {
         ok: true,
@@ -31208,7 +32227,8 @@ ${d2.hunk}`)
           settings: cfg.settings,
           agents: cfg.agents,
           projects: cfg.projects,
-          memories: cfg.memories,
+          memories,
+          teamSkills,
           liveEngines: cfg.liveEngines
         }
       };
@@ -31216,29 +32236,29 @@ ${d2.hunk}`)
   });
   reg({
     name: "configure_chief",
-    description: "Chief super-admin: update Chief agent binding, primary/fallback model configs, reasoning effort, Charter, memory injection, concurrency limit, or clone root.",
+    description: "Chief super-admin: update the Chief's agent binding, models & reasoning effort, Charter, memory flag, concurrency limit and clone root. \u22648 model_configs; builds 1-8.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        chief_agent_id: { type: "string", maxLength: 120, description: "Optional agent ID to bind as Chief (at most 120 characters)." },
-        engine: { type: "string", description: "Optional primary engine ID." },
-        mode: { type: "string", enum: ["global", "scoped"], description: "Optional launch mode." },
-        provider: { type: "string", maxLength: 160, description: "Optional provider key." },
-        model: { type: "string", maxLength: 240, description: "Optional model ID." },
-        api_mode: { type: "string", maxLength: 60, description: "Optional wire API mode." },
-        base_url: { type: "string", maxLength: 500, description: "Optional custom gateway base URL." },
-        custom_model: { type: "boolean", description: "Mark model as custom manual entry." },
-        reasoning_effort: { type: "string", maxLength: 40, description: "Reasoning effort level." },
-        model_configs: { type: "array", description: "Ordered primary + fallback run configurations (max 8).", items: { type: "object", properties: {}, required: [], additionalProperties: true } },
-        auto_fallback: { type: "boolean", description: "Enable automatic failover to next model config on provider fault." },
-        model_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minutes a failed Chief model config is skipped at the next turns and in failover (0-43200, 0 = no cooldown, default 60)." },
-        quota_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minutes a Chief model config is frozen after a quota / usage-limit failure (0-43200, 0 = use model_cooldown_minutes, default 10080 = 7 days)." },
-        memory_enabled: { type: "boolean", description: "Enable/disable persistent memory injection for Chief." },
-        charter: { type: "string", maxLength: 2e4, description: "Standing team Charter instructions injected into Chief every turn (at most 20,000 characters)." },
-        system_prompt: { type: "string", description: "Updated Chief system prompt." },
-        max_concurrent_builds: { type: "integer", description: "Max concurrent worktree builds (1-8)." },
-        default_clone_root: { type: "string", maxLength: 1e3, description: "Default local directory for GitHub clones (at most 1,000 characters)." }
+        chief_agent_id: { type: "string", maxLength: 120 },
+        engine: { type: "string" },
+        mode: { type: "string", enum: ["global", "scoped"] },
+        provider: { type: "string", maxLength: 160 },
+        model: { type: "string", maxLength: 240 },
+        api_mode: { type: "string", maxLength: 60 },
+        base_url: { type: "string", maxLength: 500 },
+        custom_model: { type: "boolean" },
+        reasoning_effort: { type: "string", maxLength: 40 },
+        model_configs: { type: "array", items: { type: "object", properties: {}, required: [], additionalProperties: true } },
+        auto_fallback: { type: "boolean" },
+        model_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "0 = off; default 60." },
+        quota_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "0 = follow model_cooldown_minutes (not off); default 10080." },
+        memory_enabled: { type: "boolean" },
+        charter: { type: "string", maxLength: 2e4 },
+        system_prompt: { type: "string" },
+        max_concurrent_builds: { type: "integer" },
+        default_clone_root: { type: "string", maxLength: 1e3 }
       },
       required: [],
       additionalProperties: false
@@ -31280,35 +32300,35 @@ ${d2.hunk}`)
   });
   reg({
     name: "configure_agent",
-    description: "Chief super-admin: create or update any agent's custom role label (`role_label`), avatar preset (`avatar`), primary & fallback model chain (`model_configs`), automatic failover (`auto_fallback`), reasoning effort, approval policy, sandbox, memory flag, failure cooldown minutes (`model_cooldown_minutes`), quota cooldown minutes (`quota_cooldown_minutes`), and system prompt.",
+    description: "Chief super-admin: create (no agent_id) or update an agent.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        agent_id: { type: "string", maxLength: 120, description: "Existing agent ID to update; omit to create a new agent (at most 120 characters)." },
-        name: { type: "string", description: "Agent display name." },
-        role: { type: "string", enum: ["chief", "builder", "reviewer", "qa", "custom"], description: "Execution capability role type (use custom for non-coding roles like new media, copywriting, research)." },
-        role_label: { type: "string", description: "Custom human-facing role title (e.g. \u65B0\u5A92\u4F53\u8FD0\u8425, \u6587\u6848\u4E3B\u7B14, \u4EA7\u54C1\u7B56\u5212, \u6570\u636E\u5206\u6790, \u5F00\u53D1\u6267\u884C)." },
-        avatar: { type: "string", description: "Optional humanized Notion avatar seed (e.g. notion:designer-01); omit to auto-generate a unique portrait." },
-        description: { type: "string", description: "Short role summary." },
-        engine: { type: "string", description: "Primary engine ID." },
-        mode: { type: "string", enum: ["global", "scoped"], description: "Primary launch mode." },
-        provider: { type: "string", maxLength: 160, description: "Optional provider key." },
-        model: { type: "string", maxLength: 240, description: "Optional model ID." },
-        api_mode: { type: "string", maxLength: 60, description: "Optional wire API mode." },
-        base_url: { type: "string", maxLength: 500, description: "Optional custom gateway base URL." },
-        custom_model: { type: "boolean", description: "Whether model ID is custom." },
-        reasoning_effort: { type: "string", maxLength: 40, description: "Reasoning effort level." },
-        model_configs: { type: "array", description: "Ordered array of primary (index 0) and fallback (index 1..7) model configs.", items: { type: "object", properties: {}, required: [], additionalProperties: true } },
-        auto_fallback: { type: "boolean", description: "Auto-switch to next fallback config when model/provider fails." },
-        model_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minutes a model config is skipped after it failed: new builds / reviews / Chief turns start on the first config not cooling, failover skips it (0-43200, 0 = no cooldown, default 60)." },
-        quota_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minutes a model config is frozen after a quota / usage-limit failure (e.g. a weekly limit): same skip as model_cooldown_minutes, for quota_spent failures only (0-43200, 0 = use model_cooldown_minutes, default 10080 = 7 days)." },
-        approval_policy: { type: "string", enum: ["never", "on-failure", "on-request", "untrusted"], description: "Approval policy." },
-        sandbox_mode: { type: "string", enum: ["read-only", "workspace-write", "full-access"], description: "Filesystem sandbox mode." },
-        memory_enabled: { type: "boolean", description: "Inject Ekko ToDo memories into this agent." },
-        max_turns: { type: "integer", description: "Max agent turns: 0 = unlimited, or explicit 1-2000. Always sent with the run; the current Hermes Web UI ignores it and enforces config.yaml agent.max_turns (shown in the Agent editor)." },
-        system_prompt: { type: "string", description: "Agent system instructions." },
-        read_only: { type: "boolean", description: "Strict read-only flag." }
+        agent_id: { type: "string", maxLength: 120 },
+        name: { type: "string" },
+        role: { type: "string", enum: ["chief", "builder", "reviewer", "qa", "custom"] },
+        role_label: { type: "string" },
+        avatar: { type: "string", description: "Omit = auto portrait." },
+        description: { type: "string" },
+        engine: { type: "string" },
+        mode: { type: "string", enum: ["global", "scoped"] },
+        provider: { type: "string", maxLength: 160 },
+        model: { type: "string", maxLength: 240 },
+        api_mode: { type: "string", maxLength: 60 },
+        base_url: { type: "string", maxLength: 500 },
+        custom_model: { type: "boolean" },
+        reasoning_effort: { type: "string", maxLength: 40 },
+        model_configs: { type: "array", items: { type: "object", properties: {}, required: [], additionalProperties: true } },
+        auto_fallback: { type: "boolean" },
+        model_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "0 = off; default 60." },
+        quota_cooldown_minutes: { type: "integer", minimum: 0, maximum: 43200, description: "0 = follow model_cooldown_minutes (not off); default 10080." },
+        approval_policy: { type: "string", enum: ["never", "on-failure", "on-request", "untrusted"] },
+        sandbox_mode: { type: "string", enum: ["read-only", "workspace-write", "full-access"] },
+        memory_enabled: { type: "boolean" },
+        max_turns: { type: "integer", description: "0 = unlimited, 1-2000; config.yaml agent.max_turns wins." },
+        system_prompt: { type: "string" },
+        read_only: { type: "boolean" }
       },
       required: [],
       additionalProperties: false
@@ -31353,11 +32373,11 @@ ${d2.hunk}`)
   });
   reg({
     name: "delete_agent",
-    description: "Chief super-admin: remove an agent from configuration.",
+    description: "Chief super-admin: remove an agent.",
     readOnly: false,
     inputSchema: {
       type: "object",
-      properties: { agent_id: { type: "string", description: "Agent ID to delete." } },
+      properties: { agent_id: { type: "string" } },
       required: ["agent_id"],
       additionalProperties: false
     },
@@ -31369,13 +32389,13 @@ ${d2.hunk}`)
   });
   reg({
     name: "release_agent_cooldown",
-    description: "Chief super-admin: release the failure / quota cooldown of an agent's model configs, e.g. after the user reset a quota. Without `config_id` every config of the agent is released. Config ids and cooling end times are listed by list_agents.",
+    description: "Chief super-admin: release an agent's failure / quota cooldowns (e.g. after a quota reset); no config_id = all. Ids in list_agents.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        agent: { type: "string", minLength: 1, maxLength: 120, description: "Agent ID or exact agent name." },
-        config_id: { type: "string", minLength: 1, maxLength: 120, description: "Optional model config id (from list_agents `config_id=`); omit to release every config of the agent." }
+        agent: { type: "string", minLength: 1, maxLength: 120, description: "Agent ID or exact name." },
+        config_id: { type: "string", minLength: 1, maxLength: 120 }
       },
       required: ["agent"],
       additionalProperties: false
@@ -31401,24 +32421,24 @@ ${d2.hunk}`)
   });
   reg({
     name: "configure_project",
-    description: "Chief super-admin: update an existing project's display alias (`display_name`), accent color, GitHub binding, default branch, test gate, assigned agents, or autopilot policy.",
+    description: "Chief super-admin: update a project's alias, accent, GitHub binding, branch, test gate, agents or autopilot.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        project_id: { type: "string", description: "Project ID." },
-        name: { type: "string", maxLength: 120, description: "Repository base name." },
-        display_name: { type: "string", description: "Friendly display alias shown in sidebar and Kanban (e.g. Web Portal)." },
-        accent: { type: "string", enum: ["blue", "amber", "emerald", "violet", "rose", "teal"], description: "Project badge accent color." },
-        repo_path: { type: "string", maxLength: 1e3, description: "Local Git repository path." },
-        github_repo: { type: "string", maxLength: 200, description: "GitHub owner/repo." },
-        default_branch: { type: "string", maxLength: 120, description: "Base branch." },
-        test_command: { type: "string", maxLength: 500, description: "Deterministic pre-gate test command." },
-        owner_agent_id: { type: "string", maxLength: 120, description: "Default builder agent ID." },
-        reviewer_agent_id: { type: "string", maxLength: 120, description: "Default reviewer agent ID." },
-        auto_dispatch: { type: "boolean", description: "Allow auto dispatch." },
-        auto_answer_routine: { type: "boolean", description: "Allow answering routine clarifications." },
-        auto_merge_after_review: { type: "boolean", description: "Allow auto-merge after review approval." }
+        project_id: { type: "string" },
+        name: { type: "string", maxLength: 120 },
+        display_name: { type: "string" },
+        accent: { type: "string", enum: ["blue", "amber", "emerald", "violet", "rose", "teal"] },
+        repo_path: { type: "string", maxLength: 1e3 },
+        github_repo: { type: "string", maxLength: 200, description: "owner/repo." },
+        default_branch: { type: "string", maxLength: 120 },
+        test_command: { type: "string", maxLength: 500 },
+        owner_agent_id: { type: "string", maxLength: 120 },
+        reviewer_agent_id: { type: "string", maxLength: 120 },
+        auto_dispatch: { type: "boolean" },
+        auto_answer_routine: { type: "boolean" },
+        auto_merge_after_review: { type: "boolean" }
       },
       required: ["project_id"],
       additionalProperties: false
@@ -31448,19 +32468,19 @@ ${d2.hunk}`)
   });
   reg({
     name: "import_github_project",
-    description: "Chief super-admin: import a GitHub repository (clone into a local directory or link an existing local checkout) and register it in Ekko ToDo with an optional display alias.",
+    description: "Chief super-admin: import a GitHub repo (clone, or link a local checkout) and register it.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        github_repo: { type: "string", description: "GitHub repo identifier (`owner/repo` or HTTPS/SSH URL)." },
-        mode: { type: "string", enum: ["link", "clone"], description: "`link` associates an existing local directory; `clone` clones into clone_parent_dir." },
-        repo_path: { type: "string", description: "Existing local Git repository path (for mode=link)." },
-        clone_parent_dir: { type: "string", description: "Local parent directory to clone into (for mode=clone)." },
-        name: { type: "string", description: "Optional repository name." },
-        display_name: { type: "string", description: "Optional friendly display alias (e.g. Web Portal)." },
-        default_branch: { type: "string", description: "Optional base branch." },
-        test_command: { type: "string", description: "Optional deterministic test command." }
+        github_repo: { type: "string", description: "owner/repo or URL." },
+        mode: { type: "string", enum: ["link", "clone"], description: "link = repo_path; clone = into clone_parent_dir." },
+        repo_path: { type: "string" },
+        clone_parent_dir: { type: "string" },
+        name: { type: "string" },
+        display_name: { type: "string" },
+        default_branch: { type: "string" },
+        test_command: { type: "string" }
       },
       required: ["github_repo", "mode"],
       additionalProperties: false
@@ -31485,58 +32505,241 @@ ${d2.hunk}`)
       };
     }
   });
+  const memoryCaller = (run, input = {}) => {
+    const { userId, profile } = run.identity;
+    const sid = String(run.identity?.sessionId || "");
+    if (!sid) {
+      const token = String(input?.memory_token || "").trim();
+      if (!token) return { kind: "none" };
+      const hit = db.verifyMemoryToken(userId, profile, token);
+      if (!hit) return { kind: "invalid" };
+      if (hit.kind === "chief") {
+        const topic = db.getTopic(userId, profile, hit.ownerId);
+        return topic && !topic.archived ? { kind: "chief", topicId: topic.id, via: "token" } : { kind: "invalid" };
+      }
+      const todo = db.getTodo(userId, profile, hit.ownerId);
+      if (hit.kind === "build") return todo && todo.phase === "building" ? { kind: "worker", todo, via: "token" } : { kind: "invalid" };
+      if (hit.kind === "review") return todo && todo.phase === "reviewing" ? { kind: "reviewer", todo, via: "token" } : { kind: "invalid" };
+      return { kind: "invalid" };
+    }
+    const topicHit = db.findTopicBySessionId(sid);
+    if (topicHit && topicHit.userId === userId && topicHit.profile === profile) return { kind: "chief", topicId: topicHit.topicId };
+    const todoHit = db.findTodoBySessionId(sid);
+    if (todoHit && todoHit.userId === userId && todoHit.profile === profile) {
+      if (todoHit.todo.reviewSessionId && todoHit.todo.reviewSessionId === sid) return { kind: "reviewer", todo: todoHit.todo };
+      if (todoHit.todo.buildSessionId && todoHit.todo.buildSessionId === sid) return { kind: "worker", todo: todoHit.todo };
+    }
+    return { kind: "unknown" };
+  };
+  const cardBound = (caller) => caller.kind === "worker" || caller.kind === "reviewer";
+  const cardAgentId = (run, caller) => {
+    const { userId, profile } = run.identity;
+    const todo = caller.todo;
+    if (caller.kind === "reviewer") return String(todo.reviewerId || "");
+    const projectOwner = todo.projectId ? db.getProject(userId, profile, todo.projectId)?.ownerAgentId : "";
+    return String(db.resolveAgentId(userId, profile, todo.agentId || projectOwner || "") || "");
+  };
+  const memoryReadableBy = (run, caller, memory) => {
+    if (caller.kind === "none") return memory.scope !== "chief" && memory.status === "approved";
+    if (!cardBound(caller)) return true;
+    const projectId = String(caller.todo.projectId || "");
+    if (memory.scope === "project") return Boolean(projectId) && (!memory.scopeId || memory.scopeId === projectId);
+    if (memory.scope === "agent") {
+      const agentId = cardAgentId(run, caller);
+      return Boolean(agentId) && memory.scopeId === agentId;
+    }
+    return false;
+  };
+  const MEMORY_STATUS_TAG = { pending: "[\u5F85\u5BA1]", rejected: "[\u5DF2\u9A73\u56DE]" };
+  const MEMORY_TOKEN_INVALID_TEXT = "memory_token \u65E0\u6548\u6216\u5DF2\u5931\u6548\uFF08\u4F2A\u9020\u3001\u5C5E\u4E8E\u522B\u7684\u5361\u3001\u5DF2\u88AB\u65B0\u4E00\u8F6E\u66FF\u6362\u6216\u5DF2\u6362\u4EE4\u724C\uFF0C\u6216\u5361 / \u8BDD\u9898\u5DF2\u4E0D\u5728\u8FD0\u884C\uFF09\u3002\u603B\u7BA1\u7528\u4F1A\u8BDD\u91CC\u6700\u8FD1\u4E00\u6B21\u8D77\u8DD1\u3001\u5524\u9192\u6216\u8F6E\u6362\u643A\u5E26\u5305\u7ED9\u7684 Memory Token\uFF08\u6362\u8FC7\u4EE4\u724C\u5219\u7B49\u4E0B\u4E00\u6B21\u8D77\u8DD1\u6216\u5524\u9192\uFF09\uFF1B\u6267\u884C / \u5BA1\u67E5\u7528\u672C\u8F6E\u63D0\u793A\u672B\u5C3E\u7684\u90A3\u4E00\u679A\u3002";
+  const MEMORY_UNVERIFIED_TEXT = "\u8C03\u7528\u6CA1\u6709\u8EAB\u4EFD\u8BC1\u636E\uFF08\u5BBF\u4E3B\u672A\u5E26\u4F1A\u8BDD id\uFF0C\u4E5F\u6CA1\u6709\u4F20 memory_token\uFF09";
+  const MAX_PROMOTE_REASON_CHARS = 200;
   reg({
     name: "list_memories",
-    description: "List persistent Ekko ToDo memories filtered by scope (chief/project/agent), category, or search query.",
+    description: "List memories. #236: a worker / reviewer session sees its project's and its agent's, never rejected; unknown session: MEMORY_CALLER_UNKNOWN. #241: without a host session id memory_token identifies the caller (bad: MEMORY_TOKEN_INVALID); with neither, chief memories and unreviewed rows are left out.",
     readOnly: true,
     inputSchema: {
       type: "object",
       properties: {
-        scope: { type: "string", enum: ["all", "chief", "project", "agent"], description: "Memory scope filter." },
-        scope_id: { type: "string", description: "Optional project_id or agent_id." },
-        category: { type: "string", enum: ["all", "preference", "convention", "architecture", "pitfall", "decision"], description: "Category filter." },
-        query: { type: "string", description: "Optional keyword search." }
+        scope: { type: "string", enum: ["all", "chief", "project", "agent"] },
+        scope_id: { type: "string" },
+        category: { type: "string", enum: ["all", "preference", "convention", "architecture", "pitfall", "decision"] },
+        status: { type: "string", enum: ["all", "approved", "pending", "rejected"] },
+        query: { type: "string" },
+        memory_token: memoryTokenProperty
       },
       required: [],
       additionalProperties: false
     },
     async execute(input, run) {
-      const items = db.listMemories(run.identity.userId, run.identity.profile, {
+      const caller = memoryCaller(run, input);
+      if (caller.kind === "unknown") return refusedToolResult("MEMORY_CALLER_UNKNOWN", "\u65E0\u6CD5\u4ECE\u4F1A\u8BDD\u8BC6\u522B\u8C03\u7528\u8005\uFF0C\u8BB0\u5FC6\u672A\u5217\u51FA\u3002");
+      if (caller.kind === "invalid") return refusedToolResult("MEMORY_TOKEN_INVALID", `${MEMORY_TOKEN_INVALID_TEXT}\u8BB0\u5FC6\u672A\u5217\u51FA\u3002`);
+      let items = db.listMemories(run.identity.userId, run.identity.profile, {
         scope: input?.scope || "all",
         scopeId: input?.scope_id || "",
         category: input?.category || "all",
+        status: input?.status || "all",
         query: input?.query || ""
       });
-      const lines = items.map((m3) => `${m3.id} | ${m3.pinned ? "[\u7F6E\u9876]" : ""}[${m3.scope}/${m3.category}] ${m3.title}: ${m3.content} (${m3.enabled ? "\u542F\u7528" : "\u505C\u7528"})`);
-      return { ok: true, content: lines.join("\n") || "\u6682\u65E0\u8BB0\u5FC6\u6761\u76EE\u3002", data: { memories: items } };
+      const before = items.length;
+      if (cardBound(caller)) items = items.filter((m3) => m3.status !== "rejected" && memoryReadableBy(run, caller, m3));
+      else if (caller.kind === "none") items = items.filter((m3) => memoryReadableBy(run, caller, m3));
+      const lines = items.map((m3) => `${m3.id} | ${m3.pinned ? "[\u7F6E\u9876]" : ""}${MEMORY_STATUS_TAG[m3.status] || ""}[${m3.scope}/${m3.category}] ${m3.title}: ${m3.content} (${m3.enabled ? "\u542F\u7528" : "\u505C\u7528"})`);
+      const hidden = caller.kind === "none" && before > items.length ? `\uFF08${MEMORY_UNVERIFIED_TEXT}\uFF1A\u53E6\u6709 ${before - items.length} \u6761\u5168\u5C40\u8BB0\u5FC6\u6216\u672A\u5BA1\u6761\u76EE\u672A\u5217\u51FA\u3002\uFF09` : "";
+      return { ok: true, content: [lines.join("\n") || "\u6682\u65E0\u8BB0\u5FC6\u6761\u76EE\u3002", hidden].filter(Boolean).join("\n"), data: { memories: items } };
+    }
+  });
+  reg({
+    name: "get_memory",
+    description: "Read one enabled, approved memory in full (else MEMORY_NOT_FOUND). #236: a card session reads its project's and its agent's only (else MEMORY_SCOPE_DENIED); unknown session: MEMORY_CALLER_UNKNOWN. #241: memory_token as in list_memories (bad: MEMORY_TOKEN_INVALID); neither: a chief memory is MEMORY_CALLER_UNVERIFIED.",
+    readOnly: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        memory_id: { type: "string", maxLength: 120, description: "From the memory index or list_memories." },
+        memory_token: memoryTokenProperty
+      },
+      required: ["memory_id"],
+      additionalProperties: false
+    },
+    async execute(input, run) {
+      const memoryId = String(input?.memory_id || "").trim();
+      if (!memoryId) return { ok: false, content: "\u8BFB\u53D6\u8BB0\u5FC6\u9700\u8981\u63D0\u4F9B memory_id", error: "INVALID_INPUT" };
+      const caller = memoryCaller(run, input);
+      if (caller.kind === "unknown") return refusedToolResult("MEMORY_CALLER_UNKNOWN", "\u65E0\u6CD5\u4ECE\u4F1A\u8BDD\u8BC6\u522B\u8C03\u7528\u8005\uFF0C\u8BB0\u5FC6\u672A\u8BFB\u53D6\u3002");
+      if (caller.kind === "invalid") return refusedToolResult("MEMORY_TOKEN_INVALID", `${MEMORY_TOKEN_INVALID_TEXT}\u8BB0\u5FC6\u672A\u8BFB\u53D6\u3002`);
+      const { userId, profile } = run.identity;
+      const memory = db.getMemory(userId, profile, db.resolveMemoryId(userId, profile, memoryId));
+      if (!memory || !memory.enabled || memory.status !== "approved") {
+        return { ok: false, content: `\u8BB0\u5FC6 ${memoryId} \u4E0D\u5B58\u5728\u6216\u4E0D\u53EF\u7528\uFF08\u505C\u7528\u3001\u5F85\u5BA1\u6216\u5DF2\u9A73\u56DE\uFF09\u3002`, error: "MEMORY_NOT_FOUND" };
+      }
+      if (caller.kind === "none" && !memoryReadableBy(run, caller, memory)) {
+        return refusedToolResult("MEMORY_CALLER_UNVERIFIED", `${MEMORY_UNVERIFIED_TEXT}\uFF0C\u4E0D\u80FD\u8BFB\u53D6\u5168\u5C40\u8BB0\u5FC6 ${memoryId}\u3002\u603B\u7BA1\u8BF7\u4F20\u672C\u56DE\u5408\u7684 memory_token\u3002`);
+      }
+      if (!memoryReadableBy(run, caller, memory)) {
+        return refusedToolResult("MEMORY_SCOPE_DENIED", `#${caller.todo.number} \u7684\u4F1A\u8BDD\u53EA\u80FD\u8BFB\u53D6\u672C\u5361\u6240\u5C5E\u9879\u76EE\u7684\u9879\u76EE\u8BB0\u5FC6\u4E0E\u672C\u5361 Agent \u7684\u8BB0\u5FC6\uFF0C${memoryId} \u4E0D\u5728\u6B64\u8303\u56F4\u3002`);
+      }
+      return {
+        ok: true,
+        content: `${memory.id} | [${memory.scope}/${memory.category}] ${memory.title}
+${memory.content}`,
+        data: { memory }
+      };
     }
   });
   reg({
     name: "manage_memory",
-    description: "Chief super-admin: create, update, pin/unpin, enable/disable, or delete a persistent memory entry.",
+    description: "Chief super-admin: write / review memories. #236 worker: only pending scope=project rows of its card's project (else MEMORY_PROJECT_DENIED / MEMORY_SCOPE_DENIED), own pending rows only; other actions MEMORY_ACTION_DENIED. Reviewer: MEMORY_CALLER_DENIED; unknown session: MEMORY_CALLER_UNKNOWN. #241: no host session id \u2192 memory_token required (Chief or build token); bad: MEMORY_TOKEN_INVALID; none: MEMORY_CALLER_UNVERIFIED. #242 rotate_token voids the topic token; the next launch or wake brings a new one. #243 promote copies an approved project memory into a new chief memory; refused: MEMORY_PROMOTE_NOT_PROJECT, MEMORY_PROMOTE_NOT_APPROVED, MEMORY_PROMOTE_REASON_REQUIRED, MEMORY_PROMOTE_REASON_TOO_LONG, MEMORY_ALREADY_PROMOTED.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["upsert", "delete"], description: "Action to perform." },
-        memory_id: { type: "string", maxLength: 120, description: "Memory ID (required for delete; optional for upsert to update existing)." },
-        scope: { type: "string", enum: ["chief", "project", "agent"], description: "Memory scope." },
-        scope_id: { type: "string", maxLength: 120, description: "Target project_id or agent_id when scope is project/agent." },
-        category: { type: "string", enum: ["preference", "convention", "architecture", "pitfall", "decision"], description: "Memory category." },
-        title: { type: "string", maxLength: 160, description: "Concise memory title (at most 160 characters)." },
-        content: { type: "string", maxLength: 4e3, description: "Durable fact, preference, convention, or pitfall (at most 4,000 characters)." },
-        pinned: { type: "boolean", description: "Pin memory to top of prompt injection." },
-        enabled: { type: "boolean", description: "Whether memory is active." }
+        action: { type: "string", enum: ["upsert", "delete", "approve", "reject", "rotate_token", "promote"], description: "approve / reject / rotate_token / promote: Chief only." },
+        memory_id: { type: "string", maxLength: 120, description: "Required for delete / approve / reject / promote." },
+        reason: { type: "string", maxLength: 200, description: "#243 promote: required, 1-200 chars." },
+        scope: { type: "string", enum: ["chief", "project", "agent"] },
+        scope_id: { type: "string", maxLength: 120 },
+        category: { type: "string", enum: ["preference", "convention", "architecture", "pitfall", "decision"] },
+        title: { type: "string", maxLength: 160 },
+        content: { type: "string", maxLength: 4e3 },
+        pinned: { type: "boolean" },
+        enabled: { type: "boolean" },
+        memory_token: memoryTokenProperty
       },
       required: ["action"],
       additionalProperties: false
     },
     async execute(input, run) {
       assertAuthority(run, "canManageMemories", "\u8BFB\u5199\u6301\u4E45\u8BB0\u5FC6");
+      const caller = memoryCaller(run, input);
+      if (caller.kind === "unknown") return refusedToolResult("MEMORY_CALLER_UNKNOWN", "\u65E0\u6CD5\u4ECE\u4F1A\u8BDD\u8BC6\u522B\u8C03\u7528\u8005\uFF08\u4E0D\u662F\u672C\u8D26\u53F7\u7684\u603B\u7BA1\u3001\u6267\u884C\u6216\u5BA1\u67E5\u4F1A\u8BDD\uFF09\uFF0C\u8BB0\u5FC6\u672A\u5199\u5165\u3002");
+      if (caller.kind === "invalid") return refusedToolResult("MEMORY_TOKEN_INVALID", `${MEMORY_TOKEN_INVALID_TEXT}\u8BB0\u5FC6\u672A\u6539\u52A8\u3002`);
+      if (caller.kind === "none") return refusedToolResult("MEMORY_CALLER_UNVERIFIED", `${MEMORY_UNVERIFIED_TEXT}\uFF0C\u8BB0\u5FC6\u672A\u6539\u52A8\u3002\u603B\u7BA1\u4F20\u672C\u8BDD\u9898\u7684 memory_token\uFF08\u4F1A\u8BDD\u91CC\u6700\u8FD1\u4E00\u6B21\u8D77\u8DD1\u3001\u5524\u9192\u6216\u8F6E\u6362\u643A\u5E26\u5305\u7ED9\u7684\u90A3\u679A\uFF09\uFF0C\u6267\u884C\u4F1A\u8BDD\u4F20\u672C\u8F6E\u63D0\u793A\u672B\u5C3E\u7684 memory_token\u3002`);
+      if (caller.kind === "reviewer") return refusedToolResult("MEMORY_CALLER_DENIED", `\u5BA1\u67E5\u4F1A\u8BDD\u53EA\u8BFB\uFF0C\u4E0D\u80FD\u5199\u8BB0\u5FC6\uFF08#${caller.todo.number}\uFF09\u3002`);
+      const isWorker = caller.kind === "worker";
+      if (input.action === "rotate_token") {
+        if (isWorker) return refusedToolResult("MEMORY_ACTION_DENIED", "\u6267\u884C\u4F1A\u8BDD\u4E0D\u80FD\u6362\u603B\u7BA1\u8BB0\u5FC6\u4EE4\u724C\u3002");
+        const { userId, profile } = run.identity;
+        db.revokeMemoryTokens(userId, profile, caller.topicId, ["chief"]);
+        const line = "\u603B\u7BA1\u8BB0\u5FC6\u4EE4\u724C\u5DF2\u4F5C\u5E9F\u6362\u65B0\uFF1A\u65E7\u4EE4\u724C\u7ACB\u5373\u5931\u6548\uFF0C\u65B0\u4EE4\u724C\u5728\u4E0B\u4E00\u6B21\u603B\u7BA1\u8D77\u8DD1\u6216\u5524\u9192\u65F6\u9001\u8FBE\uFF1B\u5728\u90A3\u4E4B\u524D\uFF0C\u5728\u4F1A\u8BDD\u91CC\u76F4\u63A5\u53D1\u8BDD\u7684\u56DE\u5408\u4E0D\u80FD\u5199\u8BB0\u5FC6\u3002";
+        try {
+          db.addTopicMessage(userId, profile, caller.topicId, { kind: "system", text: line, progressNotice: line });
+        } catch {
+        }
+        return { ok: true, content: line, data: { rotated: true, topicId: caller.topicId, nextDelivery: "next_chief_launch" } };
+      }
+      if (input.action === "promote") {
+        if (isWorker) return refusedToolResult("MEMORY_ACTION_DENIED", "\u6267\u884C\u4F1A\u8BDD\u4E0D\u80FD\u628A\u8BB0\u5FC6\u664B\u5347\u4E3A\u5168\u5C40\u8BB0\u5FC6\uFF0C\u664B\u5347\u7531\u603B\u7BA1 promote\u3002");
+        if (!input.memory_id) return { ok: false, content: "\u664B\u5347\u8BB0\u5FC6\u9700\u8981\u63D0\u4F9B memory_id", error: "INVALID_INPUT" };
+        const reason = String(input.reason ?? "").trim();
+        if (!reason) return refusedToolResult("MEMORY_PROMOTE_REASON_REQUIRED", "\u664B\u5347\u4E3A\u5168\u5C40\u8BB0\u5FC6\u5FC5\u987B\u5199 reason\uFF08\u4E3A\u4EC0\u4E48\u5B83\u5E94\u6210\u4E3A\u6240\u6709\u8BDD\u9898\u7684\u89C4\u5219\uFF09\uFF0C\u8BB0\u5FC6\u672A\u6539\u52A8\u3002");
+        if ([...reason].length > MAX_PROMOTE_REASON_CHARS) return refusedToolResult("MEMORY_PROMOTE_REASON_TOO_LONG", `reason \u6700\u591A ${MAX_PROMOTE_REASON_CHARS} \u5B57\uFF0C\u8BB0\u5FC6\u672A\u6539\u52A8\u3002`);
+        const { userId, profile } = run.identity;
+        const source = db.getMemory(userId, profile, db.resolveMemoryId(userId, profile, input.memory_id));
+        if (!source) return { ok: false, content: `\u8BB0\u5FC6 ${input.memory_id} \u4E0D\u5B58\u5728`, error: "MEMORY_NOT_FOUND" };
+        if (source.scope !== "project") return refusedToolResult("MEMORY_PROMOTE_NOT_PROJECT", `\u53EA\u6709\u9879\u76EE\u8BB0\u5FC6\u80FD\u664B\u5347\u4E3A\u5168\u5C40\u8BB0\u5FC6\uFF0C${source.id} \u662F scope=${source.scope}\uFF0C\u8BB0\u5FC6\u672A\u6539\u52A8\u3002`);
+        if (source.status !== "approved") return refusedToolResult("MEMORY_PROMOTE_NOT_APPROVED", `\u53EA\u6709\u5DF2\u6279\u51C6\u7684\u9879\u76EE\u8BB0\u5FC6\u80FD\u664B\u5347\uFF0C${source.id} \u7684\u72B6\u6001\u662F ${source.status}\uFF08\u5148 approve\uFF09\uFF0C\u8BB0\u5FC6\u672A\u6539\u52A8\u3002`);
+        const { memory: memory2, already } = await orchestrator.promoteMemory(run, { source, reason, topicId: caller.topicId });
+        if (already) {
+          return refusedToolResult("MEMORY_ALREADY_PROMOTED", `\u9879\u76EE\u8BB0\u5FC6 ${source.id} \u5DF2\u664B\u5347\u8FC7\uFF0C\u5168\u5C40\u8BB0\u5FC6\u662F ${memory2.id}\uFF1B\u672A\u518D\u5199\u5165\u3002\u8981\u6539\u5185\u5BB9\u5C31 upsert \u90A3\u6761\u5168\u5C40\u8BB0\u5FC6\u3002`, { existingId: memory2.id });
+        }
+        return {
+          ok: true,
+          content: `\u5DF2\u628A\u9879\u76EE\u8BB0\u5FC6\u300C${source.title}\u300D(${source.id}) \u664B\u5347\u4E3A\u5168\u5C40\u8BB0\u5FC6 ${memory2.id}\uFF1B\u539F\u9879\u76EE\u8BB0\u5FC6\u4FDD\u7559\u4E0D\u53D8\u3002`,
+          data: { memory: memory2, promotedFrom: source.id }
+        };
+      }
+      if (input.action === "approve" || input.action === "reject") {
+        if (isWorker) return refusedToolResult("MEMORY_ACTION_DENIED", "\u6267\u884C\u4F1A\u8BDD\u4E0D\u80FD\u5BA1\u6279\u8BB0\u5FC6\uFF0C\u5F85\u5BA1\u6761\u76EE\u7531\u603B\u7BA1 approve / reject\u3002");
+        if (!input.memory_id) return { ok: false, content: "\u5BA1\u6279\u8BB0\u5FC6\u9700\u8981\u63D0\u4F9B memory_id", error: "INVALID_INPUT" };
+        const { userId, profile } = run.identity;
+        const existing = db.getMemory(userId, profile, db.resolveMemoryId(userId, profile, input.memory_id));
+        if (!existing) return { ok: false, content: `\u8BB0\u5FC6 ${input.memory_id} \u4E0D\u5B58\u5728`, error: "MEMORY_NOT_FOUND" };
+        const status = input.action === "approve" ? "approved" : "rejected";
+        const { memory: memory2 } = await orchestrator.saveMemory(run, { id: existing.id, status });
+        return { ok: true, content: `${status === "approved" ? "\u5DF2\u6279\u51C6" : "\u5DF2\u9A73\u56DE"}\u8BB0\u5FC6\u300C${memory2.title}\u300D(${memory2.id})`, data: { memory: memory2 } };
+      }
       if (input.action === "delete") {
+        if (isWorker) return refusedToolResult("MEMORY_ACTION_DENIED", "\u6267\u884C\u4F1A\u8BDD\u4E0D\u80FD\u5220\u9664\u8BB0\u5FC6\u3002");
         if (!input.memory_id) return { ok: false, content: "\u5220\u9664\u8BB0\u5FC6\u9700\u8981\u63D0\u4F9B memory_id", error: "INVALID_INPUT" };
         await orchestrator.removeMemory(run, input.memory_id);
         return { ok: true, content: `\u5DF2\u5220\u9664\u8BB0\u5FC6 ${input.memory_id}` };
+      }
+      if (isWorker) {
+        const todo = caller.todo;
+        const projectId = String(todo.projectId || "");
+        const scope = input.scope || "project";
+        if (scope !== "project") return refusedToolResult("MEMORY_SCOPE_DENIED", `\u6267\u884C\u4F1A\u8BDD\u53EA\u80FD\u5199 scope=project \u7684\u8BB0\u5FC6\uFF08#${todo.number} \u6240\u5C5E\u9879\u76EE\uFF09\uFF0Cscope=${scope} \u88AB\u62D2\u3002`);
+        if (!projectId) return refusedToolResult("MEMORY_PROJECT_DENIED", `#${todo.number} \u6CA1\u6709\u6240\u5C5E\u9879\u76EE\uFF0C\u4E0D\u80FD\u5199\u9879\u76EE\u8BB0\u5FC6\u3002`);
+        if (input.scope_id && input.scope_id !== projectId) return refusedToolResult("MEMORY_PROJECT_DENIED", `\u6267\u884C\u4F1A\u8BDD\u53EA\u80FD\u5199\u672C\u5361\u6240\u5C5E\u9879\u76EE ${projectId} \u7684\u8BB0\u5FC6\uFF0Cscope_id=${input.scope_id} \u88AB\u62D2\u3002`);
+        let existing = null;
+        if (input.memory_id) {
+          const { userId, profile } = run.identity;
+          existing = db.getMemory(userId, profile, db.resolveMemoryId(userId, profile, input.memory_id));
+          if (!existing || existing.sourceTodoId !== todo.id || existing.status !== "pending" || existing.scope !== "project" || existing.scopeId !== projectId) {
+            return refusedToolResult("MEMORY_ACTION_DENIED", `\u6267\u884C\u4F1A\u8BDD\u53EA\u80FD\u4FEE\u6539\u672C\u5361\u5199\u5165\u4E14\u4ECD\u5F85\u5BA1\u7684\u8BB0\u5FC6\uFF0C${input.memory_id} \u4E0D\u5728\u6B64\u8303\u56F4\u3002`);
+          }
+        }
+        const { memory: memory2 } = await orchestrator.saveMemory(run, {
+          id: input.memory_id || "",
+          scope: "project",
+          scopeId: projectId,
+          // An update without category keeps the stored one; a new row defaults to convention.
+          category: input.category || existing?.category || "convention",
+          title: input.title,
+          content: input.content,
+          pinned: false,
+          enabled: input.enabled,
+          source: "worker",
+          status: "pending",
+          sourceTodoId: todo.id
+        });
+        return {
+          ok: true,
+          content: `\u5DF2\u63D0\u4EA4\u5F85\u5BA1\u8BB0\u5FC6\u300C${memory2.title}\u300D(${memory2.id} \xB7 project/${memory2.category})\uFF0C\u603B\u7BA1\u6279\u51C6\u524D\u4E0D\u4F1A\u6CE8\u5165\u4EFB\u4F55\u63D0\u793A\u8BCD\u3002`,
+          data: { memory: memory2 }
+        };
       }
       const { memory } = await orchestrator.saveMemory(run, {
         id: input.memory_id || "",
@@ -31558,12 +32761,12 @@ ${d2.hunk}`)
   });
   reg({
     name: "list_schedules",
-    description: "List all configured recurring or one-shot task schedules (hourly/daily/weekly/once) with next run time and last outcome.",
+    description: "List schedules with next run and last outcome.",
     readOnly: true,
     inputSchema: {
       type: "object",
       properties: {
-        project_id: { type: "string", description: "Optional project ID filter." }
+        project_id: { type: "string" }
       },
       required: [],
       additionalProperties: false
@@ -31586,20 +32789,20 @@ ${d2.hunk}`)
   });
   reg({
     name: "create_schedule",
-    description: "Create a recurring or one-shot schedule for a Todo so it automatically starts a fresh build at wall-clock time (hourly/daily/weekly/once). Only create when the user explicitly requests a schedule; immediately summarize the saved rule.",
+    description: "Schedule a todo's fresh build at wall-clock time, only when the user asks; then summarize the rule.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        todo_id: { type: "string", description: "Target Todo ID to run on schedule (create the Todo first if needed)." },
-        frequency: { type: "string", enum: ["hourly", "daily", "weekly", "once"], description: "Schedule frequency." },
-        hour: { type: "integer", description: "Wall-clock hour 0-23 (for daily/weekly). Defaults to 9." },
-        minute: { type: "integer", description: "Wall-clock minute 0-59 (for hourly/daily/weekly). Defaults to 0." },
-        weekday: { type: "integer", description: "Day of week 0=Sun..6=Sat (for weekly). Defaults to 1 (Mon)." },
-        run_at: { type: "string", maxLength: 80, description: "ISO or YYYY-MM-DDTHH:mm wall-clock time (required when frequency=once)." },
-        timezone: { type: "string", description: "IANA timezone (e.g. Asia/Shanghai). Defaults to host local timezone." },
-        agent_id: { type: "string", maxLength: 120, description: "Optional Agent ID override; leave empty to follow the Todo assigned agent." },
-        note: { type: "string", description: "Optional concise description of why this schedule exists." }
+        todo_id: { type: "string" },
+        frequency: { type: "string", enum: ["hourly", "daily", "weekly", "once"] },
+        hour: { type: "integer", description: "0-23, default 9." },
+        minute: { type: "integer", description: "0-59, default 0." },
+        weekday: { type: "integer", description: "0=Sun..6=Sat, default 1." },
+        run_at: { type: "string", maxLength: 80, description: "YYYY-MM-DDTHH:mm; required when once." },
+        timezone: { type: "string", description: "IANA; default host." },
+        agent_id: { type: "string", maxLength: 120 },
+        note: { type: "string" }
       },
       required: ["todo_id", "frequency"],
       additionalProperties: false
@@ -31628,12 +32831,12 @@ ${d2.hunk}`)
   });
   reg({
     name: "update_schedule",
-    description: "Update an existing schedule rule (frequency, time, timezone, agent override, or enable/pause toggle).",
+    description: "Update a schedule (frequency, time, timezone, agent, enabled).",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        schedule_id: { type: "string", description: "Schedule ID to update." },
+        schedule_id: { type: "string" },
         frequency: { type: "string", enum: ["hourly", "daily", "weekly", "once"] },
         hour: { type: "integer" },
         minute: { type: "integer" },
@@ -31669,12 +32872,12 @@ ${d2.hunk}`)
   });
   reg({
     name: "delete_schedule",
-    description: "Delete a recurring or one-shot task schedule.",
+    description: "Delete a schedule.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
-        schedule_id: { type: "string", description: "Schedule ID to delete." }
+        schedule_id: { type: "string" }
       },
       required: ["schedule_id"],
       additionalProperties: false
@@ -31835,9 +33038,12 @@ function startMcpSelfHeal({ request, log, schedule = defaultSchedule, now = Date
   };
 }
 
+// src/server/rpc-handlers.mjs
+import { statSync as statSync6 } from "node:fs";
+
 // src/server/local-file.mjs
-import { openSync, readSync, closeSync, realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
-import { basename as basename3, extname as extname2, isAbsolute as isAbsolute3, relative as relative2, resolve as resolve4, sep } from "node:path";
+import { openSync as openSync2, readSync as readSync2, closeSync as closeSync2, realpathSync as realpathSync3, statSync as statSync5 } from "node:fs";
+import { basename as basename3, extname as extname2, isAbsolute as isAbsolute4, relative as relative3, resolve as resolve4, sep } from "node:path";
 import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
 var LOCAL_FILE_CHUNK_BYTES = 1e6;
 var LOCAL_FILE_TEXT_BYTES = 4e5;
@@ -32011,7 +33217,7 @@ function normalizeLocalPath(raw) {
   }
   if (p2 === "~" || p2.startsWith("~/")) p2 = homedir6() + p2.slice(1);
   if (/^[A-Za-z]:[\\/]/.test(p2)) return p2.replace(/\\/g, "/");
-  return isAbsolute3(p2) ? resolve4(p2) : "";
+  return isAbsolute4(p2) ? resolve4(p2) : "";
 }
 function within(child, root) {
   if (!root) return false;
@@ -32024,7 +33230,7 @@ function defaultAllowRoots(extra = []) {
   for (const r2 of roots) {
     if (!r2) continue;
     try {
-      out.push(realpathSync2(r2));
+      out.push(realpathSync3(r2));
     } catch {
       out.push(resolve4(r2));
     }
@@ -32043,7 +33249,7 @@ function hermesExemptSegmentIndex(p2, allowRoots) {
   if (!image && !previewable) return -1;
   for (const root of allowRoots || []) {
     if (!within(p2, root) || p2 === root) continue;
-    const rel = relative2(root, p2).split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
+    const rel = relative3(root, p2).split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
     if (rel[0] !== ".hermes") continue;
     const cache2 = image && rel.length >= 4 && rel[1] === "cache" && HERMES_CACHE_IMAGE_DIRS.has(rel[2]);
     const output = previewable && rel.length >= 3 && HERMES_OUTPUT_DIRS.has(rel[1]);
@@ -32086,7 +33292,7 @@ function readLocalFile({ path: path2, offset = 0, length = LOCAL_FILE_CHUNK_BYTE
   if (preDenied) throw new Error(preDenied);
   let real;
   try {
-    real = realpathSync2(normalized);
+    real = realpathSync3(normalized);
   } catch {
     throw new Error(`\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${normalized}\uFF08\u82E5 Studio \u90E8\u7F72\u5728\u53E6\u4E00\u53F0\u673A\u5668\uFF0C\u6587\u4EF6\u9700\u4F4D\u4E8E\u63D2\u4EF6\u6240\u5728\u4E3B\u673A\u4E0A\uFF09`);
   }
@@ -32107,16 +33313,16 @@ function readLocalFile({ path: path2, offset = 0, length = LOCAL_FILE_CHUNK_BYTE
   const want = Math.max(0, Math.min(Number(length) || cap, cap, st.size - start));
   const buf = Buffer.alloc(want);
   if (want > 0) {
-    const fd = openSync(real, "r");
+    const fd = openSync2(real, "r");
     try {
       let got = 0;
       while (got < want) {
-        const n = readSync(fd, buf, got, want - got, start + got);
+        const n = readSync2(fd, buf, got, want - got, start + got);
         if (!n) break;
         got += n;
       }
     } finally {
-      closeSync(fd);
+      closeSync2(fd);
     }
   }
   if (mode === "text") {
@@ -32171,6 +33377,17 @@ function createHeldReplyTraceStore() {
       scopes.clear();
     }
   };
+}
+async function listCardSkills(orchestrator, run, { todoId }) {
+  const detail = await orchestrator.getTodoDetail(run, { todoId });
+  const worktreePath = String(detail?.todo?.worktreePath || "");
+  let worktreePresent = false;
+  if (worktreePath) try {
+    worktreePresent = statSync6(worktreePath).isDirectory();
+  } catch {
+  }
+  const skills = worktreePresent ? listWorktreeSkills(worktreePath).map((s) => ({ ...s, path: `.agents/skills/${s.dir}/SKILL.md` })) : [];
+  return { todoId: String(detail?.todoId || todoId), worktreePath, worktreePresent, skills };
 }
 function registerAllRpcs(ctx, contract2, orchestrator, heldTrace = createHeldReplyTraceStore()) {
   const registerRpc2 = (c3, k2, name, handler) => registerRpc(c3, k2, name, withAbortRecord(orchestrator, name, handler));
@@ -32235,6 +33452,7 @@ function registerAllRpcs(ctx, contract2, orchestrator, heldTrace = createHeldRep
     registerRpc2(ctx, contract2, "quick-configure-chief", async (input, run) => orchestrator.quickConfigureChief(run, input)),
     registerRpc2(ctx, contract2, "save-memory", async (input, run) => (await orchestrator.saveMemory(run, input)).state),
     registerRpc2(ctx, contract2, "delete-memory", async (input, run) => orchestrator.removeMemory(run, input.id)),
+    registerRpc2(ctx, contract2, "list-card-skills", async (input, run) => listCardSkills(orchestrator, run, input)),
     registerRpc2(ctx, contract2, "create-topic", async (input, run) => (await orchestrator.createTopic(run, input || {})).state),
     registerRpc2(ctx, contract2, "update-topic", async (input, run) => orchestrator.updateTopicMeta(run, input)),
     registerRpc2(ctx, contract2, "clear-topic-waiting", async (input, run) => orchestrator.markBriefWaitingDone(run, input)),

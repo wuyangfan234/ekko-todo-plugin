@@ -18,6 +18,7 @@ import { createOrchestrator } from '../src/server/orchestrator.mjs'
 import { registerMcpTools, TODO_DETAIL_LIMITS } from '../src/server/mcp-tools.mjs'
 import { buildChiefInstructions } from '../src/server/prompts.mjs'
 import { assertReleaseMetadata } from './helpers/release-metadata.mjs'
+import { readBundleText } from './helpers/dist-text.mjs'
 
 const read = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
 const contract = JSON.parse(read('contracts/plugin.json'))
@@ -355,14 +356,15 @@ test('#125 prompt and refusal text: the tool is listed, named before a take-over
     const card = await seeded(ctx)
     const prompt = topic => buildChiefInstructions({ topic, firstCardBinds: ctx.orch.topicBindsOnFirstCard(topic), projects: [alpha], agents: [], activeTodos: [], chiefAgent: {}, settings: {}, memories: [] })
     const owned = prompt(db.getTopic(1, 'default', topicB.id))
-    assert.match(owned, /`ekko-todo` server — 35 tools/)
+    assert.match(owned, /`ekko-todo` server — 36 tools/)
     assert.match(owned, /`get_todo_conversation`, `get_todo_diff`, `get_todo_detail`/)
-    assert.match(owned, /Before taking a card over, call get_todo_detail/)
-    assert.match(owned, /never guess from the title/)
+    // #246: the sentence in Chinese.
+    assert.match(owned, /接管前先 get_todo_detail（该卡 todo_id）读 spec、时间线与原话题说过的话/)
+    assert.match(owned, /不凭标题猜/)
     // The sentence belongs to the chain for existing cards, so a topic without a project gets it too.
     const { topic: loose } = await ctx.orch.createTopic(ctx.run, { title: '无项目话题' })
     const open = prompt(db.getTopic(1, 'default', loose.id))
-    assert.match(open, /take_over: true\)[^\n]*Before taking a card over, call get_todo_detail/)
+    assert.match(open, /take_over: true\)[^\n]*接管前先 get_todo_detail/)
     const refused = await call('run_build', { todo_id: card.id }, runFrom('sess-b'))
     assert.equal(refused.error, 'TODO_TOPIC_NOT_MANAGER')
     assert.ok(refused.content.includes('对它只读（可用 get_todo_detail / get_todo_conversation / get_todo_diff 查看）'), refused.content)
@@ -385,7 +387,7 @@ test('#125 contract: the tool, its schema, the documents, the server bundle and 
     assert.deepEqual(Object.keys(conv.data).sort(), ['fallbackHistory', 'id', 'lastError', 'phase', 'plan'])
     assert.equal(conv.content, '(No worker messages yet.)')
   } finally { ctx.cleanup() }
-  assert.equal(Object.keys(contract.tools).length, 35)
+  assert.equal(Object.keys(contract.tools).length, 36)
   const declared = contract.tools.get_todo_detail
   assert.ok(declared, 'declared in contracts/plugin.json')
   for (const word of ['#125', 'read-only', 'TOPIC_PROJECT_MISMATCH', 'NOT_FOUND', 'specTruncated', 'specLength', 'managingTopic', 'timelineTotal', 'timelineTruncated', 'topicMessagesTotal', 'topicMessagesTruncated', 'todo_id', '50', '40', '20,000']) assert.ok(declared.description.includes(word), `contract description has ${word}`)
@@ -393,12 +395,13 @@ test('#125 contract: the tool, its schema, the documents, the server bundle and 
   assert.match(contracts, /`get_todo_detail` \(#125/)
   assert.match(read('docs/FIELD_REFERENCE.md'), /### get_todo_detail 工具输出 data/)
   for (const file of ['README.md', 'README.en.md', 'INSTALL.md']) assert.doesNotMatch(read(file), /33 (个工具|tools|Tools)/, file)
-  assert.match(read('README.md'), /共 35 个工具/)
-  assert.match(read('README.en.md'), /35 Tools/)
-  assert.match(read('INSTALL.md'), /共 35 个工具/)
+  assert.match(read('README.md'), /共 36 个工具/)
+  assert.match(read('README.en.md'), /36 Tools/)
+  assert.match(read('INSTALL.md'), /共 36 个工具/)
   assert.match(read('src/shared/chief-guard.mjs'), /'get_todo_detail'/)
-  const bundle = read('dist/server.mjs')
-  for (const word of ["name: 'get_todo_detail'", 'TODO_DETAIL_LIMITS', 'listTopicMessagesForTodo', 'Before taking a card over, call get_todo_detail']) assert.ok(bundle.includes(word) || bundle.includes(word.replace(/'/g, '"')), `dist/server.mjs has ${word}`)
+  // #246: the take-over sentence is Chinese now, so the bundle is read through readBundleText (#218).
+  const bundle = readBundleText('dist/server.mjs')
+  for (const word of ["name: 'get_todo_detail'", 'TODO_DETAIL_LIMITS', 'listTopicMessagesForTodo', '接管前先 get_todo_detail']) assert.ok(bundle.includes(word) || bundle.includes(word.replace(/'/g, '"')), `dist/server.mjs has ${word}`)
   const version = assertReleaseMetadata()
   const [major, minor, patch] = version.split('.').map(Number)
   assert.ok(major > 0 || minor > 9 || (minor === 9 && patch >= 81), `version ${version} is 0.9.81 or later`)

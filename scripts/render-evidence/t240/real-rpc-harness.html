@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- Page for templates/real-rpc-render-server.mjs: ctx.rpc.call -> POST /rpc/<name>; every call logged in window.__calls,
+     page errors in window.__errors, ctx.ui.notify toasts in window.__notes ([msg, kind]). window.__emit(name, ev)
+     fires a host event (e.g. window.__emit('board.updated', { data: { reason: 'memory.saved:x' } })) to make the page
+     refetch after the server-side fixture changed state behind its back. ?s=dark for the dark host palette. -->
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html,body,#root{height:100%;margin:0}</style></head>
+<body><div id="root"></div>
+<script type="module">
+const q = new URLSearchParams(location.search)
+const dark = q.get('s') === 'dark'
+const pal = dark ? { bg: '#1e1f22', card: '#26282c', text: '#e6e8ec', text2: '#b6bcc6', muted: '#858d99', border: '#353840' }
+  : { bg: '#ffffff', card: '#ffffff', text: '#1a1a1a', text2: '#4b5563', muted: '#6b7280', border: '#e5e7eb' }
+const rs = document.documentElement.style
+rs.setProperty('--studio-color-scheme', dark ? 'dark' : 'light'); rs.setProperty('--theme-card-bg', pal.card); rs.setProperty('--bg-secondary', pal.bg)
+rs.setProperty('--text-primary', pal.text); rs.setProperty('--text-secondary', pal.text2); rs.setProperty('--text-muted', pal.muted); rs.setProperty('--border-color', pal.border)
+document.body.style.background = pal.bg
+try { localStorage.clear() } catch {}
+window.__errors = []; window.__calls = []; window.__notes = []; window.__handlers = {}
+window.__emit = (name, ev) => (window.__handlers[name] || []).forEach(fn => fn(ev))
+window.addEventListener('error', e => window.__errors.push(String(e.message)))
+window.addEventListener('unhandledrejection', e => window.__errors.push('rej: ' + String(e.reason?.message || e.reason)))
+const ctx = {
+  locale: 'zh-CN',
+  ui: { notify(msg, kind) { window.__notes.push([String(msg), kind]) } },
+  messages: { on(name, fn) { (window.__handlers[name] ||= []).push(fn); return () => {} } },
+  rpc: { call: async (name, input = null) => {
+    window.__calls.push({ name, input })
+    const j = await (await fetch('/rpc/' + name, { method: 'POST', body: input == null ? '' : JSON.stringify(input) })).json()
+    if (!j.ok) throw new Error(j.error)
+    return j.out
+  } },
+  host: { sessions: { connect: async () => ({ close() {} }) } },
+}
+try { const { mount } = await import('./client-after.mjs'); await mount(document.getElementById('root'), ctx); window.__mounted = true }
+catch (err) { window.__errors.push('harness: ' + String(err?.stack || err)) }
+</script></body></html>

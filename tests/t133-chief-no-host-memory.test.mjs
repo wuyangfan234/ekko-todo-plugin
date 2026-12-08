@@ -316,7 +316,8 @@ test('#133: the Chief prompt forbids host memory and names where records go, wit
     assert.match(text, /NEVER call the host `memory` tool or any host `memory_\*` tool/, `strict=${strict}`)
     assert.ok(text.includes('进度/状态一律用 update_topic_brief 记'), `strict=${strict}`)
     assert.match(text, /Durable team rules[^\n]*`manage_memory`/)
-    assert.match(text, /host memory is a read-only reference[^\n]*never write, edit or delete its entries/i)
+    // #246: the read-only rule is written once, on the 宿主记忆 line.
+    assert.match(text, /宿主记忆（用户全局）→ 只读[^\n]*不写、不改、不删/)
     // Reading the injected excerpt is still how the host memory is used.
     assert.match(text, /Host Memory Excerpt \(read-only reference\):\n用户偏好：结论先行/)
   }

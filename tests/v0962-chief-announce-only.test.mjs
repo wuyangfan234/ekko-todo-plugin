@@ -103,7 +103,10 @@ test('0.9.62: the nudge names the exact deferred tool names so the Chief can cal
   assert.match(n, /tool_call/)
   const ins = buildChiefInstructions({ settings: { chiefStrictOrchestration: true }, agents: [], projects: [], activeTodos: [], memories: [], chiefAgent: {}, topic: {} })
   assert.match(ins, /mcp__ekko_todo__ekko_todo__list_utodos/, 'the charter lists the exact names too')
-  assert.match(ins, /NEVER end a turn on a sentence that only says what you are about to do/)
+  // #238 R8 (user rule U3, wording approved by the user): same meaning, no capitals.
+  assert.match(ins, /11\. 说要做的事就在同一轮调用工具做完，或按通知内容作答；不以「我先查一下…」这类打算结束本轮（会被检测并自动续跑）/)
+  assert.match(ins, /被拒或不确定 → 一句话说明并结束本轮，不重复同一句/)
+  assert.doesNotMatch(ins, /NEVER end a turn/)
 })
 
 async function chiefTopic(ctx) {

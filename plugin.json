@@ -1,7 +1,7 @@
 {
   "id": "ekko-todo",
   "name": "Ekko ToDo",
-  "version": "0.9.97",
+  "version": "0.9.98",
   "repository": "https://github.com/wuyangfan234/ekko-todo-plugin",
   "apiVersion": 1,
   "icon": "assets/logo.png",
@@ -299,6 +299,25 @@
         "default": 2,
         "minimum": 1,
         "maximum": 10
+      },
+      "chiefWakeLedger": {
+        "type": "boolean",
+        "description": "#247: wake ledger (table wake_deliveries). Every wake a Chief turn carries gets a row before the turn starts (pending); only a turn that carried it and ended with a reply settles it. A row still pending after chiefWakeLedgerStaleSeconds that nothing in memory tracks (run end lost to a plugin reload, session id changed, stop nobody asked for, empty reply) is sent again with the same key and wake text by the reconcile pass while the Chief is idle; at most 4 deliveries (the #179 retries count) and within 24 h, one resume per key per 10 s (reload storm); used up: one topic message and one card timeline line. Under the same switch a failed wake turn that fails over to the next model config replays its wake text instead of the last human message, and a wake turn ended by chat.run.stopped that neither the user nor a plugin guard asked for keeps its wake pending and its retry count. A person taking over (user message, message_todo, new build start) ends the pending rows. false = rollback: no row, no resume, failover replays the last human message, every stop ends the wake as before.",
+        "default": true
+      },
+      "chiefEmptyReplyResumeMax": {
+        "type": "integer",
+        "description": "#247: a completed Chief turn that ended without a reply (transcript ends on a tool result or an empty assistant message) is resumed automatically this many times per topic: first after 20 s, then after 90 s (later ones 90 s), the wakes of the turn carried on. Its own count, apart from the announce / read-only resumes; a reply or a user message starts it again. Each resume writes one topic message and one card timeline line; used up: one line asking for a person, the ledger rows abandoned. The idle breaker still wins. 0 = rollback (the passive notice only).",
+        "default": 2,
+        "minimum": 0,
+        "maximum": 5
+      },
+      "chiefWakeLedgerStaleSeconds": {
+        "type": "integer",
+        "description": "#247: seconds a wake_deliveries row may stay pending since its last launch before the reconcile pass sends it again (only while the Chief of its topic is idle and the row is not tracked in memory). Out-of-range values are clamped.",
+        "default": 90,
+        "minimum": 30,
+        "maximum": 600
       },
       "chiefContextRotatePct": {
         "type": "integer",

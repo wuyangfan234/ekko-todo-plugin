@@ -349,6 +349,126 @@ RPC：
 
 边界：topicMessages 只含 todo_id 等于本卡的消息，话题里的普通聊天（todo_id 为空）和别的卡的消息一律不返回；接管之后，原话题里针对本卡的消息仍会返回（各自带 topicId）。被拒绝时不返回卡片内容：TOPIC_PROJECT_MISMATCH（调用方总管的话题不属于卡片的项目，或话题没有项目）与 CALLER_AMBIGUOUS（无法确定调用方）#201 起按「身份 / 作用域拒绝的返回形状」一节返回 ok: true、data 只有 { refused: true, code }；NOT_FOUND（卡片不存在或 todo_id 为空）仍是 ok 为 false、不含 data。同项目的任何话题都可以读，不要求是管理话题。content 是同一份内容的可读摘要（标题行、管理话题、任务书全文、时间线、针对本卡的对话），不是 JSON。
 
+### 记忆 memories 的审核状态、索引注入与 worker 写入闸门（#236）
+
+存储列（`memories` 表）：
+
+| 字段（存储 / 快照） | 类型 | 必填 | 默认值 | 含义 |
+| --- | --- | --- | --- | --- |
+| `status` / `status` | `'approved' \| 'pending' \| 'rejected'` | 是 | `'approved'` | 审核状态。只有 `enabled = 1 AND status = 'approved'` 的条目进入提示词（`listMemories({ onlyEnabled: true })` 是总管、执行、审查三条注入的唯一来源，`formatMemoryIndex` 再过滤一次）。`rejected` 保留原文、不物理删除，但提示词、`get_memory` 和 worker 的 `list_memories` 都看不到。 |
+| `source_todo_id` / `sourceTodoId` | string，≤120 | 是 | `''` | 写入它的执行会话所属卡片 id；非 worker 写入为 `''`。 |
+| `source` / `source` | `'user' \| 'chief' \| 'host-import' \| 'worker'` | 是 | `'user'` | 新增 `worker`：执行会话通过 `manage_memory` 写入。 |
+
+兼容与迁移：老库启动时由 `ensureColumn` 补两列，`ADD COLUMN ... DEFAULT` 让存量行变为 `approved` / `''`；第二次启动列已存在，不写任何东西，也不改 `updated_at`。不需要升 schema 版本。保存（upsert）不带 `status` 时沿用已存值，所以界面或总管编辑一条待审记忆不会让它自动转正；新建不带 `status` 时为 `approved`（用户与总管写入，与以前相同）。#240 起 RPC `save-memory` 可带 `status`（只接受 `approved` / `rejected`，`pending` 被契约拒绝）：记忆库里的「批准 / 驳回」按钮只发 `{ id, status }`，这是用户本人的审核决定；不带 `status` 的保存仍沿用已存值，编辑、置顶、开关都不会让待审条目转正。该 RPC 本来就能直接新建已批准条目，所以这不是新增的绕过口；Agent 侧的转正仍只走 `manage_memory`（#236 调用方规则未改）。`saveMemoryInput` 的 `required` 改为空（审核调用不带标题与正文），新建时标题与正文仍必填（`db.upsertMemory` 报 `Memory title and content are required`）。
+
+`status` 的自动迁移（#239，只改 `status` 与 `updated_at`，不新增列，不碰 #243 的 `promoted_*` 四列）：审查回复里独占一行的 `MEMORY: approve <id>` → `approved`、`MEMORY: reject <id>` → `rejected`（仅限 `sourceTodoId` 为本卡且仍为 `pending` 的行；缺 id、id 不存在、属于别卡、已是终态一律不改；同一条回复内同一 id 多行以最后一行为准，跨回复以首次生效为准）；审查未判的 `pending` 在 `mergeBuild` 或 `complete_todo` 成功时 → `approved`，卡关闭、删除、`cancel_build discard=true`、审查运行失败超过自动重派上限时 → `rejected`（行保留，不会自动恢复，需总管手动 `approve`）；普通停止不改。细则见 docs/CONTRACTS.md「Memory approval loop (#239)」。
+
+提示词里的记忆是索引：每条一行 `- [置顶|类别](全局|项目|Agent) <id> <标题>: <摘要>…（共 N 字）`，摘要为内容折叠空白后的前 80 个码点（`MEMORY_INDEX_SUMMARY_CHARS`），N 为全文码点数；置顶在前，其余按 `updated_at` 倒序；超出各提示词的字数预算（总管 3,600、执行 1,800、审查 1,200）即停止。末行提示用 `get_memory` 读全文。单条内容上限 4,000 字符不变。
+
+调用者识别只看宿主给本次调用设置的 `run.identity.sessionId`，不采信 `caller_topic_id`、`scope_id` 等自报字段：
+
+| 会话证据 | 判定 | `manage_memory` | `get_memory` / `list_memories` |
+| --- | --- | --- | --- |
+| 本账号、本 profile 某话题的 `chief_session_id` | 总管 | 不变；可 `approve` / `reject` | 全部 |
+| 某卡的 `review_session_id`（先于 build 判定） | 审查 | 拒绝 `MEMORY_CALLER_DENIED` | 只读本卡项目的项目记忆（含无项目 id 的）与本卡 Agent 的记忆（Agent = `todo.reviewerId`，为空则不放行 Agent 记忆） |
+| 某卡的 `build_session_id` | 执行（worker） | 只能写 `scope=project`，`scope_id` 强制为本卡项目，`status=pending`，`source=worker`，不置顶；只能改本卡写入且仍待审的条目；不能删除、审批 | 只读本卡项目的项目记忆（含无项目 id 的）与本卡 Agent 的记忆（Agent = `resolveAgentId(todo.agentId \|\| 项目 ownerAgentId)`，为空则不放行） |
+| 有 sessionId 但不属于以上（含他账号 / 他 profile） | 未知 | 拒绝 `MEMORY_CALLER_UNKNOWN` | 拒绝 `MEMORY_CALLER_UNKNOWN` |
+| 没有 sessionId，带有效 `memory_token`（#241） | 按令牌：总管令牌 → 总管；构建令牌 → 该卡执行；审查令牌 → 该卡审查 | 同上对应行 | 同上对应行 |
+| 没有 sessionId，`memory_token` 无效（#241） | 无效 | 拒绝 `MEMORY_TOKEN_INVALID` | 拒绝 `MEMORY_TOKEN_INVALID`（`get_system_config` 的 `data.memories` 为空） |
+| 没有 sessionId，也没有 `memory_token`（#241，原「不识别」） | 未验证 | 一律拒绝 `MEMORY_CALLER_UNVERIFIED` | 不列全局（chief）记忆和非 `approved` 条目，回复注明省略了几条；`get_memory` 读全局记忆拒绝 `MEMORY_CALLER_UNVERIFIED` |
+
+拒绝码：`MEMORY_SCOPE_DENIED`（scope 为 chief / agent，或 `get_memory` 读本卡项目以外的条目）、`MEMORY_PROJECT_DENIED`（scope_id 不是本卡项目，或卡没有项目）、`MEMORY_ACTION_DENIED`（worker 删除、审批，或改不属于本卡的待审条目）、`MEMORY_CALLER_DENIED`、`MEMORY_CALLER_UNKNOWN`、`MEMORY_CALLER_UNVERIFIED`（#241）、`MEMORY_TOKEN_INVALID`（#241）。拒绝时什么也不写，返回 `ok: true, data.refused: true, data.code, error: <code>`，`content` 以 `[<code>] ` 开头（与 #201 同形，不计入 MCP 熔断）。`get_memory` 对停用、待审、驳回或不存在的 id 一律返回 `ok: false, error: 'MEMORY_NOT_FOUND'`，不区分是哪一种。
+
+#### 记忆令牌（#241）
+
+工具入参 `memory_token`（`list_memories`、`get_memory`、`manage_memory`、`get_system_config`）：string，可选，≤200 字符，无默认值。只在宿主没给 sessionId 时看；有 sessionId 时忽略。
+
+| 令牌 | 形状 | 铸造时机 | 下发位置 | 有效条件 | 权限 |
+| --- | --- | --- | --- | --- | --- |
+| 总管令牌 | `mat.<topicId>.<32 位小写 hex>` | #242：话题没有有效令牌时才铸造（首次起跑、`rotate_token` 之后、泄露作废之后、#241 留下的无明文行）；其余起跑（带 instructions 的回合、失败切换重试、直接唤醒、上下文轮换）复用同一枚 | instructions 的 DATA 段一行（`chiefMemoryTokenLine`）；直接唤醒没有 instructions，附在唤醒提示末尾；上下文轮换出的新会话写在携带包里 | 话题存在、同账号同 profile、未归档，且未被 `rotate_token` / 泄露作废 | 总管 |
+| 构建令牌 | `mct.<todoId>.<32 位小写 hex>` | 每次 `startBuild` 起跑（卡已写成 `building` 之后） | 执行提示词末尾一行 | 卡处于 `building`，且是该卡最新一枚 | 本卡执行（#236 worker 规则） |
+| 审查令牌 | `mrt.<todoId>.<32 位小写 hex>` | 每次审查起跑（卡已写成 `reviewing` 之后） | 审查提示词末尾一行 | 卡处于 `reviewing`，且是该卡最新一枚 | 本卡审查（只读） |
+
+存储表 `memory_tokens`（#241 新表，`CREATE TABLE IF NOT EXISTS`；#242 加列 `token_value`）：
+
+| 列 | 类型 | 必填 | 含义 |
+| --- | --- | --- | --- |
+| `kind` | `'chief' \| 'build' \| 'review'` | 是 | 令牌种类；与 `owner_id` 组成主键 |
+| `owner_id` | string，≤120 | 是 | 话题 id（chief）或卡 id（build / review） |
+| `user_id` / `profile` | integer / string | 是 | 所属账号与 profile；校验时必须与调用一致 |
+| `token_hash` | BLOB（sha256，32 字节） | 是 | 令牌哈希；校验只比哈希 |
+| `token_value` | string，默认 `''` | 是 | #242：总管行存令牌本身（话题稳定令牌要能再次下发）；构建 / 审查行恒为 `''`。#241 建的表启动时由 `ensureColumn` 补列（默认 `''`），其总管行没有值，下一次总管起跑铸一枚新的，此后稳定 |
+| `issued_at` | integer，毫秒 | 是 | 铸造时间 |
+
+失效与清理：卡的阶段离开 `building` / `reviewing` 时 `db.updateTodo` 删对应行；总管调 `manage_memory` 的 `rotate_token`（#242）、话题归档（`updateTopic({ archived: true })`）、删话题、删卡时删行；工具每次仍按阶段 / 归档再判一次。派给执行或审查会话的提示词先过 `redactMemoryTokens`：其中的任何记忆令牌换成 `[已撤下的记忆令牌]`，其中的总管令牌和别的卡的令牌当即作废，卡时间线写一行（不含令牌本身）。
+
+`manage_memory` 的 `action` 取值（#242 新增 `rotate_token`）：`upsert` / `delete` / `approve` / `reject` / `rotate_token`。`rotate_token` 无其他入参，只有总管（总管会话或有效总管令牌）能调；执行会话 / 构建令牌 → `MEMORY_ACTION_DENIED`，审查 → `MEMORY_CALLER_DENIED`，无证据 → `MEMORY_CALLER_UNVERIFIED`，令牌无效 → `MEMORY_TOKEN_INVALID`。成功返回 `ok: true`，`data: { rotated: true, topicId: string, nextDelivery: 'next_chief_launch' }`，回复里不带新令牌；话题写一行系统消息。旧令牌立即失效，新令牌在下一次总管起跑或唤醒时铸造并下发；在那之前，用户直接在会话里发话的回合写不了记忆。
+
+用户直接在会话里发话的回合（不经插件，没有 instructions 也没有唤醒）：传会话里最近出现的那枚总管令牌；#242 起它在下一次起跑后仍有效。
+
+#### 记忆晋升 promote 与团队级技能列举（#243）
+
+设计见 docs/CAPABILITY-PROMOTION.md。`manage_memory` 的 `action` 新增 `promote`：把一条已批准的项目记忆复制成一条新的全局（`scope='chief'`）记忆，这是进入「全局」层的唯一动作。
+
+入参：
+
+| 字段 | 类型 | 必填 | 默认值 | 含义 |
+| --- | --- | --- | --- | --- |
+| `action` | `'promote'` | 是 | — | 晋升 |
+| `memory_id` | string，≤120 | 是 | — | 源记忆 id（项目记忆） |
+| `reason` | string，去首尾空白后 1–200 字符（按码点计） | 是 | — | 为什么它应成为所有话题的规则；原样（去首尾空白）存进新行 `promoteReason` |
+| `memory_token` | string | 宿主无 sessionId 时必填 | — | 总管令牌（#241/#242 规则不变） |
+
+权限与拒绝（按判定顺序；拒绝时什么也不写，返回形状同 #201：`ok: true, data.refused: true, data.code, error: <code>`）：
+
+| 条件 | 结果 |
+| --- | --- |
+| 执行会话 / 构建令牌 | `MEMORY_ACTION_DENIED` |
+| 审查会话 / 审查令牌 | `MEMORY_CALLER_DENIED`（既有） |
+| 不认识的 sessionId | `MEMORY_CALLER_UNKNOWN`（既有） |
+| 令牌无效 | `MEMORY_TOKEN_INVALID`（既有） |
+| 无 sessionId 也无令牌 | `MEMORY_CALLER_UNVERIFIED`（既有） |
+| 缺 `memory_id` | `ok: false, error: 'INVALID_INPUT'` |
+| `reason` 缺省、空串或只有空白 | `MEMORY_PROMOTE_REASON_REQUIRED` |
+| `reason` 超过 200 字符 | `MEMORY_PROMOTE_REASON_TOO_LONG` |
+| 源记忆不存在 | `ok: false, error: 'MEMORY_NOT_FOUND'` |
+| 源记忆 `scope` 不是 `project`（chief / agent） | `MEMORY_PROMOTE_NOT_PROJECT` |
+| 源记忆 `status` 不是 `approved`（pending / rejected） | `MEMORY_PROMOTE_NOT_APPROVED` |
+| 已存在一条 `promoted_from` = 源 id 的全局记忆 | `MEMORY_ALREADY_PROMOTED`，`data.existingId` = 那条全局记忆 id；不覆盖其理由 |
+
+重复晋升是**明确拒绝**，不是幂等成功：调用方能分清「这次写了」和「早就有了」。那条全局记忆被删除后，同一源记忆可以再次晋升（新理由、新记录）。源记忆的 `enabled` 不检查：停用的已批准项目记忆也可晋升，新全局行默认启用。
+
+成功：`ok: true`，`data: { memory: <新全局记忆>, promotedFrom: <源 id> }`。新行：新 id，`scope='chief'`、`scopeId=''`，`category` / `title` / `content` 取自源，`status='approved'`、`enabled=true`、`pinned=false`、`source='chief'`、`sourceTodoId` 取自源（worker 写入的源即其卡 id，总管写入的源为 `''`）。源行一个字节都不改（不删、不改 scope、不改 `updated_at`）。可见记录：总管话题写一条系统消息，源记忆带 `sourceTodoId` 时该卡时间线写同一行：`项目记忆「<标题>」(<源 id>)（出自 #N）已晋升为全局记忆 <新 id>，理由：<reason>`。
+
+存储列（`memories` 表，`ensureColumn` 幂等补列，存量行取默认值；不升 schema 版本）：
+
+| 字段（存储 / 快照） | 类型 | 必填 | 默认值 | 含义 |
+| --- | --- | --- | --- | --- |
+| `promoted_from` / `promotedFrom` | string，≤120 | 是 | `''` | 晋升来源的项目记忆 id；`''` = 不是晋升来的 |
+| `promote_reason` / `promoteReason` | string，≤200 | 是 | `''` | 晋升理由 |
+| `promoted_by` / `promotedBy` | string | 是 | `''` | 执行晋升的总管所在话题 id（「谁批准进全局」） |
+| `promoted_at` / `promotedAt` | integer，毫秒 | 是 | `0` | 晋升时间 |
+
+快照里这四个键只出现在晋升来的行上，其余记忆的形状与 #236 完全相同。之后总管 `upsert` 改写那条全局记忆（标题、内容、置顶、停用）不改动这四列。回滚到 #242 时四列被忽略，晋升来的行变成普通全局记忆。
+
+`get_system_config` 的 `data.teamSkills`（只读，每次调用从 git 读）：
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `projectId` / `projectName` | string | 项目 |
+| `branch` | string | 读取的分支 = 项目默认分支（空时 `main`） |
+| `error` | string | `''`，或读不到的原因（`branch <x> not found`、`no repository or branch`）；分支上没有 `.agents/skills` 时为 `''`、`skills` 为空 |
+| `skills[]` | array，≤200，按目录名排序 | `refs/heads/<branch>` 上每个 `.agents/skills/<dir>/SKILL.md`（必须是文件；直接放在 `.agents/skills/` 下的文件不算技能） |
+| `skills[].dir` | string | 目录名 |
+| `skills[].name` | string | frontmatter `name`，缺省为 `dir` |
+| `skills[].description` | string，≤300 | frontmatter `description`，缺省 `''`；正文从不读取 |
+| `skills[].sourceCard` | integer \| null | 来源卡号：分支主线上首次加入该文件的提交（插件写的合并提交 `feat(ekko-todo): #N …`，或快进时卡自己的提交）主题里的 `#N`；没有时再看最初创建该文件的提交；都没有为 `null`，不猜 |
+| `skills[].sourceCommit` | string | 分支主线上首次加入它的提交（12 位短 sha），读不到为 `''` |
+
+`content` 多一行 `Team skills (<总数>): <项目名>@<分支>[<dir>←#N, …]; …`，没有时为 `Team skills (0): none`。
+
+合并时间线：合并成功、且这次合并让默认分支上 `.agents/skills/<dir>/**` 有新增或修改的文件（`git diff --name-only --diff-filter=AM <合并前分支头> <合并后分支头>`；删除不算）时，在「已合并至 …」那一行之后写一行 `本卡带入 N 个技能进 <分支>：<目录名、…>`（最多列 20 个，超出写「等（另 K 个未列出）」），actor `system`。不带文件内容、不带令牌。读不到 git 时不写这一行，合并本身不受影响。
+
 ### 身份 / 作用域拒绝的返回形状（#201）
 
 总管工具判定「调用方是谁、能不能动这张卡 / 这个话题」时的拒绝，不再算工具报错。宿主 MCP 桥（hermes-web-ui/bin/plugins.mjs）按 `isError: !result.ok` 标错，Hermes 对同一 MCP 服务连续 3 次报错会暂停整个服务约 60 秒（只读工具也被拒），所以这类拒绝改为 ok: true。适用的 code（loop-guard.mjs 的 POLICY_REFUSAL_CODES）：CALLER_AMBIGUOUS、NOT_TOPIC_CHIEF、TOPIC_ARCHIVED、TOPIC_PROJECT_MISMATCH、TODO_TOPIC_NOT_MANAGER。不新增存储字段，无迁移；回滚到 0.9.93 即恢复旧形状（ok: false + error，content 无方括号前缀）。
@@ -470,7 +590,7 @@ search-workspace 话题结果新增可选字段 messageSource（'hot' | 'cold'�
 
 同一工具被拒连击停轮（#173）配置（plugin.json configSchema）：refusedToolLoopStop 布尔，默认 true（false = 回滚，不因此停轮）；refusedToolStreakLimit 整数，默认 3，范围 2–20（越界取边界），单位「次」：同一会话本轮内同一工具的结果连续这么多次恰为 `{"error": "<文本>"}` 且文本相同、中间没有其它工具结果时停轮。参数不参与判断。总管会话写一条以「检测到重复输出，已中止本轮」开头的话题通知；执行会话退回待派发（lastError 记原因，工作树与分支保留），审查会话退回待合并关口（不写审查结论）。停轮后同一会话 60 秒内不因同一原因再停，下一次 run.started 清零。只用内存状态，不改任何持久化字段。
 
-总管唤醒失败重试与关口重扫（#179）配置（plugin.json configSchema）：chiefWakeRetry 布尔，默认 true（false = 回滚：唤醒驱动的总管轮失败后不释放唤醒键、不重发，与旧行为一致）；为 true 时该轮失败且没有换模型重试，就从 wake_log 删除该唤醒键并在 30 秒、120 秒后各重发一次（单位秒，次数与退避固定不可配），第 3 次失败停止并在话题与卡片时间线写「自动唤醒连续 3 次失败（<最后错误>），已停止自动重试；发一条消息或点重试可继续。」；用户发消息、message_todo、startBuild（含卡片重试）清零计数。chiefGateResweepMinutes 整数，默认 10，范围 0–1440（越界取边界），单位「分钟」，0 = 关闭：开着 AUTO、有总管会话的话题里，卡停在总管关口（phase review / confirm，gateOwner chief）且 updated_at 超过这么久未动、总管空闲（无运行标记、未在启动、队列为空、宿主未报告在跑）时，对账循环用键 `<phase>:resweep:<todoId>:<时间桶>` 重新唤醒一次，不改 phase / gate 字段。chiefGateResweepMax 整数，默认 2，范围 1–10，单位「次」：同一关口（phase、gateKind、snapshotSha）最多重扫这么多次，之后写一行「已停止自动重扫」。计数与唤醒关联只在内存中，插件重载后丢失（由重扫兜底）；不新增、不修改任何持久化字段，wake_log 只多了按键删除一种写法。
+总管唤醒失败重试与关口重扫（#179）配置（plugin.json configSchema）：chiefWakeRetry 布尔，默认 true（false = 回滚：唤醒驱动的总管轮失败后不释放唤醒键、不重发，与旧行为一致）；为 true 时该轮失败且没有换模型重试，就从 wake_log 删除该唤醒键并在 30 秒、120 秒后各重发一次（单位秒，次数与退避固定不可配），第 3 次失败停止并在话题与卡片时间线写「自动唤醒连续 3 次失败（<最后错误>），已停止自动重试；发一条消息或点重试可继续。」；用户发消息、message_todo、startBuild（含卡片重试）清零计数。chiefGateResweepMinutes 整数，默认 10，范围 0–1440（越界取边界），单位「分钟」，0 = 关闭：开着 AUTO、有总管会话的话题里，卡停在总管关口（phase review / confirm，gateOwner chief）且 updated_at 超过这么久未动、总管空闲（无运行标记、未在启动、队列为空、宿主未报告在跑）时，对账循环用键 `<phase>:chiefresweep:<todoId>:<时间桶>`（#248 起；时间桶 = floor(当前毫秒 / 阈值毫秒)，同桶的旧键 `<phase>:resweep:…` 也算已发）重新唤醒一次，不改 phase / gate 字段；#248 起该卡在 wake_deliveries 有 pending 行（唤醒还没落地，归 #247 账本重投；例外：该行只挂在话题在飞唤醒上而总管已空闲，即运行结束事件丢失，账本不会重投，此时仍由重扫接手；chiefWakeLedger 为 false 时不看账本，回滚前遗留的 pending 行不挡重扫）、测试闸在跑或正在合并时也跳过。chiefGateResweepMax 整数，默认 2，范围 1–10，单位「次」：同一关口（phase、gateKind、snapshotSha）最多重扫这么多次，之后在卡片时间线与话题各写一条「已停止自动重扫」（#248 起含卡号，各只写一次）。计数与唤醒关联只在内存中，插件重载后丢失（由重扫兜底）；不新增、不修改任何持久化字段，wake_log 只多了按键删除一种写法。
 
 总管上下文预算与会话轮换（#178）：话题新增只读字段 chiefContext（列 topics.chief_context_json，TEXT NOT NULL DEFAULT '{}'，只增不改，旧行读为全 0，无需迁移）：sessionId 字符串（数字所属总管会话，'' = 无）；contextTokens 整数，单位 token，宿主自己的单次调用上下文数（run.completed / usage.updated 的 contextTokens / context_tokens；#181 起：只认这一种，大于声明窗口视为脏数据不采信；inputTokens 等是一轮所有调用之和，永不写入此字段，见 #181 chiefRotateOnWindowOverflow），每轮结束写一次，且仅当该会话仍是话题当前会话；contextLimit 整数，单位 token，宿主对该会话模型声明的窗口（/api/studio/sessions/context-length，按 sessions.get 报的 model/provider 查），0 = 取不到，此时永不轮换；contextPct 数值 0–100（一位小数），contextLimit 为 0 时为 0；updatedAt 毫秒；rotations 整数（因上下文换新会话的次数）；lastRotatedAt 毫秒（0 = 从未）；lastRotatedFrom 字符串（最近一次被归档的旧会话 id）。配置：chiefContextRotatePct 整数 0–95，默认 65，单位「%」，0 = 关闭（回滚）；chiefContextRotateTokens 整数 ≥0，默认 0（不用），单位 token，达到即轮换（仍要求有声明窗口）；chiefContextCarryMessages 整数 1–20，默认 6，携带包摘要的最近话题消息条数（每条一行 ≤160 字）。只在下一轮启动时判定，进行中的轮次绝不切换；建会话/注入/新会话首轮启动失败一律退回旧会话，话题写一行「上下文换新会话失败（…），继续使用当前会话；10 分钟后再试。」，不清话题、不动运行标记。
 
@@ -499,6 +619,24 @@ search-workspace 话题结果新增可选字段 messageSource（'hot' | 'cold'�
 - note TEXT，默认 ''，至多 500 字符：reload / aborted / rc=N。
 - created_at、updated_at INTEGER，必填，单位毫秒；resumed_at INTEGER，默认 0，单位毫秒：最近一次续结算认领时间（同卡 10 秒内只能认领一次）。
 
+总管唤醒可靠投递（#247）配置（plugin.json configSchema，均默认开，关闭即回到 #247 之前的行为）：
+- chiefWakeLedger 布尔，默认 true：唤醒账本（wake_deliveries 表，字段见下）。总管被卡片唤醒时，唤醒轮开跑或进队列前先写一行 pending；只有携带它的那一轮以带正文的助手回复结束才置 settled。空回复、读不到回复、运行结束事件丢失（插件重载）、会话 id 对不上都保持 pending。对账循环里，pending 超过 chiefWakeLedgerStaleSeconds、内存里没人在管（不在飞、不在队列、不在结算中、#179 重试不在退避）且总管空闲的行，用同一唤醒键、原唤醒正文重新投递一次，话题与卡片时间线各写一条「总管唤醒未落地（<原因>；<为什么>），已自动重新投递（唤醒重投第 n/3 次）。」；最多投递 4 次（含 #179 重试），超过 24 小时或次数用完各写一条说明后置 abandoned；同一键 10 秒内只认领一次重投，被不满 10 秒的重载打断的那次退还次数。卡片已离开唤醒时的阶段/关口则直接作废（superseded，不提示）。同一开关下：唤醒轮失败换模型重试时重放唤醒正文（不再重放旧的人类消息）；chat.run.stopped 且没人要求停止（用户停止、插队发送、置顶、轮询守卫、循环守卫都会记下停止意图）的唤醒轮不清重试计数，账本保持 pending，并在话题与卡片时间线写「唤醒未完成（会话被停止…）：唤醒已交回唤醒账本，总管空闲约 90 秒后自动重新投递。」；用户发消息、message_todo、startBuild 视为人工接手，相关 pending 行置 abandoned（按 run.identity 的 user_id/profile 分区查询）。停止意图保留 5 分钟、被下一个 stopped 事件取走；用户停止时插件不知道有回合在跑（话题非运行、无启动中、会话活动非运行）记下的意图，在下一个总管回合开跑时作废（#249），停在跑回合的意图不受影响。false = 回滚：不写行、不重投、换模型重放最后一条人类消息、任何停止都结束唤醒。
+- chiefEmptyReplyResumeMax 整数 0–5，默认 2，单位「次/话题」：总管一轮正常结束但没有回复（转录末尾是工具结果或空的助手消息）时自动续跑，第 1 次等 20 秒、之后每次等 90 秒（走话题队列，不阻塞当前对账），本轮携带的唤醒随续跑一起带上、账本保持 pending。计数独立于 announce/只读续跑（不占 chief_idle_json 的 resumes），只在内存，有回复或用户发消息即清零；人工接手（用户发消息；message_todo / startBuild 且续跑携带的唤醒都属于该卡）时，还在队列里等待的那条续跑提示按插件入队时记下的队列项 id 删除，不再投给总管，其他队列项不动（#249，只在内存记 id，重载后不追删）；空转熔断（#105）已触发时不续跑。每次续跑话题与卡片时间线各写一条「#N 总管模型返回了空回复（<模型>），本轮没有结论：20 秒后自动续跑（空回复续跑第 1/2 次）。」；用完后只写一次「…已自动续跑 2 次仍没有结论，停止自动续跑，需要人工介入：发「继续」重试，或在设置里换总管模型。」并把账本行置 abandoned。0 = 回滚：只写原来的被动提示。
+- chiefWakeLedgerStaleSeconds 整数 30–600，默认 90，单位秒（越界取边界）：账本行自最近一次投递起保持 pending 多久后才允许对账重投。
+
+唤醒账本表 wake_deliveries（#247，新增表，CREATE TABLE IF NOT EXISTS，索引 (user_id, profile, state)，不改任何旧表；与 wake_log 分工：wake_log 是「这次唤醒发过没有」的去重键，本表是「这次唤醒有没有落地成一次有结论的回合」；settled/abandoned 行 7 天后清理，pending 行不清理）：
+- wake_key TEXT 主键，必填：唤醒键（与 wake_log 同一个键）。
+- todo_id、topic_id TEXT，必填：卡片与被唤醒的话题。
+- user_id、profile TEXT，必填：run.identity 分区。
+- session_id TEXT，默认 ''：最近一次投递所在总管会话。写行时（直接开跑与进队列都一样）取话题当时的 topic.chiefSessionId（话题还没有总管会话时为 ''）；排队的唤醒被队列送出开跑后，再改写为送出时话题的总管会话（markWakeDeliveriesLaunched）。
+- reason TEXT，默认 ''：唤醒原因（review_approved、merged、gate_resweep…）。
+- phase、gate_kind TEXT，默认 ''：唤醒时卡片的阶段与关口；卡片离开即作废。
+- wake_text TEXT，默认 ''：唤醒正文（不含近况摘要），用于换模型重放与重投。
+- attempt INTEGER，默认 1：已投递次数（含 #179 重试与账本重投），达到 4 即停止。
+- state TEXT，默认 'pending'：pending / settled / abandoned。
+- created_at、launched_at INTEGER，必填，单位毫秒：首次写入 / 最近一次投递；settled_at INTEGER，默认 0，单位毫秒；resumed_at INTEGER，默认 0，单位毫秒：最近一次重投认领时间（同键 10 秒内只认领一次）。
+- note TEXT，默认 ''，至多 300 字符：结论或去向（replied、replied-reconciled、stopped、empty-reply n/m、empty-reply-exhausted、failed: …、failover: …、failed-3x: …、stopped: <意图>、tools-missing、person-took-over、superseded、expired、attempts-used-up、card-gone、topic-gone、topic-archived、no-chief-session）。
+
 「这条回复还在同步」自动重试与取证（#182）：
 - plugin.json configSchema heldReplyRetrySchedule 布尔，默认 true：回复暂存期间页面在回合结束后 2.5/6/10/15/22/30/40/55/70/85 秒各同步一次（不带 deep），一次只跑一个，首个「已保存」即停；快照未应用（applied=false）或出错按未解决处理继续下一档。false = 回滚到旧的 2.5 秒、6 秒两次。页面在第一次出现暂存回复时从 get-held-reply-trace 读一次（挂载时不发），读不到按 true。8 秒显示「还在同步」、90 秒转 unmatched 的阈值不变，服务端同步链路不变。
 - 同轮次兜底：严格匹配留下尾巴时，本轮（宿主 id 大于回合边界，否则 createdAt ≥ startedAt−5 秒）任一 Chief 消息与剩余流式文本归一化（去 Markdown 标记与空白）后满足其一即视为已保存：字符二元组 Dice 相似度 ≥ 0.9；是流式文本前缀、≥ 400 字符且有截断证据（原文 ≥ 20000 字符即宿主截断长度，或 ≥ 归一化流式文本的 50%；已保存的过程说明只是开头、远不到一半，不算，未保存的答复仍显示为「还在同步」）；长度 ≥ 流式的 90% 且首尾各 60 字符一致。严格匹配漏掉的消息三条都试；严格匹配到的最后一条只认前缀那条（避免「长过程说明 + 未保存的短结论」被相似度吞掉）。本轮没有任何新 Chief 消息时仍为 missing-on-server。
@@ -520,3 +658,20 @@ search-workspace 话题结果新增可选字段 messageSource（'hot' | 'cold'�
 审查运行失败自动重派（AUTO 少人工干预）配置（plugin.json configSchema）。编排器创建时读一次；只多一个可选的 todos.evidence 键，不加列、不改表、无需迁移：
 - reviewFailAutoRetry 布尔，默认 true：AUTO 话题里独立审查的运行失败（会话异常结束，结论为 review_failed，没有人读过代码；被停止的审查、卡上有未答复问题时不算）时，平台自动重派一次独立审查，卡回到 reviewing，不唤醒总管。连续第二次失败照旧停在用户关口（gateKind review_failed）。重派发不出去时把这一次机会还回去，卡停在用户关口并写一条时间线。false = 回滚：首次失败直接进用户关口、不写 reviewFailRetries、不派发、不写这条规则的时间线。
 - todos.evidence.reviewFailRetries 整数，可选，缺省 = 0，范围 0–1，单位「次」（上限固定为 1，不可配）：这张卡在当前这串连续失败里已自动重派过几次审查。审查给出结论（通过或需修改）时清零；连续失败停在用户关口的卡保持 1，之后人工或总管重派的审查再失败不会再自动重派。
+
+## `list-card-skills`（#240，只读）
+
+入参 `listCardSkillsInput`：`todoId`（字符串，必填，1–120 字符）。按 `run.identity` 分区，卡不存在或属于别的用户 / profile 时报 `Todo not found`。
+
+| 字段 | 类型 | 必填 | 默认 | 含义 |
+| --- | --- | --- | --- | --- |
+| `todoId` | string | 是 | — | 请求的卡片 ID。 |
+| `worktreePath` | string | 是 | `''` | 卡片上记录的工作树路径；从未建过或已清空时为 `''`。 |
+| `worktreePresent` | boolean | 是 | — | 路径非空且是存在的目录时为 `true`。`false` = 没有工作树（从未创建，或合并 / 清理后已删除），此时 `skills` 为 `[]`，含义是「无法列出」，不是「没有技能」。 |
+| `skills` | array（≤200） | 是 | `[]` | 工作树 `.agents/skills/<dir>/SKILL.md` 的技能，按目录名排序；扫描规则同 #235 `listWorktreeSkills`（只读前 4 KB 的 frontmatter，不安全的名字与越出工作树的路径跳过）。 |
+| `skills[].dir` | string | 是 | — | `.agents/skills/` 下的目录名。 |
+| `skills[].name` | string | 是 | 目录名 | frontmatter 的 `name`，缺省为目录名。 |
+| `skills[].description` | string | 是 | `''` | frontmatter 的 `description`。 |
+| `skills[].path` | string | 是 | — | 相对工作树的路径 `.agents/skills/<dir>/SKILL.md`。 |
+
+兼容：新增 RPC，不写任何数据，无迁移。

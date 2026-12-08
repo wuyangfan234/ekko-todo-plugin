@@ -5,6 +5,8 @@
  * when a hard budget is broken. The fixture is a fixed, realistic stub (one owned project, four agents, eight
  * active cards, a brief, three memories, a short host-memory excerpt); a real board renders more data lines,
  * so the budgets are measured on this fixture, never on a live database. See docs/CHIEF-PROMPT-MAP.md.
+ * #246: prints two budget groups (STATIC = the eight fixed sections, TOTAL with and without a real-format Chief
+ * token line); `--json` prints the same as JSON.
  */
 import { pathToFileURL } from 'node:url'
 import { buildChiefInstructions } from '../src/server/prompts.mjs'
@@ -13,11 +15,21 @@ import { buildChiefInstructions } from '../src/server/prompts.mjs'
 export const CHIEF_SECTION_ORDER = ['ROLE', 'LOOP', 'READ', 'OBSERVE', 'RECORD', 'SCOPE', 'GUARD', 'TOOLS', 'DATA']
 
 /** Hard budgets (asserted here and in tests/t175-chief-prompt-architecture.test.mjs). TOOLS was 3,200; the
- * READ section (≤250) added later was taken out of it, so the total stays 10,500. */
-export const CHIEF_HARD_BUDGETS = { totalMax: 10500, toolsMax: 2950, loopObserveMin: 1600 }
+ * READ section (≤250) added later was taken out of it, so the total stayed 10,500. #238 trimmed the wording
+ * (fixture total 10,428 → 9,408, TOOLS 2,947 → 2,541, READ 250 → 101) and tightened the budgets to match.
+ * #246 split the model in two: `staticMax` caps the eight fixed sections (ROLE … TOOLS; DATA excluded, it grows
+ * with projects, cards and memories), `totalMax` caps the whole prompt. Static 6,865 → 6,486 after the second trim;
+ * staticMax 6,520 keeps the trim locked (34 to spare: a new rule of 50 characters needs a trim elsewhere or an
+ * explicit raise of this number). totalMax 10,800 = staticMax + the fixture DATA with a real Chief token line
+ * (2,364) + the longest SCOPE branch over the fixture's (+942, first card binds) + ~970 for a larger board.
+ * toolsMax and loopObserveMin are unchanged. */
+export const CHIEF_HARD_BUDGETS = { staticMax: 6520, totalMax: 10800, toolsMax: 2650, loopObserveMin: 1600 }
+
+/** The eight fixed sections whose sum `staticMax` caps (every section but DATA). */
+export const CHIEF_STATIC_SECTIONS = CHIEF_SECTION_ORDER.filter(name => name !== 'DATA')
 
 /** Per-section targets from the #175 spec (characters, measured on the fixture). */
-export const CHIEF_SECTION_TARGETS = { ROLE: 300, LOOP: 1800, READ: 250, OBSERVE: 900, RECORD: 900, SCOPE: 800, GUARD: 900, TOOLS: 2950 }
+export const CHIEF_SECTION_TARGETS = { ROLE: 300, LOOP: 1800, READ: 150, OBSERVE: 900, RECORD: 900, SCOPE: 800, GUARD: 900, TOOLS: 2650 }
 
 const CHIEF_SYSTEM_PROMPT = '你是 Ekko ToDo 的大总管，作为用户跨项目的统一编排入口。负责拆解目标、在隔离 Git Worktree 中调度开发 Agent 执行、安排跨引擎独立审查，并可在授权范围内管理 Agent 配置、主备模型链、总管章程与持久记忆；仅在真正需要人工决策或部署红线处暂停询问用户。'
 
@@ -89,6 +101,11 @@ export function splitChiefSections(text) {
     .map(s => ({ name: s.name, text: s.lines.join('\n'), chars: s.lines.join('\n').length }))
 }
 
+/** Sum of the eight fixed sections (DATA excluded) of a rendered prompt. */
+export function chiefStaticChars(text) {
+  return splitChiefSections(text).filter(s => CHIEF_STATIC_SECTIONS.includes(s.name)).reduce((n, s) => n + s.chars, 0)
+}
+
 /** Hard budget check: returns a list of failures ('' entries never appear). */
 export function checkChiefPromptBudget(text) {
   const sections = splitChiefSections(text)
@@ -96,23 +113,46 @@ export function checkChiefPromptBudget(text) {
   const failures = []
   const names = sections.map(s => s.name)
   if (names.join(',') !== CHIEF_SECTION_ORDER.join(',')) failures.push(`section order ${names.join(',')} ≠ ${CHIEF_SECTION_ORDER.join(',')}`)
+  const staticChars = CHIEF_STATIC_SECTIONS.reduce((n, name) => n + size(name), 0)
+  if (staticChars > CHIEF_HARD_BUDGETS.staticMax) failures.push(`static ${staticChars} > ${CHIEF_HARD_BUDGETS.staticMax}`)
   if (text.length > CHIEF_HARD_BUDGETS.totalMax) failures.push(`total ${text.length} > ${CHIEF_HARD_BUDGETS.totalMax}`)
   if (size('TOOLS') > CHIEF_HARD_BUDGETS.toolsMax) failures.push(`TOOLS ${size('TOOLS')} > ${CHIEF_HARD_BUDGETS.toolsMax}`)
   if (size('LOOP') + size('OBSERVE') < CHIEF_HARD_BUDGETS.loopObserveMin) failures.push(`LOOP+OBSERVE ${size('LOOP') + size('OBSERVE')} < ${CHIEF_HARD_BUDGETS.loopObserveMin}`)
   return failures
 }
 
+/** A real-format Chief memory token for the fixture topic (mat.<topicId>.<32 hex>), as a launch sends it. */
+export function chiefFixtureToken(topicId = chiefPromptFixture().topic.id) {
+  return `mat.${topicId}.${'0123456789abcdef'.repeat(2)}`
+}
+
 function main() {
+  const json = process.argv.includes('--json')
   const text = buildChiefInstructions(chiefPromptFixture())
+  const withToken = buildChiefInstructions(chiefPromptFixture({ memoryToken: chiefFixtureToken() }))
   const sections = splitChiefSections(text)
+  const staticChars = chiefStaticChars(text)
+  const failures = [...checkChiefPromptBudget(text), ...checkChiefPromptBudget(withToken).map(f => `with token: ${f}`)]
+  if (json) {
+    console.log(JSON.stringify({
+      sections: Object.fromEntries(sections.map(s => [s.name, s.chars])),
+      static: { chars: staticChars, max: CHIEF_HARD_BUDGETS.staticMax },
+      total: { chars: text.length, withToken: withToken.length, max: CHIEF_HARD_BUDGETS.totalMax, marginWithToken: CHIEF_HARD_BUDGETS.totalMax - withToken.length },
+      budgets: CHIEF_HARD_BUDGETS, failures,
+    }, null, 2))
+    if (failures.length) process.exitCode = 1
+    return
+  }
   const rows = sections.map(s => {
     const target = CHIEF_SECTION_TARGETS[s.name]
     return `${s.name.padEnd(12)} ${String(s.chars).padStart(6)}  ${target ? `≤${target}${s.chars > target ? '  (over target)' : ''}` : ''}`
   })
-  console.log(`section      chars  target\n${rows.join('\n')}\n${'TOTAL'.padEnd(12)} ${String(text.length).padStart(6)}  ≤${CHIEF_HARD_BUDGETS.totalMax}`)
+  console.log(`section      chars  target\n${rows.join('\n')}`)
+  console.log(`${'STATIC'.padEnd(12)} ${String(staticChars).padStart(6)}  ≤${CHIEF_HARD_BUDGETS.staticMax}  (eight fixed sections, DATA excluded)`)
+  console.log(`${'TOTAL'.padEnd(12)} ${String(text.length).padStart(6)}  ≤${CHIEF_HARD_BUDGETS.totalMax}`)
+  console.log(`${'TOTAL+TOKEN'.padEnd(12)} ${String(withToken.length).padStart(6)}  ≤${CHIEF_HARD_BUDGETS.totalMax}  (real-format Chief token line; margin ${CHIEF_HARD_BUDGETS.totalMax - withToken.length})`)
   const loopObserve = sections.filter(s => s.name === 'LOOP' || s.name === 'OBSERVE').reduce((n, s) => n + s.chars, 0)
   console.log(`LOOP+OBSERVE ${String(loopObserve).padStart(6)}  ≥${CHIEF_HARD_BUDGETS.loopObserveMin}`)
-  const failures = checkChiefPromptBudget(text)
   if (failures.length) {
     console.error(`FAIL: ${failures.join('; ')}`)
     process.exitCode = 1

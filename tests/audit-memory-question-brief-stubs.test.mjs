@@ -51,8 +51,10 @@ test('audit#11 r4: two 1.2 MB memories saved through manage_memory are capped an
     const props = tools.get('manage_memory').inputSchema.properties
     assert.equal(props.content.maxLength, 4000)
     assert.equal(props.title.maxLength, 160)
+    // #241: the call comes from a Chief (its turn's memory token).
+    const memory_token = db.issueMemoryToken(1, 'default', 'chief', db.createTopic(1, 'default', { title: 'chief' }).id)
     for (let i = 0; i < 2; i += 1) {
-      const res = await tools.get('manage_memory').execute({ action: 'upsert', title: `M${i} ${'题'.repeat(500)}`, content: `HEAD ${'忆'.repeat(1_200_000)}` }, run)
+      const res = await tools.get('manage_memory').execute({ action: 'upsert', title: `M${i} ${'题'.repeat(500)}`, content: `HEAD ${'忆'.repeat(1_200_000)}`, memory_token }, run)
       assert.equal(res.ok, true)
     }
     const rows = ctx.rawRead(raw => raw.prepare('SELECT title, content FROM memories').all())

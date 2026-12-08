@@ -333,15 +333,16 @@ test('C: the Chief run is launched with the effort cap (default medium) and the 
 
 test('C: the prompt states the dispatcher contract and the runtime enforcement', () => {
   const text = buildChiefInstructions({ settings: { chiefStrictOrchestration: true }, agents: [], projects: [], activeTodos: [], memories: [], chiefAgent: {}, topic: {} })
-  assert.match(text, /YOU ARE A DISPATCHER, NOT A WORKER/)
+  assert.match(text, /你是派工者，不是执行者/)
   assert.match(text, /改动执行会被提醒/)
   assert.match(text, /读的自由/)
   assert.doesNotMatch(text, /not even for a read-only command|every violation is reported|Every such call is shown to the user/)
   assert.doesNotMatch(text, /stops your turn|cuts a turn/)
-  assert.match(text, /as soon as you can state the user's goal and how to verify it is done/)
-  assert.match(text, /Keep reasoning short/)
+  assert.match(text, /能说清目标与验收方式，就 create_todo 并 run_build/)
+  assert.match(text, /实现细节写进 spec 交给 Worker/)
+  assert.doesNotMatch(text, /IRON LAW|Keep reasoning short/, '#238 R1/R3')
   const loose = buildChiefInstructions({ settings: { chiefStrictOrchestration: false }, agents: [], projects: [], activeTodos: [], memories: [], chiefAgent: {}, topic: {} })
-  assert.doesNotMatch(loose, /DISPATCHER, NOT A WORKER/)
+  assert.doesNotMatch(loose, /你是派工者/)
 })
 
 test('C: settings contract accepts the two new fields', () => {
