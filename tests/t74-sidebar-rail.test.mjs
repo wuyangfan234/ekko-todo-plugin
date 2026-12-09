@@ -173,14 +173,21 @@ test('Todo #74 (e): every entry stays reachable on the rail (one data-testid eac
   assert.match(sidebar, /delayDuration=\{200\}/)
 })
 
-test('Todo #74 (f): folded board lanes show a dot and a count, never vertical text', () => {
+// Todo 255 (board visual pass, the user's request to follow the reference kanban) supersedes the #74 "never vertical
+// text" ruling: a folded lane now shows dot + vertical name + count so it is readable without hovering. The old
+// #74 element (.ot-lane-vertical-title) stays gone; the name is a new aria-hidden span, the accessible name is still
+// on the unfold button, and the count is still the tabular rail count.
+test('Todo #74 (f) / Todo 255: folded board lanes show a dot, the lane name set vertically, and a count', () => {
   const board = read('../src/client/components/KanbanBoard.jsx')
-  assert.doesNotMatch(board, /ot-lane-vertical-title/, 'no vertical title element')
+  assert.doesNotMatch(board, /ot-lane-vertical-title/, 'the old #74 vertical title element stays gone')
   const folded = /className="ot-lane ot-lane--collapsed"[\s\S]*?<\/div>/.exec(board)
   assert.ok(folded, 'folded lane container')
   assert.match(folded[0], /aria-label=\{`[^`]*\$\{col\.label\}[^`]*`\}/, 'name goes to unfold button aria-label')
   assert.match(folded[0], /className="ot-lane-count ot-lane-rail-count"/, 'count is rendered')
   assert.match(folded[0], /ot-dot ot-dot--\$\{col\.dot\}/, 'status dot is rendered')
+  assert.match(folded[0], /<span className="ot-lane-rail-title" aria-hidden="true">\{col\.label\}<\/span>/, 'lane name is rendered, hidden from AT (the button carries it)')
+  assert.ok(folded[0].indexOf('ot-dot ot-dot--') < folded[0].indexOf('ot-lane-rail-title') && folded[0].indexOf('ot-lane-rail-title') < folded[0].indexOf('ot-lane-rail-count'), 'order: dot, name, count')
+  assert.match(cssCode, /\.ot-lane-rail-title \{[^}]*writing-mode: vertical-rl/, 'the name is set vertically')
   assert.doesNotMatch(cssCode, /\.ot-lane-vertical-title/, 'vertical title CSS is gone')
   assert.match(cssCode, /\.ot-lane-rail-count \{[^}]*font-variant-numeric: tabular-nums/)
 })

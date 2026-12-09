@@ -291,7 +291,16 @@ test('Todo #99 styles: tokens mirror motion.js, only shadow / colour transitions
     }
   }
   assert.match(sectionCode, /@keyframes otConfettiY/)
-  assert.doesNotMatch(sectionCode, /writing-mode/, 'no vertical text')
+  // Todo 255 (board visual pass, the user's request to follow the reference kanban) supersedes the "no vertical text"
+  // ruling, as in tests/t74-sidebar-rail (f): a folded lane shows its name set vertically. The rule is now positive and
+  // file-wide, so it cannot be dodged by where a rule sits: writing-mode appears exactly once in the whole stylesheet,
+  // on .ot-lane-rail-title (the folded rail's name); this section and every open lane head stay horizontal.
+  const fullCode = stripComments(css)
+  const vertical = [...fullCode.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m => /writing-mode/.test(m[2])).map(m => [m[1].trim(), m[2]])
+  assert.deepEqual(vertical.map(v => v[0]), ['.ot-lane-rail-title'], 'writing-mode only on the folded rail name')
+  assert.match(vertical[0][1], /writing-mode: vertical-rl/)
+  assert.equal((fullCode.match(/writing-mode/g) || []).length, 1, 'exactly one writing-mode in the stylesheet')
+  assert.doesNotMatch(sectionCode, /writing-mode/, 'no vertical text in this section')
 
   // Lane head sits on the lane surface, one step below the card surface.
   assert.equal(decls('.ot-lane-head').background, 'var(--ot-bg-1)')

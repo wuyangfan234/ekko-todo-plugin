@@ -283,19 +283,19 @@ export function TodoDrawer({ todo: snapTodo, todoId = '', project: propProject, 
                     <span>返回</span>
                   </button>
                   <div className="ot-task-head-info">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 4, flexWrap: 'wrap' }}>
+                    <div className="ot-task-head-meta">
                       <ProjectAvatar project={project} size={18} title={getProjectLabel(project)} />
-                      {project && <span style={{ fontSize: 'var(--ot-fs-xs)', fontWeight: 500, color: 'var(--ot-text-2)' }}>{getProjectLabel(project)}</span>}
-                      <span style={{ fontFamily: 'var(--ot-mono)', fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-text-2)' }}>#{todo.number}</span>
+                      {project && <span className="ot-task-head-project">{getProjectLabel(project)}</span>}
+                      <span className="ot-task-head-num">#{todo.number}</span>
                       <span className={`ot-tag ot-tag--${todo.phase === 'failed' ? 'bug' : (todo.kind || 'feature')}`}>
                         {todo.phase === 'failed' ? '失败' : (KIND_LABEL[todo.kind] || todo.kind || '功能')}
                       </span>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}>
+                      <span className="ot-task-head-agent">
                         {assignedAgent && <AgentAvatar agent={assignedAgent} size={15} />}
                         <span>{assignedAgent?.name || ''}{assignedAgent ? ' · ' : ''}{ENGINE_LABEL[todo.engine] || todo.engine}</span>
                       </span>
                       {project?.githubRepo && (
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)', fontFamily: 'var(--ot-mono)' }}>
+                        <span className="ot-task-head-repo">
                           <GithubLogo size={11} />
                           {project.githubRepo}
                         </span>

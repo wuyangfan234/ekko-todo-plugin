@@ -1354,6 +1354,7 @@ export const KanbanBoard = memo(function KanbanBoard({
                     <CaretRight size={12} weight="bold" />
                   </button>
                   <span className={`ot-dot ot-dot--${col.dot} ${hasRunningInLane ? 'is-pulsing' : ''}`} />
+                  <span className="ot-lane-rail-title" aria-hidden="true">{col.label}</span>
                   <span className="ot-lane-count ot-lane-rail-count" data-testid={`lane-count-${col.id}`} title={railCountTitle} aria-label={railCountTitle}>{totalInLane}</span>
                 </div>
               )

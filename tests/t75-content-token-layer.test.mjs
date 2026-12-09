@@ -137,10 +137,13 @@ test('Todo #79 (b): board lanes are bg-1 wells, cards are bg-2 with bg-3 hover, 
   assert.equal(lastDecl('.ot-lane', 'background'), 'var(--ot-bg-1)')
   assert.equal(lastDecl('.ot-lane', 'border-radius'), 'var(--ot-r-lane)')
   assert.equal(lastDecl('.ot-lane', 'border-color'), 'transparent', 'lanes carry no outline (cards keep the only edge)')
-  assert.equal(lastDecl('.ot-card', 'background'), 'var(--ot-bg-2)')
+  // Todo 255 (board visual pass after the reference kanban) moves the card onto --ot-card-surface: it is still bg-2 /
+  // bg-3 hover in the dark scheme (locked in tests/t255-board-visual), and the canvas white in light so the card sits
+  // solid on the grey well. Vertical padding grows 8px -> 10px; the horizontal step stays --ot-sp-3.
+  assert.equal(lastDecl('.ot-card', 'background'), 'var(--ot-card-surface)')
   assert.equal(lastDecl('.ot-card', 'border-radius'), 'var(--ot-r-card)')
-  assert.equal(lastDecl('.ot-card', 'padding'), 'var(--ot-sp-2) var(--ot-sp-3)')
-  assert.equal(lastDecl('.ot-card:hover', 'background'), 'var(--ot-bg-3)')
+  assert.equal(lastDecl('.ot-card', 'padding'), '10px var(--ot-sp-3)')
+  assert.equal(lastDecl('.ot-card:hover', 'background'), 'var(--ot-card-surface-hover)')
   assert.match(lastDecl('.ot-card', 'transition'), /var\(--ot-dur-shell\) var\(--ot-ease-shell\)/)
   assert.equal(lastDecl('.ot-lane-body', 'gap'), 'var(--ot-sp-2)')
 })
@@ -156,12 +159,13 @@ test('Todo #79 (c): card #ID sits at the end of the title row; footer is one row
   assert.equal(lastDecl('.ot-card-row1 .ot-card-num', 'color'), 'var(--ot-meta)')
 })
 
-test('Todo #79 (d): task drawer — bg-1 surface, bg-2 blocks, --ot-line tab rule, r-card tabs, shell-motion open/close', () => {
-  assert.equal(lastDecl('.ot-drawer', 'background'), 'var(--ot-bg-1)')
+test('Todo #79 (d): task drawer — card-surface panel, well blocks (Todo 256), --ot-line tab rule, r-card tabs, shell-motion open/close', () => {
+  // Todo 256 replaces the bg-1 panel / bg-2 blocks pair with the board pair from Todo 255: card-surface panel, well blocks.
+  assert.equal(lastDecl('.ot-drawer', 'background'), 'var(--ot-card-surface)')
   assert.equal(lastDecl('.ot-drawer--left', 'background'), 'var(--ek-nav-bg)', 'the sidebar drawer keeps its own nav surface')
   assert.match(lastDecl('.ot-tabs-list', 'border-bottom'), /var\(--ot-line\)/)
   assert.equal(lastDecl('.ot-tabs-trigger', 'border-radius'), 'var(--ot-r-card) var(--ot-r-card) 0 0')
-  assert.equal(lastDecl('.ot-drawer .ot-pre', 'background'), 'var(--ot-bg-2)')
+  assert.equal(lastDecl('.ot-drawer .ot-pre', 'background'), 'var(--ot-well)')
   assert.equal(lastDecl('.ot-drawer .ot-setting-card', 'border-radius'), 'var(--ot-r-card)')
   assert.match(lastDecl('.ot-drawer--task[data-state="open"]', 'animation'), /ot-drawer-in var\(--ot-dur-shell\) var\(--ot-ease-shell\)/)
   assert.match(lastDecl('.ot-drawer--task[data-state="closed"]', 'animation'), /ot-drawer-out var\(--ot-dur-shell\) var\(--ot-ease-shell\)/)

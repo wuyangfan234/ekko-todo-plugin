@@ -65,6 +65,15 @@
   --ot-dur-card-land: 820ms;
   --ot-ease-card: cubic-bezier(0.22, 1, 0.36, 1);
   --ot-card-shadow-rest: var(--ek-ring);
+  /* Todo 255: board card surface. Light: a white card on the grey lane well; dark keeps the raised step. */
+  --ot-card-surface: var(--ot-canvas);
+  --ot-card-surface-hover: var(--ot-canvas);
+  --ot-lane-head-h: 38px;
+  /* Todo 256: task drawer as a floating panel. Gap to the viewport edge, corner radius (same as board cards), and the
+     prose measure of spec / plan / deliverable text (about 38 CJK characters per line). */
+  --ot-drawer-inset: 12px;
+  --ot-drawer-radius: var(--ot-r-card);
+  --ot-drawer-measure: 38em;
   --ot-card-shadow-hover: var(--ek-ring), 0 1px 2px color-mix(in srgb, var(--ot-shadow-ink) 6%, transparent), 0 10px 22px -10px color-mix(in srgb, var(--ot-shadow-ink) 22%, transparent);
   --ot-card-shadow-press: var(--ek-ring), 0 1px 2px color-mix(in srgb, var(--ot-shadow-ink) 8%, transparent);
   --ot-card-shadow-drag: var(--ek-ring-strong), 0 2px 4px color-mix(in srgb, var(--ot-shadow-ink) 8%, transparent), 0 18px 36px -12px color-mix(in srgb, var(--ot-shadow-ink) 30%, transparent);
@@ -289,6 +298,8 @@
   --ot-elev-2: 0 6px 20px color-mix(in srgb, var(--ot-shadow-ink) 40%, transparent);
   --ot-elev-3: 0 16px 40px color-mix(in srgb, var(--ot-shadow-ink) 50%, transparent);
   --ot-elev-float: 0 8px 24px color-mix(in srgb, var(--ot-shadow-ink) 45%, transparent);
+  --ot-card-surface: var(--ot-bg-2);
+  --ot-card-surface-hover: var(--ot-bg-3);
   --ot-card-shadow-hover: var(--ek-ring), 0 1px 2px color-mix(in srgb, var(--ot-shadow-ink) 30%, transparent), 0 12px 26px -10px color-mix(in srgb, var(--ot-shadow-ink) 60%, transparent);
   --ot-card-shadow-press: var(--ek-ring), 0 1px 2px color-mix(in srgb, var(--ot-shadow-ink) 36%, transparent);
   --ot-card-shadow-drag: var(--ek-ring-strong), 0 2px 4px color-mix(in srgb, var(--ot-shadow-ink) 36%, transparent), 0 20px 40px -12px color-mix(in srgb, var(--ot-shadow-ink) 72%, transparent);
@@ -580,7 +591,8 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 }
 .ot-new-topic-btn:hover { background: var(--ot-subtle); }
 .ot-left-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; padding: 10px 8px; display: flex; flex-direction: column; gap: 14px; }
-.ot-nav-group-head { display: flex; align-items: center; justify-content: space-between; padding: 0 6px 2px; font-size: var(--ot-fs-xs); font-weight: 500; color: var(--ot-muted); }
+/* Todo 256: group label text starts on the same 8px line as the item labels below it (was 6px), with 4px to the list. */
+.ot-nav-group-head { display: flex; align-items: center; justify-content: space-between; padding: 0 8px 4px; font-size: var(--ot-fs-xs); font-weight: 500; color: var(--ot-muted); }
 .ot-nav-group-head > button { min-height: 32px; }
 .ot-nav-list { display: flex; flex-direction: column; gap: 2px; }
 .ot-nav-item {
@@ -1164,14 +1176,18 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-card:hover { border-color: var(--ot-border); background: var(--ot-card-hover); box-shadow: var(--ot-shadow-sm); }
 .ot-card.is-selected { border-color: var(--ek-brand); box-shadow: 0 0 0 1px var(--ek-brand); }
 
-/* Phase-specific semantic card treatments (calm outer edge, decisive left accent + status pill) */
-.ot-card--doing { border-left: 3px solid var(--ek-brand); }
-.ot-card--reviewing { border-left: 3px solid var(--ek-wisteria); }
-.ot-card--human { border-left: 3px solid var(--ek-ochre); }
-.ot-card--ready { border-left: 3px solid var(--ek-sage); }
-.ot-card--chief { border-left: 3px solid var(--ek-wisteria); }
-.ot-card--failed { border-left: 3px solid var(--ek-brick); }
-.ot-card--done { border-left: 3px solid color-mix(in srgb, var(--ek-sage) 55%, var(--ot-border)); }
+/* Phase-specific semantic card treatments (calm outer edge, decisive left accent + status pill).
+   Todo 255: the accent is a short inset bar (.ot-card::before) instead of a full-height 3px border, so the card
+   keeps one even 1px ring like the reference board; the colour per tone is unchanged. */
+.ot-card[class*="ot-card--"] { border-left-color: transparent; }
+.ot-card::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: var(--ot-card-accent, transparent); pointer-events: none; }
+.ot-card--doing { --ot-card-accent: var(--ek-brand); }
+.ot-card--reviewing { --ot-card-accent: var(--ek-wisteria); }
+.ot-card--human { --ot-card-accent: var(--ek-ochre); }
+.ot-card--ready { --ot-card-accent: var(--ek-sage); }
+.ot-card--chief { --ot-card-accent: var(--ek-wisteria); }
+.ot-card--failed { --ot-card-accent: var(--ek-brick); }
+.ot-card--done { --ot-card-accent: color-mix(in srgb, var(--ek-sage) 55%, var(--ot-border)); }
 .ot-card--done:hover { opacity: 1; }
 
 /* Running top luminous progress sweep (crisp 3px track with glowing core) */
@@ -1313,7 +1329,10 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
 .ot-popover { width: 228px; background: var(--ot-card); border: 1px solid var(--ot-border); border-radius: 10px; padding: 10px; box-shadow: var(--ot-shadow-lg); display: flex; flex-direction: column; gap: 8px; z-index: 60; }
 .ot-popover-row { display: flex; align-items: center; justify-content: space-between; font-size: var(--ot-fs-sm); padding: 4px 2px; }
 .ot-overlay { position: fixed; inset: 0; background: var(--ot-scrim); z-index: 50; }
-.ot-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(650px, 94vw); background: var(--ot-bg-1); border-left: 1px solid var(--ot-border); display: flex; flex-direction: column; z-index: 55; box-shadow: var(--ot-shadow-lg); }
+.ot-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(650px, 94vw); background: var(--ot-card-surface); border-left: 1px solid var(--ot-border); display: flex; flex-direction: column; z-index: 55; box-shadow: var(--ot-shadow-lg); }
+/* Todo 256: the task drawer floats like a board card over the scrim (inset on three sides, rounded, 1px line on every
+   edge) instead of a square full-height strip. Phones (<= 780px) go back to an edge-to-edge sheet, see the phone block. */
+.ot-drawer--task { top: var(--ot-drawer-inset); right: var(--ot-drawer-inset); bottom: var(--ot-drawer-inset); border: 1px solid var(--ot-line); border-radius: var(--ot-drawer-radius); overflow: hidden; }
 .ot-drawer--left { left: 0; right: auto; top: 0; bottom: 0; height: 100vh; width: min(280px, 84vw); border-left: 0; border-right: 1px solid var(--ot-border); box-shadow: var(--ot-shadow-lg); background: var(--ek-nav-bg); }
 .ot-modal { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(720px, 94vw); max-height: 88vh; background: var(--ot-canvas); border: 1px solid var(--ot-border); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; z-index: 55; box-shadow: var(--ot-shadow-lg); }
 .ot-modal--xl { width: min(880px, 95vw); height: min(720px, 88vh); }
@@ -2236,6 +2255,9 @@ body button:focus-visible, body input:focus-visible, body textarea:focus-visible
     max-width: 100vw !important;
     height: 100dvh !important;
     border-left: 0 !important;
+    /* Todo 256: the desktop floating panel (inset + radius + 1px edge) is undone on phones: full screen, no gap. */
+    border: 0 !important;
+    border-radius: 0 !important;
   }
   .ot-decision-modal {
     inset: 0 !important;
@@ -4026,14 +4048,17 @@ body input:focus, body textarea:focus, body select:focus {
   border-bottom-color: transparent;
   border-radius: var(--ot-r-card);
   box-shadow: var(--ek-elev-1);
-  background: var(--ot-bg-2);
-  padding: var(--ot-sp-2) var(--ot-sp-3);
+  background: var(--ot-card-surface);
+  padding: 10px var(--ot-sp-3);
+  gap: 6px;
   transition: box-shadow var(--ot-dur-shell) var(--ot-ease-shell), transform var(--ot-dur-shell) var(--ot-ease-shell), background-color var(--ot-dur-shell) var(--ot-ease-shell), opacity var(--ot-dur-shell) var(--ot-ease-shell);
 }
 .ot-card:not([class*="ot-card--"]) { border-left-color: transparent; }
-.ot-card:hover { border-top-color: transparent; border-right-color: transparent; border-bottom-color: transparent; background: var(--ot-bg-3); box-shadow: var(--ek-elev-2); transform: translateY(-1px); }
+.ot-card:hover { border-top-color: transparent; border-right-color: transparent; border-bottom-color: transparent; background: var(--ot-card-surface-hover); box-shadow: var(--ek-elev-2); transform: translateY(-1px); }
 .ot-card.is-selected { border-top-color: transparent; border-right-color: transparent; border-bottom-color: transparent; box-shadow: 0 0 0 1.5px var(--ek-brand), 0 8px 20px -8px color-mix(in srgb, var(--ek-brand) 30%, transparent); }
 .ot-tag { border-radius: var(--ek-r-sm); font-weight: 500; }
+/* Todo 255: on the board the kind tag is a neutral outlined chip; colour is left to the status pill and the accent bar. */
+.ot-board-grid .ot-tag { background: transparent; color: var(--ot-meta); box-shadow: inset 0 0 0 1px var(--ek-line); }
 
 /* Floating layers */
 .ot-overlay { backdrop-filter: blur(3px) saturate(120%); -webkit-backdrop-filter: blur(3px) saturate(120%); }
@@ -4491,6 +4516,15 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 .ot-task-head-main { display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1; }
 .ot-task-head-info { min-width: 0; }
 .ot-task-head-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+/* Todo 256: two clear levels in the drawer head. Meta line = caption step, muted ink (project name a shade darker);
+   title = one step above the dialog title. The 调用明细 text button stands apart from the icon group. */
+.ot-task-head-meta { display: flex; align-items: center; gap: var(--ot-sp-2); flex-wrap: wrap; margin-bottom: var(--ot-sp-2); font-size: var(--ot-fs-xs); color: var(--ot-muted); line-height: 18px; }
+.ot-task-head-project { font-weight: 500; color: var(--ot-text-2); }
+.ot-task-head-num { font-family: var(--ot-mono); color: var(--ot-meta); font-variant-numeric: tabular-nums; }
+.ot-task-head-agent { display: inline-flex; align-items: center; gap: var(--ot-sp-1); }
+.ot-task-head-repo { display: inline-flex; align-items: center; gap: 3px; font-family: var(--ot-mono); }
+.ot-drawer--task .ot-task-head .ot-dialog-title { font-size: calc(var(--ot-fs-md) + 2px); font-weight: 600; line-height: 1.4; color: var(--ot-text); text-wrap: pretty; }
+.ot-task-head-actions > .ot-btn { margin-right: var(--ot-sp-2); }
 @media (max-width: 780px) {
   /* Phones: back + actions share the first row and the title gets the full width below.
      It used to sit between them, 101px wide on a 390px screen, so a normal title wrapped to 7 lines. */
@@ -4624,8 +4658,10 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 .ot-rail-pop-label.is-bold { font-weight: 600; color: var(--ot-text); }
 .ot-rail-pop-empty { padding: 8px; font-size: var(--ot-fs-xs); color: var(--ot-muted); }
 
-/* Folded board lane: status dot over a tabular count, centred; the name is in the tooltip / aria-label. */
-.ot-lane--collapsed { justify-content: flex-start; padding: 16px 4px; gap: 8px; }
+/* Folded board lane: status dot, the lane name set vertically, then a tabular count, centred (Todo 255 adds the name;
+   the full sentence stays in the tooltip / aria-label). */
+.ot-lane--collapsed { justify-content: flex-start; padding: 12px 4px; gap: 8px; }
+.ot-lane-rail-title { writing-mode: vertical-rl; text-orientation: mixed; font-size: var(--ot-fs-xs); font-weight: 600; line-height: 1; letter-spacing: 0.12em; color: var(--ot-meta); white-space: nowrap; }
 
 @media (prefers-reduced-motion: reduce) {
   .ot-left--desk,
@@ -4655,7 +4691,9 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 .ot-card-meta-left, .ot-card-agent { color: var(--ot-meta); }
 
 /* Task drawer: bg-1 body, bg-2 blocks, no outlines on blocks. Opens / closes on the shell motion. */
-.ot-drawer .ot-setting-card, .ot-drawer .ot-qbox, .ot-drawer .ot-meta-cell, .ot-drawer .ot-pre { background: var(--ot-bg-2); border-color: transparent; box-shadow: none; border-radius: var(--ot-r-card); }
+/* Todo 256: blocks inside the drawer sit in the board's lane well (--ot-well) on the card-surface panel, the same pair
+   the board uses (white card / grey well), instead of a separate bg-2 step. */
+.ot-drawer .ot-setting-card, .ot-drawer .ot-qbox, .ot-drawer .ot-meta-cell, .ot-drawer .ot-pre { background: var(--ot-well); border-color: transparent; box-shadow: none; border-radius: var(--ot-r-card); }
 .ot-drawer .ot-pre { padding: var(--ot-sp-3) var(--ot-sp-4); }
 .ot-drawer--task[data-state="open"] { animation: ot-drawer-in var(--ot-dur-shell) var(--ot-ease-shell); }
 .ot-drawer--task[data-state="closed"] { animation: ot-drawer-out var(--ot-dur-shell) var(--ot-ease-shell); }
@@ -5104,10 +5142,23 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   margin: 0 var(--ot-sp-1);
   flex: none;
 }
-.ot-drawer--task .ot-dialog-foot { border-top: 1px solid var(--ot-line); }
+/* Todo 256: the action bar is one surface step below the scrolling body (bg-1 tray under the card-surface panel),
+   so the body never runs into the buttons. */
+.ot-drawer--task .ot-dialog-foot { border-top: 1px solid var(--ot-line-strong); background: var(--ot-bg-1); }
 .ot-drawer--task[data-gate="changes"] .ot-dialog-foot > .ot-btn--primary { order: 2; }
-.ot-drawer-md { font-family: var(--ot-font); font-size: var(--ot-fs-sm); line-height: 1.6; white-space: normal; }
-.ot-drawer-md h1, .ot-drawer-md h2, .ot-drawer-md h3, .ot-drawer-md h4 { font-size: var(--ot-fs-sm); font-weight: 600; margin: 0 0 var(--ot-sp-2); color: var(--ot-text); }
+/* Todo 256: spec / plan / deliverable prose. 1.7 line height, 12px between paragraphs and lists, a 16px gap above each
+   heading (the first child keeps 0 through `.ot-md > *:first-child`), prose lines capped at --ot-drawer-measure (code blocks and tables keep the full width). Paths and
+   identifiers in backticks are mono chips on the card surface: on the well block the old bg-2 chip was invisible.
+   Web links take the brand ink (they had the browser default blue, unreadable in dark); local-file links keep theirs. */
+.ot-drawer-md { font-family: var(--ot-font); font-size: var(--ot-fs-sm); line-height: 1.7; white-space: normal; }
+.ot-drawer-md h1, .ot-drawer-md h2, .ot-drawer-md h3, .ot-drawer-md h4 { font-size: var(--ot-fs-sm); font-weight: 600; margin: var(--ot-sp-4) 0 var(--ot-sp-2); color: var(--ot-text); }
+.ot-drawer-md p, .ot-drawer-md ul, .ot-drawer-md ol, .ot-drawer-md blockquote { margin: 0 0 var(--ot-sp-3); }
+.ot-drawer-md li { margin: var(--ot-sp-1) 0; }
+.ot-drawer-md > p, .ot-drawer-md > ul, .ot-drawer-md > ol, .ot-drawer-md > blockquote, .ot-drawer-md > h1, .ot-drawer-md > h2, .ot-drawer-md > h3, .ot-drawer-md > h4 { max-width: var(--ot-drawer-measure); }
+.ot-drawer-md code { font-family: var(--ot-mono); background: var(--ot-card-surface); box-shadow: inset 0 0 0 1px var(--ot-line-strong); border-radius: var(--ek-r-sm); padding: 1px 5px; color: var(--ot-text); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.ot-drawer-md pre { background: var(--ot-card-surface); }
+.ot-drawer-md a:not(.ot-local-file) { color: var(--ek-brand); text-underline-offset: 2px; }
+.ot-drawer-md pre code { background: none; box-shadow: none; padding: 0; }
 .ot-drawer-md > *:last-child { margin-bottom: 0; }
 
 /* Trace stats: weight Model and Token columns wider on desktop so model names never truncate. */
@@ -5394,20 +5445,30 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   50% { opacity: 0.45; }
 }
 
-/* Lanes */
-.ot-board-grid .ot-lane { background: var(--ot-well); }
-.ot-board-grid .ot-lane .ot-lane-head { background: var(--ot-well); }
-/* A folded lane that holds something for the user: an amber well (dot + count only, no vertical text). The count
+/* Lanes. Todo 255: the head (dot, name, count) sits on the canvas and the well starts under it, so the head reads
+   light and the cards read solid; the well is a ::before layer behind the scrolling body. A folded lane is all well. */
+.ot-board-grid .ot-lane { position: relative; background: transparent; }
+.ot-board-grid .ot-lane:not(.ot-lane--collapsed)::before { content: ''; position: absolute; inset: var(--ot-lane-head-h) 0 0 0; border-radius: var(--ot-r-lane); background: var(--ot-well); pointer-events: none; }
+.ot-board-grid .ot-lane .ot-lane-head { background: transparent; min-height: var(--ot-lane-head-h); padding: 0 6px 0 4px; }
+.ot-board-grid .ot-lane .ot-lane-count { color: var(--ot-meta); }
+.ot-board-grid .ot-lane .ot-lane-body { padding-top: var(--ot-sp-2); }
+/* The folded lane is a well too, and its top lines up with the wells of the open lanes (under their head row). */
+.ot-board-grid .ot-lane--collapsed { background: var(--ot-well); margin-top: var(--ot-lane-head-h); }
+@media (max-width: 780px) {
+  .ot-board-grid .ot-lane:not(.ot-lane--collapsed)::before { top: 0; border-radius: 0; }
+}
+/* A folded lane that holds something for the user: an amber well (dot + vertical name + count; the vertical name
+   belongs to the folded rail only, .ot-lane-rail-title, while an open lane's head stays horizontal). The count
    stays the lane total in its plain style; how many wait for the user is in its title / aria-label. */
 .ot-board-grid .ot-lane--collapsed[data-attention="true"] { background: var(--ot-amber-bg); border-color: var(--ot-amber-border); }
 
 /* Finished cards */
-.ot-board-grid .ot-card.is-done { border-left-color: transparent; background: var(--ot-card-done-bg); box-shadow: var(--ek-ring); }
+.ot-board-grid .ot-card.is-done { border-left-color: transparent; --ot-card-accent: transparent; background: var(--ot-card-done-bg); box-shadow: var(--ek-ring); }
 .ot-board-grid .ot-card.is-done:hover { background: var(--ot-bg-3); box-shadow: var(--ek-elev-2); }
 .ot-board-grid .ot-card.is-done .ot-card-title { color: var(--ot-text-2); }
 .ot-board-grid .ot-card.is-done .ot-state-pill { background: transparent; padding-left: 0; color: var(--ot-meta); font-weight: 500; }
 .ot-board-grid .ot-card.is-done .ot-state-pill svg { color: var(--ot-done-fg); }
-.ot-board-grid .ot-card.is-done .ot-tag { background: var(--ot-bg-3); color: var(--ot-meta); }
+.ot-board-grid .ot-card.is-done .ot-tag { background: transparent; color: var(--ot-meta); }
 
 /* A one-line title no longer reserves a second line (it left a hole above the tag row). */
 .ot-board-grid .ot-card { min-height: 0; }
