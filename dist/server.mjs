@@ -21464,6 +21464,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
   const transcriptNoticeAt = /* @__PURE__ */ new Map();
   const transcriptLimitIgnored = /* @__PURE__ */ new Set();
   const oversizedTranscripts = /* @__PURE__ */ new Map();
+  const sessionEngines = /* @__PURE__ */ new Map();
   const windowOverflows = /* @__PURE__ */ new Map();
   const transcriptFailing = /* @__PURE__ */ new Set();
   const transcriptEmptyLogged = /* @__PURE__ */ new Set();
@@ -23421,6 +23422,14 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     const cfg = cleanModelCfg(rawCfg);
     const { userId, profile } = run.identity;
     const settings = db.getSettings(userId, profile, config);
+    const wantedEngine = cfg.engine || "hermes";
+    if (existingSessionId && !forceNew) {
+      const boundEngine = await sessionEngineOf(run, existingSessionId);
+      if (boundEngine && boundEngine !== wantedEngine) {
+        log?.warn?.(`session ${existingSessionId} runs on ${boundEngine}, config wants ${wantedEngine}: opening a new session`, { sessionId: existingSessionId, boundEngine, wantedEngine });
+        return ensureSessionForConfig(run, { existingSessionId: "", title, cfg: rawCfg, workspace, forceNew: true });
+      }
+    }
     if (existingSessionId && !forceNew) {
       if (workspace) await safeHostSessionCall(run?.host, "setWorkspace", [existingSessionId, workspace]);
       if (cfg.model) {
@@ -23442,6 +23451,7 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     const created = (await invokeHostSession(run?.host, "create", [createBody], { required: true })).value;
     const sessionId = String(created?.session?.id || created?.id || created?.session_id || "");
     if (!sessionId) throw new Error("Host did not return a valid session ID");
+    rememberSessionEngine(sessionId, wantedEngine);
     if (workspace) await safeHostSessionCall(run?.host, "setWorkspace", [sessionId, workspace]);
     if (cfg.model) {
       const modelPayload = { model: cfg.model };
@@ -23451,6 +23461,21 @@ function createOrchestrator({ db: hostDb, dataDir, config = {}, log = console, p
     }
     await applySessionIsolation(run, sessionId, settings, { force: true });
     return sessionId;
+  }
+  function rememberSessionEngine(sessionId, engine) {
+    if (!sessionId || !engine) return;
+    sessionEngines.delete(sessionId);
+    sessionEngines.set(sessionId, engine);
+    if (sessionEngines.size > 400) sessionEngines.delete(sessionEngines.keys().next().value);
+  }
+  async function sessionEngineOf(run, sessionId) {
+    if (sessionEngines.has(sessionId)) return sessionEngines.get(sessionId);
+    if (!hasHostMethod(run?.host, ["sessions", "get"])) return "";
+    const detail = await valueWithin(safeHostSessionCall(run.host, "get", [sessionId], null), 3e3, null);
+    const rec = detail?.session && typeof detail.session === "object" ? detail.session : detail;
+    const engine = typeof rec?.agent === "string" ? rec.agent.trim() : "";
+    if (engine) rememberSessionEngine(sessionId, engine);
+    return engine;
   }
   function resolveChiefAgent(userId, profile, liveEngines = []) {
     const agents = db.ensureDefaultAgents(userId, profile, liveEngines);

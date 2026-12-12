@@ -11,6 +11,7 @@ import {
   CheckCircle,
   Clock,
   ChatText,
+  ChatCircle,
   X,
   GithubLogo,
   ArrowsLeftRight,
@@ -38,7 +39,11 @@ import {
   KIND_LABEL,
   sortLaneCards,
 } from '../utils.js'
-import { resolveLaneModes, boardHeadNarrow, pickInitialLane, laneIndexFromScroll, PHONE_MAX_WIDTH } from '../layout.js'
+import { workbenchCopy } from '../workbench-copy.js'
+import {
+  desktopLaneWidth, resolveLaneModes, boardHeadNarrow, pickInitialLane, laneIndexFromScroll,
+  BOARD_GAP, LANE_MIN_WIDTH, LANE_RAIL_WIDTH, PHONE_MAX_WIDTH,
+} from '../layout.js'
 import { matchesQuery, normalizeSearchQuery, todoSearchFields } from '../../shared/search-text.mjs'
 import { groupItems, useWorkspaceSearch } from '../workspace-search.jsx'
 import { LANE_LABEL, autoWatchSummary, confirmLaneCounts, doneLaneWindow, laneEmptyHint, laneEmptyView } from '../trust-view.js'
@@ -266,6 +271,10 @@ export const KanbanCard = memo(function KanbanCard({
   td,
   proj,
   assignedAgent,
+  topic,
+  isCurrentTopic,
+  onOpenTopic,
+  locale,
   colId,
   isSelected,
   justMovedCol,
@@ -282,6 +291,9 @@ export const KanbanCard = memo(function KanbanCard({
   const isFailed = td.phase === 'failed'
   const isRunning = stateMeta.running
   const isDone = td.phase === 'done'
+  const copy = workbenchCopy(locale)
+  const canOpenTopic = topic && !topic.archived && onOpenTopic
+  const topicLabel = canOpenTopic ? `${copy.open} · ${topic.title || topic.id}` : ''
   const tagKey = td.kind || 'feature'
   const tagLabel = KIND_LABEL[td.kind] || td.kind || '功能'
   const chatCount = td.buildChat?.length || 0
@@ -293,16 +305,17 @@ export const KanbanCard = memo(function KanbanCard({
     : td.liveActivity?.toolCount > 0
       ? `已调 ${td.liveActivity.toolCount} 次工具`
       : td.phase === 'merging'
-        ? '正在合并并清理工作树…'
+        ? copy.merging
         : td.phase === 'reviewing'
-          ? '独立只读审计 Diff 中…'
-          : '持续执行中…'
+          ? copy.reviewing
+          : copy.running
   void liveTick
 
   const cardClasses = [
     'ot-card',
     `ot-card--${stateMeta.tone}`,
     isSelected ? 'is-selected' : '',
+    canOpenTopic ? 'has-topic' : '',
     isRunning ? 'is-running' : '',
     isFailed ? 'is-failed' : '',
     isDone ? 'is-done' : '',
@@ -316,101 +329,110 @@ export const KanbanCard = memo(function KanbanCard({
       transition={cardMotion.layoutTransition}
       className="ot-card-slot"
     >
-      <m.button
-        {...cardMotion.motionProps}
-        onAnimationComplete={cardMotion.onAnimationComplete}
-        type="button"
-        draggable
-        onDragStart={e => {
-          e.dataTransfer?.setData('application/x-ekko-todo-card', JSON.stringify({ id: td.id, number: td.number, title: td.title }))
-          if (e.dataTransfer) e.dataTransfer.effectAllowed = 'copy'
-          cardMotion.onDragStart(e)
-        }}
-        onDragEnd={cardMotion.onDragEnd}
-        className={cardClasses}
-        onClick={() => onOpenTodo(td.id)}
-        title="打开详情，或拖入左侧输入框引用"
-        data-testid={`card-${td.id}`}
-        data-phase={td.phase}
-        data-col={colId}
-      >
-      {isRunning && (
-        <span
-          className={`ot-card-shimmer ${td.phase === 'reviewing' ? 'is-reviewing' : td.phase === 'merging' ? 'is-merging' : ''}`}
-          aria-hidden="true"
-        />
-      )}
+      <m.div className="ot-card-motion" {...cardMotion.motionProps} tabIndex={-1} onAnimationComplete={cardMotion.onAnimationComplete}>
+        <button
+          type="button"
+          draggable
+          onDragStart={e => {
+            e.dataTransfer?.setData('application/x-ekko-todo-card', JSON.stringify({ id: td.id, number: td.number, title: td.title }))
+            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'copy'
+            cardMotion.onDragStart(e)
+          }}
+          onDragEnd={cardMotion.onDragEnd}
+          className={cardClasses}
+          onClick={() => onOpenTodo(td.id)}
+          title="打开详情，或拖入左侧输入框引用"
+          data-testid={`card-${td.id}`}
+          data-phase={td.phase}
+          data-col={colId}
+        >
+          {isRunning && (
+            <span
+              className={`ot-card-shimmer ${td.phase === 'reviewing' ? 'is-reviewing' : td.phase === 'merging' ? 'is-merging' : ''}`}
+              aria-hidden="true"
+            />
+          )}
 
-      <div className="ot-card-row1">
-        <span className="ot-card-title">{td.title}</span>
-        <span className="ot-card-num">#{td.number}</span>
-      </div>
-
-      {isRunning && (
-        <div className={`ot-card-run-strip ot-card-run-strip--${stateMeta.tone}`} data-testid={`card-run-strip-${td.id}`}>
-          <div className="ot-card-run-top">
-            <span className="ot-card-run-label">
-              <CircleNotch size={11} weight="bold" className="ot-spin" style={{ flex: 'none' }} />
-              <span className="ot-card-run-text">{liveDetailText}</span>
-            </span>
-            {liveClock && <span className="ot-live-clock">{liveClock}</span>}
+          <div className="ot-card-row1">
+            <span className="ot-card-title">{td.title}</span>
+            <span className="ot-card-num">#{td.number}</span>
           </div>
-          {stall && (
-            <div className="ot-card-stall" role="status" title={stall.title} data-testid={`card-stall-${td.id}`}>
-              <WarningCircle size={11} weight="fill" style={{ flex: 'none' }} />
-              <span>{stall.text}</span>
+
+          {isRunning && (
+            <div className={`ot-card-run-strip ot-card-run-strip--${stateMeta.tone}`} data-testid={`card-run-strip-${td.id}`}>
+              <div className="ot-card-run-top" title={liveDetailText}>
+                <span className="ot-card-run-label">
+                  <CircleNotch size={11} weight="bold" className="ot-spin" style={{ flex: 'none' }} />
+                  <span className="ot-card-run-text">{liveDetailText}</span>
+                </span>
+                {liveClock && <span className="ot-live-clock">{liveClock}</span>}
+              </div>
+              {stall && (
+                <div className="ot-card-stall" role="status" title={stall.title} data-testid={`card-stall-${td.id}`}>
+                  <WarningCircle size={11} weight="fill" style={{ flex: 'none' }} />
+                  <span>{stall.text}</span>
+                </div>
+              )}
+              <div className="ot-run-progress-track" aria-hidden="true">
+                <span className="ot-run-progress-fill" />
+              </div>
             </div>
           )}
-          <div className="ot-run-progress-track" aria-hidden="true">
-            <span className="ot-run-progress-fill" />
+
+          <div className="ot-card-row2">
+            <span className="ot-card-badges">
+              <span className={`ot-tag ot-tag--${tagKey}`}>{tagLabel}</span>
+              <span className={`ot-state-pill ot-state-pill--${stateMeta.tone}`} data-testid={`card-status-${td.id}`}>
+                {isRunning ? (
+                  <span className="ot-pulse-dot" style={{ width: 5, height: 5 }} />
+                ) : isFailed ? (
+                  <WarningCircle size={10.5} weight="fill" />
+                ) : isDone ? (
+                  <CheckCircle size={10.5} weight="fill" />
+                ) : stateMeta.tone === 'human' ? (
+                  <UserCircle size={10.5} weight="fill" />
+                ) : stateMeta.tone === 'chief' ? (
+                  <Robot size={10.5} weight="fill" />
+                ) : stateMeta.tone === 'ready' ? (
+                  <CheckCircle size={10.5} weight="bold" />
+                ) : null}
+                <span>{stateMeta.statusText}</span>
+              </span>
+            </span>
           </div>
-        </div>
-      )}
 
-      <div className="ot-card-row2">
-        <span className="ot-card-badges">
-          <span className={`ot-tag ot-tag--${tagKey}`}>{tagLabel}</span>
-          <span className={`ot-state-pill ot-state-pill--${stateMeta.tone}`} data-testid={`card-status-${td.id}`}>
-            {isRunning ? (
-              <span className="ot-pulse-dot" style={{ width: 5, height: 5 }} />
-            ) : isFailed ? (
-              <WarningCircle size={10.5} weight="fill" />
-            ) : isDone ? (
-              <CheckCircle size={10.5} weight="fill" />
-            ) : stateMeta.tone === 'human' ? (
-              <UserCircle size={10.5} weight="fill" />
-            ) : stateMeta.tone === 'chief' ? (
-              <Robot size={10.5} weight="fill" />
-            ) : stateMeta.tone === 'ready' ? (
-              <CheckCircle size={10.5} weight="bold" />
-            ) : null}
-            <span>{stateMeta.statusText}</span>
-          </span>
-        </span>
-      </div>
-
-      <div className="ot-card-row3">
-        <span className="ot-card-meta-left">
-          {!isRunning && (
-            <span className="ot-card-time">{formatSidebarAge(td.updatedAt)}</span>
-          )}
-          {assignedAgent && (
-            <span className="ot-card-agent" title={`负责 Agent：${assignedAgent.name}`}>
-              <AgentAvatar agent={assignedAgent} size={14} />
-              <span>{assignedAgent.name}</span>
+          <div className="ot-card-row3">
+            <span className="ot-card-meta-left">
+              {!isRunning && (
+                <span className="ot-card-time">{formatSidebarAge(td.updatedAt)}</span>
+              )}
+              {assignedAgent && (
+                <span className="ot-card-agent" title={`负责 Agent：${assignedAgent.name}`}>
+                  <AgentAvatar agent={assignedAgent} size={14} />
+                  <span>{assignedAgent.name}</span>
+                </span>
+              )}
+              {switched && <ArrowsLeftRight size={11} style={{ color: 'var(--ot-dot-confirm)', flex: 'none' }} title="已自动切换备选模型" />}
+              {chatCount > 0 && !isRunning && (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flex: 'none' }}>
+                  <ChatText size={11} weight="regular" />
+                  <span>{chatCount}</span>
+                </span>
+              )}
             </span>
-          )}
-          {switched && <ArrowsLeftRight size={11} style={{ color: 'var(--ot-dot-confirm)', flex: 'none' }} title="已自动切换备选模型" />}
-          {chatCount > 0 && !isRunning && (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flex: 'none' }}>
-              <ChatText size={11} weight="regular" />
-              <span>{chatCount}</span>
-            </span>
-          )}
-        </span>
-        <ProjectAvatar project={proj} size={18} title={getProjectLabel(proj)} />
-      </div>
-      </m.button>
+            <ProjectAvatar project={proj} size={18} title={getProjectLabel(proj)} />
+          </div>
+        </button>
+        {canOpenTopic && (
+          <button type="button" className="ot-card-topic" aria-label={topicLabel} title={topicLabel}
+            aria-current={isCurrentTopic ? 'true' : undefined}
+            onClick={() => onOpenTopic(topic.id)} data-testid={`card-topic-${td.id}`}>
+            <ChatCircle size={13} weight={isCurrentTopic ? 'fill' : 'regular'} />
+            <span>{topic.title || topic.id}</span>
+            <ArrowRight size={12} />
+          </button>
+        )}
+      </m.div>
     </m.div>
   )
 })
@@ -677,6 +699,8 @@ export const KanbanBoard = memo(function KanbanBoard({
   quotaRefreshing = false,
   selectedProjectId,
   activeTopicId,
+  locale,
+  onOpenTopic,
   selectedTodoId,
   onlyHumanAttention,
   boardExpanded,
@@ -704,6 +728,7 @@ export const KanbanBoard = memo(function KanbanBoard({
   // pills keep their state) and cards drop their layout animation; the latest width is applied once on release.
   measurePaused = false,
 }) {
+  const copy = workbenchCopy(locale)
   const [collapsedCols, setCollapsedCols] = useState({})
   const [showAllDone, setShowAllDone] = useState(false)
   const [searchComposing, setSearchComposing] = useState(false)
@@ -830,11 +855,12 @@ export const KanbanBoard = memo(function KanbanBoard({
     return groupItems(boardSearch.result, 'todos')
   }, [boardSearch.status, boardSearch.query, boardSearch.result, searchQuery])
   const serverHitIds = useMemo(() => (serverHits ? new Set(serverHits.map(h => h.id)) : null), [serverHits])
+  const topicsById = useMemo(() => new Map(topics.map(tp => [tp.id, tp])), [topics])
   const searchCtx = useMemo(() => ({
     agentName: id => agents.find(a => a.id === id)?.name || '',
     project: id => projects.find(p => p.id === id),
-    topicTitle: id => topics.find(t => t.id === id)?.title || '',
-  }), [agents, projects, topics])
+    topicTitle: id => topicsById.get(id)?.title || '',
+  }), [agents, projects, topicsById])
 
   const filtered = useMemo(() => {
     const q = searchQuery
@@ -1110,11 +1136,41 @@ export const KanbanBoard = memo(function KanbanBoard({
     setCollapsedCols(prev => ({ ...prev, [id]: laneModes[id] !== 'rail' }))
   }
 
-  // Always stretch open columns to fill 100% of available board width (no dead right whitespace);
-  // keep a 216px floor so cards never squish when the pane narrows, scrolling horizontally only when needed.
-  const gridTemplate = COLUMNS.map(c => (
-    laneModes[c.id] === 'rail' ? '44px' : 'minmax(216px, 1fr)'
-  )).join(' ')
+  const laneWidth = desktopLaneWidth(boardWidth, laneModes)
+  const openTrack = laneWidth === LANE_MIN_WIDTH ? 'minmax(216px, 1fr)' : `minmax(${laneWidth}px, 1fr)`
+  const gridTemplate = COLUMNS.map(c => laneModes[c.id] === 'rail' ? `${LANE_RAIL_WIDTH}px` : openTrack).join(' ')
+
+  // Horizontal overflow depends on the pane, including any folded lanes, not the window.
+  const [edges, setEdges] = useState({ prev: false, next: false })
+  const measureEdges = useCallback(() => {
+    const el = gridRef.current
+    if (!el || measurePausedRef.current) return
+    const offset = Math.abs(el.scrollLeft)
+    const prev = offset > 1
+    const next = el.clientWidth > 0 && offset < el.scrollWidth - el.clientWidth - 1
+    setEdges(old => old.prev === prev && old.next === next ? old : { prev, next })
+  }, [])
+  useLayoutEffect(() => {
+    if (!isPhone) measureEdges()
+  }, [measureEdges, isPhone, boardWidth, gridTemplate, measurePaused])
+
+  const scrollLanes = direction => {
+    const el = gridRef.current
+    if (!el) return
+    const sign = getComputedStyle(el).direction === 'rtl' ? -1 : 1
+    el.scrollBy({ left: sign * direction * (laneWidth + BOARD_GAP), behavior: reducedMotion ? 'instant' : 'smooth' })
+  }
+  const jumpToAttention = () => {
+    if (laneModes.confirm === 'rail') toggleCol('confirm')
+    // A folded rail becomes a different element after the state update.
+    if (laneScrollRafRef.current) cancelAnimationFrame(laneScrollRafRef.current)
+    laneScrollRafRef.current = requestAnimationFrame(() => {
+      laneScrollRafRef.current = 0
+      gridRef.current?.querySelector?.('[data-testid="lane-confirm"]')?.scrollIntoView?.({
+        behavior: reducedMotion ? 'instant' : 'smooth', inline: 'nearest', block: 'nearest',
+      })
+    })
+  }
 
   // Phone: land on the lane that matters (or the one last shown) whenever the board becomes visible.
   // A hidden pane loses its scroll offset, so the position is restored from state before paint.
@@ -1134,7 +1190,8 @@ export const KanbanBoard = memo(function KanbanBoard({
   }
 
   const handleLaneScroll = () => {
-    if (!isPhone || laneScrollRafRef.current) return
+    if (!isPhone) return measureEdges()
+    if (laneScrollRafRef.current) return
     laneScrollRafRef.current = requestAnimationFrame(() => {
       laneScrollRafRef.current = 0
       const el = gridRef.current
@@ -1166,10 +1223,7 @@ export const KanbanBoard = memo(function KanbanBoard({
             <button
               type="button"
               className="ot-board-jump-btn"
-              onClick={() => {
-                const target = gridRef.current?.querySelector?.('[data-testid="lane-confirm"]')
-                target?.scrollIntoView?.({ behavior: 'smooth', inline: 'start', block: 'nearest' })
-              }}
+              onClick={jumpToAttention}
               title="滚动到「待处理」列"
               data-testid="btn-board-jump-confirm"
             >
@@ -1184,11 +1238,7 @@ export const KanbanBoard = memo(function KanbanBoard({
               <button
                 type="button"
                 className="ot-auto-watch is-attention"
-                onClick={() => {
-                  if (laneModes.confirm === 'rail') toggleCol('confirm')
-                  const target = gridRef.current?.querySelector?.('[data-testid="lane-confirm"]')
-                  target?.scrollIntoView?.({ behavior: 'smooth', inline: 'start', block: 'nearest' })
-                }}
+                onClick={jumpToAttention}
                 title={autoWatch.title}
                 data-testid="board-auto-watch"
                 data-mode={autoWatch.mode}
@@ -1213,6 +1263,20 @@ export const KanbanBoard = memo(function KanbanBoard({
         </div>
 
         <div className="ot-board-head-actions">
+          {!isPhone && (edges.prev || edges.next) && (
+            <div className="ot-board-pager">
+              <button type="button" className="ot-icon-btn" disabled={!edges.prev}
+                aria-label={copy.prev} title={copy.prev}
+                data-testid="board-prev" onClick={() => scrollLanes(-1)}>
+                <CaretLeft size={14} />
+              </button>
+              <button type="button" className="ot-icon-btn" disabled={!edges.next}
+                aria-label={copy.next} title={copy.next}
+                data-testid="board-next" onClick={() => scrollLanes(1)}>
+                <CaretRight size={14} />
+              </button>
+            </div>
+          )}
           {/* Always in the board head. It drives the same `filters.search` (search-workspace fields since #98). */}
           <label className="ot-board-search" data-testid="board-search">
             <MagnifyingGlass size={13} />
@@ -1253,7 +1317,7 @@ export const KanbanBoard = memo(function KanbanBoard({
 
           <button
             type="button"
-            className="ot-icon-btn"
+            className="ot-icon-btn ot-board-create"
             onClick={onOpenCreateTask}
             title="新建任务"
             aria-label="新建任务"
@@ -1445,6 +1509,10 @@ export const KanbanBoard = memo(function KanbanBoard({
                             td={td}
                             proj={proj}
                             assignedAgent={assigned}
+                            topic={topicsById.get(td.topicId)}
+                            isCurrentTopic={Boolean(td.topicId && td.topicId === activeTopicId)}
+                            onOpenTopic={onOpenTopic}
+                            locale={locale}
                             colId={col.id}
                             isSelected={selectedTodoId === td.id}
                             justMovedCol={recentMoves[td.id] || ''}

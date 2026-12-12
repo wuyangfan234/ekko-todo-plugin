@@ -26,7 +26,7 @@ export function writeSidebarMode(storage, mode) {
   }
 }
 
-/** Narrowest an open lane may get before the board scrolls sideways. */
+/** Preferred open lane width, used for the empty-lane folding thresholds. */
 export const LANE_MIN_WIDTH = 216
 /** Width of a folded lane (status dot + count; the name is in the tooltip and aria-label). */
 export const LANE_RAIL_WIDTH = 44
@@ -40,6 +40,25 @@ export const PHONE_MAX_WIDTH = 780
 export function boardWidthForOpenLanes(open, rails = 0) {
   const lanes = open + rails
   return open * LANE_MIN_WIDTH + rails * LANE_RAIL_WIDTH + Math.max(0, lanes - 1) * BOARD_GAP + BOARD_PADDING_X
+}
+
+const COMPACT_LANE_WIDTH = 140
+const PAGED_LANE_WIDTH = 180
+
+/** Keep the folding thresholds stable. Once folded, fit as many whole columns as possible.
+ * Each visible rail consumes its own width and a gap. Leave enough room for task status and owner.
+ */
+export function desktopLaneWidth(boardWidth, modes) {
+  const tracks = Object.values(modes)
+  const rails = tracks.filter(mode => mode === 'rail').length
+  const open = tracks.length - rails
+  const usable = boardWidth - BOARD_PADDING_X - rails * (LANE_RAIL_WIDTH + BOARD_GAP)
+  if (!open || usable < COMPACT_LANE_WIDTH) return LANE_MIN_WIDTH
+  const fitAll = Math.floor((usable + BOARD_GAP) / open) - BOARD_GAP
+  if (fitAll >= COMPACT_LANE_WIDTH) return fitAll
+  // Once paging is necessary, prefer roomier cards over a sliver of the next lane.
+  const visible = Math.max(1, Math.floor((usable + BOARD_GAP) / (PAGED_LANE_WIDTH + BOARD_GAP)))
+  return Math.floor((usable + BOARD_GAP) / visible) - BOARD_GAP
 }
 
 /**

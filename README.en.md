@@ -35,7 +35,9 @@ This is an Ekko Studio plugin, not a stand-alone site. Studio installs it straig
 
 Paste the bare repository link. `https://github.com/owner/repo/tree/main` or any path below the repository is rejected, and so is a link to a private repository you have not signed in for. Because Studio pins the install to a full commit SHA, an upgrade is a deliberate step (the card's **Update** action) rather than a silent pull — see [INSTALL.md](./INSTALL.md) for the Chinese step-by-step, including what you should see on screen at each step, how to pin the plugin to the sidebar, and how to upgrade or roll back.
 
-You should see the three-column workbench with an empty board and the welcome wizard. [INSTALL.md](./INSTALL.md) (简体中文) is the full guide: it covers how the plugin connects to Studio's sessions, model picker, directory picker, uploads and theme, what it cannot do, and how to tell a wrong path from a disabled plugin from a host mismatch.
+The workbench opens with an empty board and a setup wizard. You can pin topics in the sidebar. In a new conversation, choose a suggested prompt to append it to your draft, edit it, then send it when ready. On a task card, select the topic name to open the conversation or select the card itself for details. Narrow windows have arrows to move between columns. On phones, swipe across the board to switch columns.
+
+[INSTALL.md](./INSTALL.md) (简体中文) is the full guide: it covers how the plugin connects to Studio's sessions, model picker, directory picker, uploads and theme, what it cannot do, and how to tell a wrong path from a disabled plugin from a host mismatch.
 
 ## Development & Verification
 

@@ -169,7 +169,7 @@ test('#199 A: the #195 300px block keeps its own rules next to the new steps', (
 })
 
 test('#199 B: immersive + phone expanded editor clears the host nav button; non-immersive editor unchanged', () => {
-  const m = /@media \(max-width: 780px\) \{\n  \.ot-shell\[data-host-immersive="nav"\] \.ot-composer-wrap\.is-expanded \{ ([^}]*) \}\n  \.ot-shell\[data-host-immersive="nav"\] \.ot-composer-wrap\.is-expanded > \.ot-queue-tray,\n  \.ot-shell\[data-host-immersive="nav"\] \.ot-composer-wrap\.is-expanded > \.ot-composer-context \{ ([^}]*) \}\n\}/.exec(css)
+  const m = /@media \(max-width: 780px\) \{\n  \.ot-shell\[data-host-immersive="nav"\] \.ot-composer-wrap\.is-expanded \{ ([^}]*) \}\n  \.ot-shell\[data-host-immersive="nav"\] \.ot-composer-wrap\.is-expanded > \.ot-queue-tray,\n  \.ot-shell\[data-host-immersive="nav"\] \.ot-composer-wrap\.is-expanded \.ot-composer-context \{ ([^}]*) \}\n\}/.exec(css)
   assert.ok(m, 'both rules only under the immersive-with-nav selector')
   assert.equal(m[1], 'padding-top: max(10px, env(safe-area-inset-top), var(--ot-host-safe-top, 0px));')
   assert.equal(m[2], 'margin-left: max(2px, calc(var(--ot-host-nav-inset, 56px) - 14px));')
@@ -190,7 +190,7 @@ test('#199 B: immersive + phone expanded editor clears the host nav button; non-
 test('#199: the built client carries #195, #197, #198 and #199 together', () => {
   // Chinese in the bundle is stored as \uXXXX: compare the decoded text (tests/helpers/dist-text.mjs, #218).
   const decoded = readBundleText('dist/client.mjs')
-  for (const s of ['flex-wrap: nowrap', 'ekko-todo-immersive', 'ot-composer-expand', 'has-queue', '.ot-composer-wrap.has-queue .ot-queue-send-pill > span', '.ot-shell[data-host-immersive="nav"] .ot-composer-wrap.is-expanded > .ot-composer-context']) {
+  for (const s of ['flex-wrap: nowrap', 'ekko-todo-immersive', 'ot-composer-expand', 'has-queue', '.ot-composer-wrap.has-queue .ot-queue-send-pill > span', '.ot-shell[data-host-immersive="nav"] .ot-composer-wrap.is-expanded .ot-composer-context']) {
     assert.ok(decoded.includes(s), `dist/client.mjs contains ${s}`)
   }
 })

@@ -412,6 +412,7 @@ export function App({ ctx }) {
   const openTopicInChat = useCallback(topicId => {
     if (!topicId) return
     setSelectedTopicId(topicId)
+    setBoardExpanded(false)
     setActiveView('workbench')
     setMobilePane('chat')
   }, [])
@@ -1162,6 +1163,10 @@ export function App({ ctx }) {
     }
   }, [ctx, applyNextState])
 
+  const updateTopicMeta = useCallback((topicId, patch) => callQuickRpc(
+    'update-topic', { topicId, ...patch }, patch.projectId !== undefined ? '话题项目归属已更新' : undefined,
+  ), [callQuickRpc])
+
   // Todo #127: the notice at the top of a topic. The answer is a repair report, not a snapshot, so the state
   // is read again; a refusal is thrown so the confirm dialog shows the server's reason and stays open.
   const repairTopicTodos = useCallback(async topicId => {
@@ -1318,12 +1323,16 @@ export function App({ ctx }) {
   // goes straight into the workbench's grid template, once per animation frame, without a React render; the board
   // gets `measurePaused` so its lane folds and head pills hold still. Release commits the width to state and to
   // localStorage exactly once.
+  // Preserve room for a usable board at the desktop breakpoint, even with a saved wide chat.
+  // Clamp the rendered track in CSS so resizing the window never overwrites the user's preference.
+  const splitReserve = (sidebarCollapsed ? SIDEBAR_RAIL_WIDTH : SIDEBAR_WIDTH) + 6 + 320
   const startSplitResize = e => {
     e.preventDefault()
     dragCleanupRef.current?.()
     const wb = workbenchRef.current
     const startX = e.clientX
-    const startW = chatWidth
+    const maxWidth = wb ? wb.clientWidth - splitReserve : 640
+    const startW = Math.min(chatWidth, maxWidth)
     let next = startW
     let raf = 0
     dragWidthRef.current = startW
@@ -1332,7 +1341,7 @@ export function App({ ctx }) {
       if (wb) wb.style.gridTemplateColumns = `${sidebarTrack} ${next}px 6px minmax(0, 1fr)`
     }
     const onMove = ev => {
-      next = Math.max(320, Math.min(640, startW + (ev.clientX - startX)))
+      next = Math.max(320, Math.min(640, maxWidth, startW + (ev.clientX - startX)))
       dragWidthRef.current = next
       if (!raf) raf = requestAnimationFrame(apply)
     }
@@ -1639,7 +1648,7 @@ export function App({ ctx }) {
   const wbStyle = isFullMainView
     ? (!isNarrow ? { ...sidebarVars, gridTemplateColumns: `${sidebarTrack} minmax(0, 1fr)` } : undefined)
     : (!isNarrow && !boardExpanded && !boardHidden
-      ? { ...sidebarVars, gridTemplateColumns: `${sidebarTrack} ${dragWidthRef.current ?? chatWidth}px 6px minmax(0, 1fr)` }
+      ? { ...sidebarVars, gridTemplateColumns: `${sidebarTrack} min(${dragWidthRef.current ?? chatWidth}px, 100% - ${splitReserve}px) 6px minmax(0, 1fr)` }
       : undefined)
 
   return (
@@ -1669,7 +1678,7 @@ export function App({ ctx }) {
                   className={`ot-seg-btn ${activeView === 'workbench' && mobilePane === 'chat' ? 'is-active' : ''}`}
                   onClick={() => { setActiveView('workbench'); setMobilePane('chat') }}
                 >
-                  总管对话
+                  <span className="ot-mobile-chief-label">总管</span>对话
                 </button>
                 <button
                   type="button"
@@ -1728,10 +1737,9 @@ export function App({ ctx }) {
                   setSelectedProjectId(pid)
                   setActiveView(pid === 'all' ? 'workbench' : 'project')
                 }}
-                onSelectTopic={tid => {
-                  setSelectedTopicId(tid)
-                  setActiveView('workbench')
-                }}
+                onSelectTopic={openTopicInChat}
+                onUpdateTopicMeta={updateTopicMeta}
+                locale={ctx.locale}
                 onRenameTopic={(topicId, title) => callQuickRpc('update-topic', { topicId, title }, '话题已重命名')}
                 onNewTopic={handleInstantNewTopic}
                 onNewTask={() => openNewTaskForProject()}
@@ -1868,7 +1876,7 @@ export function App({ ctx }) {
                     onRunSlashCommand={chiefContext.runCommand}
                     onToggleAutopilot={(topicId, autopilot) => callQuickRpc('set-topic-autopilot', { topicId, autopilot })}
                     onRenameTopic={(topicId, title) => callQuickRpc('update-topic', { topicId, title }, '话题已重命名')}
-                    onUpdateTopicMeta={(topicId, patch) => callQuickRpc('update-topic', { topicId, ...patch }, patch?.projectId !== undefined ? '话题项目归属已更新' : undefined)}
+                    onUpdateTopicMeta={updateTopicMeta}
                     onRepairTopicTodos={repairTopicTodos}
                     onDeleteTopic={topicId => callRpc('delete-topic', { id: topicId }, '话题已删除')}
                     onClearTopicWaiting={handleClearTopicWaiting}
@@ -1896,6 +1904,8 @@ export function App({ ctx }) {
                   )}
 
                   <KanbanBoard
+                    locale={ctx.locale}
+                    onOpenTopic={openTopicInChat}
                     measurePaused={splitDragging}
                     onSearch={searchWorkspace}
                     projects={state.projects}
@@ -2074,7 +2084,9 @@ export function App({ ctx }) {
                     selectedProjectId={selectedProjectId}
                     selectedTopicId={activeView === 'workbench' ? (activeTopic?.id || '') : ''}
                     onSelectProject={pid => { setSelectedProjectId(pid); setActiveView(pid === 'all' ? 'workbench' : 'project'); setMobileNavOpen(false) }}
-                    onSelectTopic={tid => { setSelectedTopicId(tid); setActiveView('workbench'); setMobilePane('chat'); setMobileNavOpen(false) }}
+                    onSelectTopic={tid => { openTopicInChat(tid); setMobileNavOpen(false) }}
+                    onUpdateTopicMeta={updateTopicMeta}
+                    locale={ctx.locale}
                     onRenameTopic={(topicId, title) => callQuickRpc('update-topic', { topicId, title }, '话题已重命名')}
                     onNewTopic={handleInstantNewTopic}
                     onNewTask={() => { setMobileNavOpen(false); openNewTaskForProject() }}
@@ -2104,7 +2116,7 @@ export function App({ ctx }) {
               state={state}
               onSearch={searchWorkspace}
               onSelectProject={pid => { setSelectedProjectId(pid); setActiveView('project') }}
-              onSelectTopic={tid => { setSelectedTopicId(tid); setActiveView('workbench') }}
+              onSelectTopic={openTopicInChat}
               onOpenTodo={tid => setSelectedTodoId(tid)}
               onOpenAddProject={openAddProject}
               onOpenNewTopic={handleInstantNewTopic}

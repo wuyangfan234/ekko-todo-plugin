@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
+import { PLUGIN_LOCALES } from '../sdk/src/localization.mjs'
+import { workbenchCopy } from '../src/client/workbench-copy.js'
 import { cleanupClient, loadClient, mountElement, walk } from './helpers/mini-dom.mjs'
 
 const pkgRoot = new URL('../', import.meta.url).pathname
@@ -358,10 +360,14 @@ test('#101 empty states: board lanes, the conversation and the search each offer
   assert.doesNotMatch(read('src/client/components/KanbanBoard.jsx'), /暂无任务/)
 
   const chat = render('EmptyChatNext', { onPickExample() {}, onOpenCreateTask() {} })
-  assert.match(chat, /下一步：在下方说一句目标/)
+  assert.match(chat, /说出目标，我来安排开发、测试和审查。/)
+  assert.match(chat, /梳理下一步/)
+  assert.match(chat, /排查问题/)
   assert.equal((chat.match(/data-testid="empty-chat-example"/g) || []).length, 2)
   assert.match(chat, /data-testid="empty-chat-new-task"/)
-  assert.match(read('src/client/components/ChatPane.jsx'), /<EmptyChatNext\s+onPickExample=\{text => \{ setDraft\(text\); textareaRef\.current\?\.focus\(\) \}\}/)
+  const english = render('EmptyChatNext', { locale: 'en-GB', onPickExample() {}, onOpenCreateTask() {} })
+  assert.match(english, /Plan next steps/)
+  assert.match(english, /Investigate a bug/)
 
   const view = tv.paletteEmptyView?.({ query: ' 找不到的词 ', mode: 'all', topicLimit: 10, todoLimit: 12 })
   assert.equal(view?.title, '没有找到「找不到的词」')
@@ -565,4 +571,19 @@ test('#101 r2: the effective-effort rule names the server lines it mirrors', () 
   // The named symbols still exist on the server side; if one is renamed or removed this fails and the copy is re-read.
   assert.match(read('src/server/orchestrator.mjs'), /const capChiefCfg = cfg => \(settings\.chiefStrictOrchestration !== false && settings\.chiefEffortCap\s*\? \{ \.\.\.cfg, reasoningEffort: capReasoningEffort\(cfg\.reasoningEffort, settings\.chiefEffortCap\) \}/)
   assert.match(read('src/server/db.mjs'), /chiefEffortCap: normalizeEffortCap\(row\.chief_effort_cap \?\? 'medium'\)/)
+})
+
+test('workbench prompts, topic actions and board controls cover the Studio locales', () => {
+  const english = workbenchCopy('en')
+  for (const locale of PLUGIN_LOCALES) {
+    const copy = workbenchCopy(locale)
+    if (locale !== 'en') assert.notEqual(copy, english, locale)
+    assert.deepEqual(Object.keys(copy).sort(), Object.keys(english).sort(), locale)
+    assert.equal(copy.prompts.length, 2)
+    for (const text of Object.values(copy).flat()) assert.ok(text.trim(), locale)
+  }
+  assert.equal(workbenchCopy('zh-Hant-TW'), workbenchCopy('zh-TW'))
+  assert.equal(workbenchCopy('fr_CA'), workbenchCopy('fr'))
+  assert.equal(workbenchCopy(), workbenchCopy('zh'))
+  assert.equal(workbenchCopy('other'), english)
 })

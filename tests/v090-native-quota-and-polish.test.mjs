@@ -165,7 +165,7 @@ test('v0.9.0: Native quota parsers decode Antigravity, Grok, Codex & Claude payl
   assert.match(pace, /节奏结余/)
 })
 
-test('v0.9.0: Theme tokens, zero hardcoded CSS colors outside :root, no 1.2s polling, adaptive Kanban & Chinese-only UI', () => {
+test('v0.9.0: Theme tokens, zero hardcoded CSS colors outside :root, no 1.2s polling, adaptive Kanban & host locale', () => {
   const styles = readFileSync(new URL('../src/client/styles.css', import.meta.url), 'utf8')
   const lines = styles.split('\n')
   const bodyIdx = lines.findIndex(l => l.trim().startsWith('body {'))
@@ -187,7 +187,7 @@ test('v0.9.0: Theme tokens, zero hardcoded CSS colors outside :root, no 1.2s pol
   assert.match(kanbanJsx, /HomeQuotaStrip/, 'desktop home quota strip rendered in KanbanBoard')
 
   const clientIndex = readFileSync(new URL('../src/client/index.jsx', import.meta.url), 'utf8')
-  assert.match(clientIndex, /root\.lang\s*=\s*'zh-CN'/, 'Chinese-only UI')
+  assert.match(clientIndex, /root\.lang\s*=\s*ctx\.locale \|\| 'zh-CN'/, 'host locale, Chinese fallback')
 
   const quotaHub = readFileSync(new URL('../src/client/components/QuotaHub.jsx', import.meta.url), 'utf8')
   assert.doesNotMatch(quotaHub, /magpie|codexbar/i, 'QuotaHub UI has zero Magpie/CodexBar references')

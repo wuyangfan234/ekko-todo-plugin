@@ -54,7 +54,7 @@ export class PluginErrorBoundary extends React.Component {
 /** @param {HTMLElement} root @param {import('@ekko-studio/plugin-sdk').ClientContext} ctx */
 export async function mount(root, ctx) {
   ensureStyles()
-  root.lang = 'zh-CN'
+  root.lang = ctx.locale || 'zh-CN'
   const reactRoot = createRoot(root)
   reactRoot.render(<PluginErrorBoundary><App ctx={wrapClientContext(ctx)} /></PluginErrorBoundary>)
   return () => {

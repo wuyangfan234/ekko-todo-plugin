@@ -35,30 +35,32 @@ test('#142 contrast: dark & light tint tokens resolve to >= 4.5:1 AA against hos
   const darkBlock = css.slice(css.indexOf(':root[data-scheme="dark"]'), css.indexOf('\nbody {'))
   const lightBlock = css.slice(0, css.indexOf(':root[data-scheme="dark"]'))
 
-  const darkCanvas = [42, 42, 42]
-  const lightCanvas = [255, 255, 255]
-
-  const darkChecks = [
-    ['--ot-auto-bg', '--ek-brand', '#5AAEF0'],
-    ['--ot-tag-feature-bg', '--ek-brand', '#5AAEF0'],
-    ['--ot-tag-bug-bg', '--ek-brick', '#EF8A77'],
-    ['--ot-proj-emerald-bg', '--ek-sage', '#5BC08D'],
-    ['--ot-proj-rose-bg', '--ek-brick', '#EF8A77'],
-    ['--ot-proj-blue-bg', '--ek-brand', '#5AAEF0'],
-  ]
-  for (const [bgToken, fgToken, fgHex] of darkChecks) {
-    const m = darkBlock.match(new RegExp(`${bgToken}:\\s*color-mix\\(in srgb,\\s*var\\(${fgToken}\\)\\s*([\\d.]+)%,\\s*var\\(--ot-canvas\\)\\);`))
-    assert.ok(m, `dark ${bgToken} mixes ${fgToken} with --ot-canvas`)
-    const fg = hex(fgHex)
-    const bg = mix(fg, darkCanvas, Number(m[1]))
-    const ratio = cr(fg, bg)
-    assert.ok(ratio >= 4.5, `dark ${bgToken} contrast ${ratio.toFixed(2)}:1 >= 4.5:1`)
+  const check = (scheme, block, host, pairs) => {
+    const canvasMix = block.match(/--ot-canvas: color-mix\(in srgb, var\(--theme-card-bg, .*\) ([\d.]+)%, (#[a-f0-9]{6})\);/i)
+    assert.ok(canvasMix, `${scheme} --ot-canvas uses the host surface`)
+    const canvas = mix(host, hex(canvasMix[2]), Number(canvasMix[1]))
+    for (const [bgToken, fgToken] of pairs) {
+      const m = block.match(new RegExp(`${bgToken}:\\s*color-mix\\(in srgb,\\s*var\\(${fgToken}\\)\\s*([\\d.]+)%,\\s*var\\(--ot-canvas\\)\\);`))
+      assert.ok(m, `${scheme} ${bgToken} mixes ${fgToken} with --ot-canvas`)
+      const fgColor = block.match(new RegExp(`${fgToken}:\\s*(#[a-f0-9]{6});`, 'i'))
+      assert.ok(fgColor, `${scheme} ${fgToken} defines a colour`)
+      const fg = hex(fgColor[1])
+      const ratio = cr(fg, mix(fg, canvas, Number(m[1])))
+      assert.ok(ratio >= 4.5, `${scheme} ${bgToken} contrast ${ratio.toFixed(2)}:1 >= 4.5:1`)
+    }
   }
-
-  const mLightEmerald = lightBlock.match(/--ot-proj-emerald-bg:\s*color-mix\(in srgb,\s*var\(--ek-sage\)\s*([\d.]+)%,\s*var\(--ot-canvas\)\);/)
-  assert.ok(mLightEmerald, 'light --ot-proj-emerald-bg defined')
-  const lightRatio = cr(hex('#1F7A52'), mix(hex('#1F7A52'), lightCanvas, Number(mLightEmerald[1])))
-  assert.ok(lightRatio >= 4.5, `light --ot-proj-emerald-bg contrast ${lightRatio.toFixed(2)}:1 >= 4.5:1`)
+  check('dark', darkBlock, [42, 42, 42], [
+    ['--ot-auto-bg', '--ek-brand'],
+    ['--ot-tag-feature-bg', '--ek-brand'],
+    ['--ot-tag-bug-bg', '--ek-brick'],
+    ['--ot-proj-emerald-bg', '--ek-sage'],
+    ['--ot-proj-rose-bg', '--ek-brick'],
+    ['--ot-proj-blue-bg', '--ek-brand'],
+  ])
+  check('light', lightBlock, [255, 255, 255], [
+    ['--ot-proj-emerald-bg', '--ek-sage'],
+    ['--ot-auto-bg', '--ek-brand'],
+  ])
 })
 
 test('#142 contrast: paused schedule card and decision topic name drop opacity dilution; active nav time & md th stay AA', () => {

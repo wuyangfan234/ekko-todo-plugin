@@ -143,6 +143,21 @@ test('#197-1: the expand toggle is always rendered with aria-expanded / aria-lab
   })
 })
 
+test('the model and expand controls share the editor, and starter prompts preserve an existing draft', async () => {
+  await withChat(async ({ view }) => {
+    const ta = view.q('chat-input')
+    const editor = composerOf(view)
+    assert.equal(view.q('composer-context').parentNode === editor, true)
+    assert.equal(view.q('btn-composer-expand').parentNode === editor, true)
+    await typeDraft(view, ta, DRAFT, DRAFT.length)
+    await view.click(view.q('empty-chat-example'))
+    assert.equal(ta.value, DRAFT + '\n帮我梳理这个项目的进展，按优先级列出下一步。')
+    await view.click(view.q('btn-composer-expand'))
+    assert.ok(view.q('composer-meta'))
+    assert.equal(ta.value.startsWith(DRAFT), true)
+  })
+})
+
 test('#197-2: clicking expands (classes + aria), clicking again collapses; same textarea, text and caret kept both ways', async () => {
   await withChat(async ({ view, selections }) => {
     const ta = view.q('chat-input')
@@ -233,7 +248,8 @@ test('#197-6: CSS — toggle in the corner outside the tool row; expanded ≥60v
   assert.ok(!tools.includes('btn-composer-expand'), 'the toggle does not take room in the tool row')
   assert.equal((chat.match(/data-testid="btn-composer-expand"/g) || []).length, 1)
   assert.match(css, /\.ot-composer-expand \{[^}]*position: absolute; top: 6px; right: 6px;/)
-  assert.match(css, /\.ot-composer > textarea,\s*\.ot-composer > textarea:focus,\s*\.ot-composer > textarea:focus-visible \{ padding-right: 30px; \}/, 'text never runs under the toggle')
+  assert.match(css, /\.ot-composer-context \{[^}]*padding-right: 32px;/, 'the model row reserves room for the toggle')
+  assert.match(css, /\.ot-chat \.ot-composer-context \{ padding-right: 40px;/, 'reserves a full touch target on phones')
   assert.match(css, /\.ot-composer-wrap\.is-expanded \.ot-composer \{ height: 60vh; min-height: 0; \}/)
   assert.match(css, /\.ot-composer-wrap\.is-expanded \.ot-composer > textarea \{ flex: 1 1 auto; min-height: 0; height: auto; overflow-y: auto; \}/)
   const phone = /@media \(max-width: 780px\) \{\s*\.ot-composer-wrap\.is-expanded \{([^}]*)\}([\s\S]*?)\n\}/.exec(css)

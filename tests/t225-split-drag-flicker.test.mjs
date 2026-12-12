@@ -10,7 +10,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
-  resolveLaneModes, boardWidthForOpenLanes, boardHeadNarrow,
+  resolveLaneModes, boardWidthForOpenLanes, boardHeadNarrow, desktopLaneWidth,
   LANE_HYSTERESIS, HEAD_HYSTERESIS, HEAD_NARROW_WIDTH, LANE_MIN_WIDTH, LANE_RAIL_WIDTH, BOARD_GAP, BOARD_PADDING_X, PHONE_MAX_WIDTH,
 } from '../src/client/layout.js'
 
@@ -133,4 +133,22 @@ test('t225-9: drag-time CSS; handle unchanged; Todo 220 block still last', () =>
   assert.match(css, /\.ot-split-handle \{ display: none; \}/)
   assert.ok(css.indexOf('Todo 225: divider drag') < css.indexOf('Todo 220: Chief aurora (方案 C) ----------'))
   assert.ok(css.trimEnd().endsWith('/* ---------- Todo 220: Chief aurora (方案 C) end ---------- */'))
+})
+
+test('the board fits four readable columns on laptop widths and accounts for folded rails', () => {
+  for (let rails = 0; rails < LANES.length; rails++) {
+    const open = LANES.length - rails
+    const modes = Object.fromEntries(LANES.map((id, i) => [id, i < rails ? 'rail' : 'open']))
+    const fixed = BOARD_PADDING_X + (LANES.length - 1) * BOARD_GAP + rails * LANE_RAIL_WIDTH
+    for (let width = fixed + open * 140; width <= 1600; width++) {
+      const lane = desktopLaneWidth(width, modes)
+      const spare = width - fixed - lane * open
+      assert.ok(lane >= 140 && spare >= 0 && spare < open, `width=${width} rails=${rails}`)
+    }
+  }
+  const modes = Object.fromEntries(LANES.map(id => [id, 'open']))
+  assert.equal(desktopLaneWidth(0, modes), LANE_MIN_WIDTH)
+  assert.equal(desktopLaneWidth(320, modes), 320 - BOARD_PADDING_X)
+  assert.equal(desktopLaneWidth(466, modes), (466 - BOARD_PADDING_X - BOARD_GAP) / 2)
+  assert.equal(desktopLaneWidth(614, modes), 140)
 })

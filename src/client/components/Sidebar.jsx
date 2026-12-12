@@ -25,6 +25,8 @@ import {
   ChatsCircle,
 } from '@phosphor-icons/react'
 import { formatSidebarAge, getProjectLabel, isImeComposingEvent, isUnattendedTopic } from '../utils.js'
+import { workbenchCopy } from '../workbench-copy.js'
+import { BrandLogo } from './BrandLogo.jsx'
 import { ProjectAvatar } from './AvatarKit.jsx'
 import { MobileTabBar } from './MobileMoreNav.jsx'
 
@@ -60,6 +62,8 @@ export const Sidebar = memo(function Sidebar({
   onSelectProject,
   onSelectTopic,
   onRenameTopic,
+  onUpdateTopicMeta,
+  locale,
   onNewTopic,
   onNewTask,
   onAddProject,
@@ -78,6 +82,7 @@ export const Sidebar = memo(function Sidebar({
   rail = false,
 }) {
   // Desktop only: the drawer (phone / narrow desktop) always shows the full sidebar.
+  const copy = workbenchCopy(locale)
   const isRail = rail && !inDrawer
   const [railMenu, setRailMenu] = useState('')
   const [projectsOpen, setProjectsOpen] = useState(true)
@@ -92,6 +97,7 @@ export const Sidebar = memo(function Sidebar({
   // v0.9.12: topics are independent of the selected repository. Picking a repo opens its workspace and
   // filters the board, but the topic list always shows every topic (a topic may span several repos).
   const liveTopics = topics.filter(t => !t.archived)
+  const projectLabels = new Map(projects.map(p => [p.id, getProjectLabel(p)]))
   const archivedTopics = topics.filter(t => t.archived)
   const waitingTopics = liveTopics.filter(t => String(t.brief?.waitingOnYou || '').trim()).length
   const deskBtn = inDrawer ? '' : ' ot-rail-btn'
@@ -110,6 +116,7 @@ export const Sidebar = memo(function Sidebar({
             <button
               type="button"
               style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              aria-expanded={projectsOpen}
               onClick={() => setProjectsOpen(v => !v)}
             >
               {projectsOpen ? <CaretDown size={11} /> : <CaretRight size={11} />}
@@ -170,10 +177,15 @@ export const Sidebar = memo(function Sidebar({
             <button
               type="button"
               style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              aria-expanded={topicsOpen}
               onClick={() => setTopicsOpen(v => !v)}
             >
               {topicsOpen ? <CaretDown size={11} /> : <CaretRight size={11} />}
               <span>话题 {liveTopics.length}</span>
+            </button>
+            <button type="button" className="ot-icon-btn" onClick={() => onNewTopic?.()}
+              title={copy.newTopic} aria-label={copy.newTopic} data-testid="btn-sidebar-new-topic">
+              <Plus size={14} />
             </button>
           </div>
           {topicsOpen && (
@@ -205,42 +217,47 @@ export const Sidebar = memo(function Sidebar({
                       </div>
                     )
                   }
+                  const project = projectLabels.get(tp.projectId)
+                  const pinLabel = tp.pinned ? copy.unpin : copy.pin
                   return (
-                    <button
-                      key={tp.id}
-                      type="button"
-                      className={`ot-nav-item ${active ? 'is-active' : ''} ${tp.isRunning ? 'is-topic-running' : ''}`}
-                      onClick={() => onSelectTopic(tp.id)}
-                      onDoubleClick={() => { setRenamingId(tp.id); setRenameDraft(tp.title) }}
-                      title={`${tp.title}${tp.isRunning ? ' · 运行中' : ''}${hasWaiting ? ' · 待你处理' : ''}${hasError ? ' · 上轮出错' : ''}${isUnattendedTopic(tp) ? ' · 无人值守：没有总管会话，任务进展只记录不唤醒' : ''}（双击重命名）`}
-                      data-testid={`topic-nav-${tp.id}`}
-                    >
-                      <span className="ot-nav-item-main">
-                        {tp.isRunning ? (
-                          <span className="ot-pulse-dot" style={{ width: 7, height: 7 }} />
-                        ) : hasError ? (
-                          <span className="ot-topic-dot ot-topic-dot--err" title="上轮运行出错" />
-                        ) : hasWaiting ? (
-                          <span className="ot-topic-dot ot-topic-dot--wait" title="待你处理" />
-                        ) : (
-                          <ChatCircle size={13} weight="regular" style={{ flex: 'none', opacity: active ? 0.9 : 0.55 }} />
-                        )}
-                        <span className={`ot-nav-item-label ${hasWaiting ? 'is-bold' : ''}`}>{tp.title}</span>
-                      </span>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flex: 'none' }}>
-                        {tp.isRunning ? (
-                          <span className="ot-nav-running-tag" data-testid={`topic-running-pill-${tp.id}`}>运行中</span>
-                        ) : (
-                          <>
-                            {isUnattendedTopic(tp) && (
+                    <div className="ot-topic-row" key={tp.id}>
+                      <button
+                        type="button"
+                        className={`ot-nav-item ot-topic-link ${active ? 'is-active' : ''} ${tp.isRunning ? 'is-topic-running' : ''}`}
+                        aria-current={active ? 'page' : undefined}
+                        onClick={() => onSelectTopic(tp.id)}
+                        onDoubleClick={() => { setRenamingId(tp.id); setRenameDraft(tp.title) }}
+                        title={`${tp.title}${tp.isRunning ? ' · 运行中' : ''}${hasWaiting ? ' · 待你处理' : ''}${hasError ? ' · 上轮出错' : ''}${isUnattendedTopic(tp) ? ' · 无人值守：没有总管会话，任务进展只记录不唤醒' : ''}（双击重命名）`}
+                        data-testid={`topic-nav-${tp.id}`}
+                      >
+                        <span className="ot-topic-icon">
+                          {tp.isRunning ? <span className="ot-pulse-dot" /> :
+                            hasError ? <span className="ot-topic-dot ot-topic-dot--err" title="上轮运行出错" /> :
+                            hasWaiting ? <span className="ot-topic-dot ot-topic-dot--wait" title="待你处理" /> :
+                            <ChatCircle size={15} weight={active ? 'fill' : 'regular'} />}
+                        </span>
+                        <span className="ot-topic-text">
+                          <span className={`ot-nav-item-label ${hasWaiting ? 'is-bold' : ''}`}>{tp.title}</span>
+                          <span className="ot-topic-meta">
+                            {project && <span className="ot-topic-project">{project}</span>}
+                            {tp.isRunning ? (
+                              <span className="ot-nav-running-tag" data-testid={`topic-running-pill-${tp.id}`}>运行中</span>
+                            ) : isUnattendedTopic(tp) ? (
                               <span className="ot-nav-unattended-tag" data-testid={`topic-unattended-${tp.id}`} title="本话题没有总管会话：任务进展只记录在这里，不会唤醒总管。发一条消息即可让总管接手。">无人值守</span>
-                            )}
-                            {tp.pinned && <PushPin size={10} weight="fill" style={{ color: 'var(--ot-muted)' }} />}
+                            ) : null}
                             <span className="ot-nav-item-time">{formatSidebarAge(tp.updatedAt)}</span>
-                          </>
-                        )}
-                      </span>
-                    </button>
+                          </span>
+                        </span>
+                      </button>
+                      {onUpdateTopicMeta && (
+                        <button type="button" className="ot-topic-pin" title={pinLabel}
+                          aria-label={`${pinLabel} · ${tp.title}`} aria-pressed={Boolean(tp.pinned)}
+                          onClick={() => onUpdateTopicMeta(tp.id, { pinned: !tp.pinned })}
+                          data-testid={`topic-pin-${tp.id}`}>
+                          <PushPin size={14} weight={tp.pinned ? 'fill' : 'regular'} />
+                        </button>
+                      )}
+                    </div>
                   )
                 })
               )}
@@ -328,6 +345,13 @@ export const Sidebar = memo(function Sidebar({
         ) : (
           <>
             <div className="ot-col-bar ot-rail-head">
+              {!isRail && (
+                <span className="ot-rail-brand ot-rail-label">
+                  <span className="ot-brand-tile"><BrandLogo size={23} /></span>
+                  Ekko ToDo
+                </span>
+              )}
+              {!isRail && immersiveToggle ? <span className="ot-rail-head-end">{immersiveToggle}</span> : null}
               <RailTip enabled={isRail} label="展开侧栏 (⌘B)">
                 <button
                   type="button"
@@ -341,8 +365,6 @@ export const Sidebar = memo(function Sidebar({
                   <SidebarSimple size={17} weight="regular" />
                 </button>
               </RailTip>
-              <span className="ot-rail-brand ot-rail-label" aria-hidden={isRail}>Ekko ToDo</span>
-              {!isRail && immersiveToggle ? <span className="ot-rail-head-end">{immersiveToggle}</span> : null}
             </div>
             <div className="ot-rail-top">
               <RailTip enabled={isRail && !createMenuOpen} label="新建">
@@ -543,6 +565,7 @@ export const Sidebar = memo(function Sidebar({
                           ) : (
                             <ChatCircle size={13} weight="regular" style={{ flex: 'none', opacity: 0.55 }} />
                           )}
+                          {tp.pinned && <PushPin size={12} weight="fill" />}
                           <span className={`ot-rail-pop-label ${hasWaiting ? 'is-bold' : ''}`}>{tp.title}</span>
                           {tp.isRunning
                             ? <span className="ot-nav-running-tag">运行中</span>

@@ -53,15 +53,15 @@ function tokenValue(block, name) {
 
 // Host palettes as delivered by the Studio theme bridge (measured on the live board).
 const HOST = {
-  light: { '--ot-canvas': [255, 255, 255], '--ot-text': [26, 26, 26] },
-  dark: { '--ot-canvas': [42, 42, 42], '--ot-text': [224, 224, 224] },
+  light: { '--theme-card-bg': [255, 255, 255], '--ot-text': [26, 26, 26] },
+  dark: { '--theme-card-bg': [42, 42, 42], '--ot-text': [224, 224, 224] },
 }
-const BLACK = [0, 0, 0]
 
 function evalColor(expr, scheme, block) {
   expr = expr.trim()
-  if (expr === '#000000' || expr === '#000') return BLACK
-  const v = expr.match(/^var\((--[\w-]+)\)$/)
+  if (expr === '#000') return [0, 0, 0]
+  if (/^#[0-9a-f]{6}$/i.test(expr)) return expr.slice(1).match(/../g).map(pair => parseInt(pair, 16))
+  const v = expr.match(/^var\((--[\w-]+)(?:,.*)?\)$/)
   if (v) {
     if (HOST[scheme][v[1]]) return HOST[scheme][v[1]]
     const t = tokenValue(block, v[1]) ?? tokenValue(lightTokens, v[1])
@@ -86,7 +86,7 @@ test('v0.9.59: content-area panels no longer paint the navigation sidebar colour
     assert.ok(surface, `--ot-surface-2 defined for ${scheme}`)
     const nav = evalColor('var(--ek-nav-bg)', scheme, block)
     const inset = evalColor(surface, scheme, block)
-    const canvas = HOST[scheme]['--ot-canvas']
+    const canvas = evalColor('var(--ot-canvas)', scheme, block)
     assert.ok(dist(nav, inset) >= 3, `${scheme}: inset surface differs from the sidebar (${inset.map(Math.round)} vs ${nav.map(Math.round)})`)
     assert.ok(dist(canvas, inset) >= 3, `${scheme}: inset surface differs from the canvas`)
     assert.equal(tokenValue(block, '--ek-surface-dim'), 'var(--ot-surface-2)', `${scheme}: --ek-surface-dim follows the inset surface`)

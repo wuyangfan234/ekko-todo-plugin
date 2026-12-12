@@ -124,7 +124,7 @@ const TRACE = {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-async function mountPage(mod, { width }) {
+async function mountPage(mod, { width, todos = [] }) {
   const restoreEnv = installPageEnvironment({ width })
   // Message bodies walk their own HTML (local-files.js); the mini DOM has no selectors (same shim as t135/t140).
   const prevQsa = FakeElement.prototype.querySelectorAll
@@ -152,7 +152,7 @@ async function mountPage(mod, { width }) {
     ui: { notify: () => {} },
     rpc: {
       call: async name => {
-        if (name === 'get-state') return makeState(waiting)
+        if (name === 'get-state') return { ...makeState(waiting), todos }
         if (name === 'get-session-trace') return { sessions: [], sessionsTruncated: false, trace: TRACE }
         return {}
       },
@@ -351,4 +351,26 @@ test('#156 case 5: removing setMobilePane(\'chat\') from openTopicInChat turns c
     assert.equal(failure.actual.pane, 'board', `${name}: the phone stays on the board`)
     assert.equal(failure.actual.topic, 'topic-b', `${name}: the topic itself was switched (the old half-fix)`)
   }
+})
+
+test('card topic button opens chat on mobile without opening task details or linking unavailable topics', async () => {
+  const todos = ['topic-b', 'missing', ''].map((topicId, i) => ({
+    id: 'td' + i, title: '工作台任务', number: i + 1, kind: 'feature', phase: 'review',
+    gateOwner: 'human', projectId: '', topicId, updatedAt: 1700000000000,
+  }))
+  const page = await mountPage(await realApp(), { width: 390, todos })
+  try {
+    await page.toBoard()
+    const { view } = page
+    const link = view.q('card-topic-td0')
+    assert.ok(link)
+    assert.equal(view.q('card-td0').parentNode, link.parentNode, 'separate sibling buttons')
+    assert.equal(link.getAttribute('aria-current'), null)
+    assert.equal(view.q('card-topic-td1'), null)
+    assert.equal(view.q('card-topic-td2'), null)
+    await view.click(link)
+    expectOpenedInChat(page.read())
+    assert.equal(view.q('card-topic-td0').getAttribute('aria-current'), 'true')
+    assert.equal(walk(view.container).some(n => n.getAttribute('class')?.includes('ot-drawer--task')), false)
+  } finally { await page.close() }
 })

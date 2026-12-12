@@ -57,12 +57,15 @@ import {
   Export,
   Queue,
   Lightning,
-  ShieldCheck,
+  ListChecks,
+  Bug,
   ListMagnifyingGlass,
   ArrowsOutSimple,
   ArrowsInSimple,
 } from '@phosphor-icons/react'
 import { QuickChiefPopover } from './QuickChiefPopover.jsx'
+import { TopicPlanet } from './TopicPlanet.jsx'
+import { workbenchCopy } from '../workbench-copy.js'
 import { BrandLogo } from './BrandLogo.jsx'
 import { AgentAvatar } from './AvatarKit.jsx'
 import { ChiefAurora } from './ChiefAurora.jsx'
@@ -750,29 +753,29 @@ function LiveStreamBlock({ liveStream, isRunning, chiefAgent, showAvatar = true 
   )
 }
 
-/** Examples a click puts into the composer (nothing is sent until the user presses send). */
-export const EMPTY_CHAT_EXAMPLES = ['帮我梳理这个项目下一步该做什么', '修一个缺陷：（在这里描述现象和复现步骤）']
-
-/** Empty conversation: says what to do next and offers things to click. */
-export function EmptyChatNext({ onPickExample, onOpenCreateTask }) {
+/** Suggested prompts fill the existing composer. Only the regular send action submits a turn. */
+export function EmptyChatNext({ locale, onPickExample, onOpenCreateTask }) {
+  const copy = workbenchCopy(locale)
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }} data-testid="empty-chat-next">
-      <div style={{ fontSize: 'var(--ot-fs-xs)', color: 'var(--ot-muted)' }}>
-        下一步：在下方说一句目标，总管会拆成任务并派工。也可以点一个例子填进输入框：
-      </div>
+    <div className="ot-welcome-hero" data-testid="empty-chat-next">
+      <TopicPlanet />
+      <h2 className="ot-welcome-title">{copy.title}</h2>
+      <p className="ot-welcome-sub">{copy.subtitle}</p>
       <div className="ot-empty-next">
-        {EMPTY_CHAT_EXAMPLES.map(text => (
-          <button key={text} type="button" className="ot-btn ot-btn--sm" onClick={() => onPickExample?.(text)} data-testid="empty-chat-example">
-            {text}
+        {[ListChecks, Bug].map((Icon, index) => (
+          <button key={index} type="button" className="ot-starter" title={copy.prompts[index]}
+            onClick={() => onPickExample?.(copy.prompts[index])} data-testid="empty-chat-example">
+            <Icon size={16} aria-hidden="true" />
+            <span>{index === 0 ? copy.plan : copy.debug}</span>
           </button>
         ))}
-        {onOpenCreateTask && (
-          <button type="button" className="ot-btn ot-btn--sm ot-btn--primary" onClick={() => onOpenCreateTask()} data-testid="empty-chat-new-task">
-            <Plus size={12} />
-            <span>直接新建任务</span>
-          </button>
-        )}
       </div>
+      {onOpenCreateTask && (
+        <button type="button" className="ot-starter-task" onClick={onOpenCreateTask} data-testid="empty-chat-new-task">
+          <Plus size={14} weight="bold" aria-hidden="true" />
+          <span>{copy.task}</span>
+        </button>
+      )}
     </div>
   )
 }
@@ -1169,6 +1172,12 @@ export function ChatPane({
       ta.focus()
       try { ta.setSelectionRange(start, end) } catch {}
     })
+  }
+
+  const pickExample = text => {
+    // A restored draft, including mentions, must survive the first click on a starter.
+    setDraft(prev => prev ? prev + (prev.endsWith('\n') ? '' : '\n') + text : text)
+    textareaRef.current?.focus()
   }
 
   const insertAgentMention = agent => {
@@ -1625,22 +1634,14 @@ export function ChatPane({
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.22 }}
           >
-            <div className="ot-welcome-glow" aria-hidden="true" />
-            <div className="ot-welcome-brand-ring">
-              <BrandLogo size={46} />
-            </div>
-            <div className="ot-welcome-title">Ekko ToDo</div>
-            <div className="ot-welcome-sub">
+            <TopicPlanet />
+            <h2 className="ot-welcome-title">Ekko ToDo</h2>
+            <p className="ot-welcome-sub">
               {projects.length === 0
                 ? '添加项目后，直接告诉大总管你的目标。'
-                : '说出目标，大总管拆解派工，进度见右侧看板。'}
-            </div>
-            <div className="ot-welcome-pillars">
-              <span className="ot-welcome-pillar"><ShieldCheck size={13} weight="duotone" /> 总管不直接改代码</span>
-              <span className="ot-welcome-pillar"><Lightning size={13} weight="duotone" /> 独立工作树执行</span>
-              <span className="ot-welcome-pillar"><Queue size={13} weight="duotone" /> 自动排队调度</span>
-            </div>
-            <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
+                : workbenchCopy(ctx?.locale).subtitle}
+            </p>
+            <div className="ot-welcome-actions">
               {projects.length === 0 && (
                 <>
                   {onOpenOnboarding && (
@@ -1698,16 +1699,11 @@ export function ChatPane({
             )}
 
             {shownMessages.length === 0 && !isStreaming && !heldReply?.text && !loadingInitialMessages && (
-              <div className="ot-empty-center">
-                {chiefAgent && <AgentAvatar agent={chiefAgent} size={36} />}
-                <div style={{ fontSize: 'var(--ot-fs-sm)', color: 'var(--ot-text-2)', maxWidth: 300, lineHeight: 1.6, textWrap: 'balance' }}>
-                  输入目标开始，支持 <code className="ot-inline-code">@</code> 指定 Agent、上传文件或拖入任务。
-                </div>
-                <EmptyChatNext
-                  onPickExample={text => { setDraft(text); textareaRef.current?.focus() }}
-                  onOpenCreateTask={onOpenCreateTask}
-                />
-              </div>
+              <EmptyChatNext
+                locale={ctx?.locale}
+                onPickExample={pickExample}
+                onOpenCreateTask={onOpenCreateTask}
+              />
             )}
 
             {effectiveHasMoreOlder && onLoadOlderMessages && shownMessages.length > 0 && (
@@ -1914,17 +1910,6 @@ export function ChatPane({
           </div>
         )}
 
-        <div className="ot-composer-context" data-testid="composer-context">
-          <QuickChiefPopover
-            ctx={ctx}
-            state={state}
-            onQuickConfigureChief={onQuickConfigureChief}
-            onFetchModelCatalog={onFetchModelCatalog}
-            onOpenSettingsTab={onOpenSettingsTab}
-            onOpenAgents={onOpenAgents}
-          />
-        </div>
-
         <div
           className={`ot-composer ${dragOver ? 'is-dragover' : ''}${composerExpanded ? ' is-expanded' : ''}`}
           onDragOver={e => { e.preventDefault(); setDragOver(true) }}
@@ -1938,6 +1923,22 @@ export function ChatPane({
             toggleComposerExpanded()
           }}
         >
+          <div className="ot-composer-context" data-testid="composer-context">
+            <QuickChiefPopover
+              ctx={ctx}
+              state={state}
+              onQuickConfigureChief={onQuickConfigureChief}
+              onFetchModelCatalog={onFetchModelCatalog}
+              onOpenSettingsTab={onOpenSettingsTab}
+              onOpenAgents={onOpenAgents}
+            />
+            {composerExpanded && (
+              <div className="ot-editor-meta" data-testid="composer-meta">
+                <span>{Array.from(draft).length} {workbenchCopy(ctx?.locale).chars}</span>
+                <kbd className="ot-kbd">Esc</kbd>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="ot-composer-expand"
@@ -2173,11 +2174,11 @@ export function ChatPane({
                 type="button"
                 className="ot-icon-btn"
                 onClick={() => fileInputRef.current?.click()}
-                title="上传文件（最大 50MB）"
+                title="上传文件或拖入任务。单个文件最大 50 MB"
                 aria-label="上传文件"
                 data-testid="btn-chat-upload"
               >
-                <Paperclip size={15} weight="regular" />
+                <Paperclip size={17} weight="regular" />
               </button>
               <button
                 type="button"
@@ -2188,7 +2189,7 @@ export function ChatPane({
                 aria-label="@提及 Agent"
                 data-testid="btn-chat-mention"
               >
-                <At size={15} weight="regular" />
+                <At size={17} weight="regular" />
               </button>
               {/* #195: AUTO lives in the composer tool row (after upload and @), not on the model line above. */}
               <button
@@ -2254,7 +2255,7 @@ export function ChatPane({
                 aria-label="发送"
                 data-testid="btn-send-chat"
               >
-                <ArrowUp size={14} weight="bold" />
+                <ArrowUp size={17} weight="bold" />
               </m.button>
             )}
           </div>

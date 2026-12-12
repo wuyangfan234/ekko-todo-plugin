@@ -763,6 +763,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
   const transcriptNoticeAt = new Map() // topicId -> ms of the last "sync failed" topic line
   const transcriptLimitIgnored = new Set() // sessionIds whose host page ignored `limit` (logged once)
   const oversizedTranscripts = new Map() // sessionId -> { at, reason }: rotate before the next turn (D)
+  const sessionEngines = new Map() // sessionId -> engine the host created it on ('hermes', 'antigravity', ...)
   const windowOverflows = new Map() // sessionId -> { tokens, limit }: a run's input sum exceeded the window (D)
   const transcriptFailing = new Set() // topicIds whose last transcript read failed (B; cleared by a good read)
   const transcriptEmptyLogged = new Set() // sessionIds whose empty host answer was logged (B)
@@ -3061,6 +3062,17 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const cfg = cleanModelCfg(rawCfg)
     const { userId, profile } = run.identity
     const settings = db.getSettings(userId, profile, config)
+    const wantedEngine = cfg.engine || 'hermes'
+    if (existingSessionId && !forceNew) {
+      const boundEngine = await sessionEngineOf(run, existingSessionId)
+      if (boundEngine && boundEngine !== wantedEngine) {
+        // setModel only swaps the model inside the session's own engine: an Antigravity session told to run
+        // deepseek-flash still goes to the agy CLI, which rejects the model on every turn. A config that names
+        // another engine gets a fresh session on that engine; the old one is left as it is.
+        log?.warn?.(`session ${existingSessionId} runs on ${boundEngine}, config wants ${wantedEngine}: opening a new session`, { sessionId: existingSessionId, boundEngine, wantedEngine })
+        return ensureSessionForConfig(run, { existingSessionId: '', title, cfg: rawCfg, workspace, forceNew: true })
+      }
+    }
     if (existingSessionId && !forceNew) {
       if (workspace) await safeHostSessionCall(run?.host, 'setWorkspace', [existingSessionId, workspace])
       if (cfg.model) {
@@ -3082,6 +3094,7 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     const created = (await invokeHostSession(run?.host, 'create', [createBody], { required: true })).value
     const sessionId = String(created?.session?.id || created?.id || created?.session_id || '')
     if (!sessionId) throw new Error('Host did not return a valid session ID')
+    rememberSessionEngine(sessionId, wantedEngine)
     if (workspace) await safeHostSessionCall(run?.host, 'setWorkspace', [sessionId, workspace])
     if (cfg.model) {
       const modelPayload = { model: cfg.model }
@@ -3091,6 +3104,25 @@ export function createOrchestrator({ db: hostDb, dataDir, config = {}, log = con
     }
     await applySessionIsolation(run, sessionId, settings, { force: true })
     return sessionId
+  }
+
+  function rememberSessionEngine(sessionId, engine) {
+    if (!sessionId || !engine) return
+    sessionEngines.delete(sessionId)
+    sessionEngines.set(sessionId, engine)
+    if (sessionEngines.size > 400) sessionEngines.delete(sessionEngines.keys().next().value)
+  }
+
+  // The engine a host session was created on, '' when the host does not say (then the session is reused as before).
+  // Read once per session: the detail call carries the whole transcript.
+  async function sessionEngineOf(run, sessionId) {
+    if (sessionEngines.has(sessionId)) return sessionEngines.get(sessionId)
+    if (!hasHostMethod(run?.host, ['sessions', 'get'])) return ''
+    const detail = await valueWithin(safeHostSessionCall(run.host, 'get', [sessionId], null), 3000, null)
+    const rec = detail?.session && typeof detail.session === 'object' ? detail.session : detail
+    const engine = typeof rec?.agent === 'string' ? rec.agent.trim() : ''
+    if (engine) rememberSessionEngine(sessionId, engine)
+    return engine
   }
 
   function resolveChiefAgent(userId, profile, liveEngines = []) {
